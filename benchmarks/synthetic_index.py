@@ -40,7 +40,9 @@ def main() -> None:
     sources = ["s0", "s1", "s2"]
     samples = select_samples(index, sources, [None])
     times["selection_s"] = time.perf_counter() - started
-    limits = BatchLimits(line_height=48, max_samples=64, max_pixels=64 * 48 * 1000, max_text_length=64 * 100)
+    limits = BatchLimits(
+        line_height=48, max_samples=64, max_pixels=64 * 48 * 1000, max_target_length=64 * 100
+    )
     samples = samples[limits.fits_alone(index, samples)]
     groups, weights = source_weights(index, sources, samples, {"s0": 1.0, "s1": 1.0, "s2": 2.0})
     times["selection_and_weights_s"] = time.perf_counter() - started

@@ -44,8 +44,10 @@ class BatchLimits:
     * ``max_samples``: number of samples;
     * ``max_pixels``: padded input pixels, ``samples * max input width * line_height``;
     * ``max_visual_tokens``: padded visual tokens, ``samples * ceil(max input width / visual_stride)``;
-    * ``max_text_length``: padded text, ``samples * max text length``. Text length is the raw length in
-      code points, an upper bound for character tokenizers after NFC normalization.
+    * ``max_target_length``: padded targets, ``samples * max target length``. The target length of a
+      sample is the length of its text after ``normalization`` (the number of character tokens; NFC can
+      make a text longer than its raw form) plus ``target_overhead`` special tokens per sample (e.g. 1
+      for an EOS appended to decoder targets; 0 for CTC).
     """
 
     line_height: int = 48
@@ -53,13 +55,22 @@ class BatchLimits:
     max_pixels: int | None = None
     max_visual_tokens: int | None = None
     visual_stride: int | None = None
-    max_text_length: int | None = None
+    max_target_length: int | None = None
+    normalization: Literal["nfc", "identity"] = "nfc"
+    target_overhead: int = 0
 
     def __post_init__(self) -> None:
         if self.max_visual_tokens is not None and not self.visual_stride:
             raise ValueError("max_visual_tokens needs visual_stride")
         if self.max_samples < 1:
             raise ValueError("max_samples must be at least 1")
+        if self.target_overhead < 0:
+            raise ValueError("target_overhead must not be negative")
+
+    def target_lengths(self, index: LineIndex, samples: np.ndarray | slice = slice(None)) -> np.ndarray:
+        """Target lengths of ``samples`` (default: all) in character tokens, special tokens included."""
+        column = "nfc_length" if self.normalization == "nfc" else "text_length"
+        return np.asarray(index[column][samples], dtype=np.int64) + self.target_overhead
 
     def fits(self, samples: int, max_width: int, max_text: int) -> bool:
         if samples > self.max_samples:
@@ -70,7 +81,7 @@ class BatchLimits:
             assert self.visual_stride is not None
             if samples * math.ceil(max_width / self.visual_stride) > self.max_visual_tokens:
                 return False
-        return not (self.max_text_length is not None and samples * max_text > self.max_text_length)
+        return not (self.max_target_length is not None and samples * max_text > self.max_target_length)
 
     def fits_alone(self, index: LineIndex, samples: np.ndarray) -> np.ndarray:
         """Bool mask of ``samples`` that fit these limits as a batch of one."""
@@ -82,20 +93,20 @@ class BatchLimits:
         if self.max_visual_tokens is not None:
             assert self.visual_stride is not None
             ok &= -(-widths // self.visual_stride) <= self.max_visual_tokens
-        if self.max_text_length is not None:
-            ok &= index["text_length"] <= self.max_text_length
+        if self.max_target_length is not None:
+            ok &= self.target_lengths(index) <= self.max_target_length
         return np.asarray(ok[samples])
 
 
 def pack(widths: np.ndarray, texts: np.ndarray, limits: BatchLimits) -> list[np.ndarray]:
-    """Cut samples (given by their input widths and text lengths, in the order to be packed) greedily into
+    """Cut samples (given by their input widths and target lengths, in the order to be packed) greedily into
     consecutive batches within ``limits``; returns positions of each batch."""
     batches: list[np.ndarray] = []
     start, max_width, max_text = 0, 0, 0
     for position, (width, text) in enumerate(zip(widths.tolist(), texts.tolist(), strict=True)):
         if not limits.fits(1, width, text):
             raise ValueError(
-                f"a sample (input width {width}, text length {text}) does not fit the batch limits alone; "
+                f"a sample (input width {width}, target length {text}) does not fit the batch limits alone; "
                 "select samples with BatchLimits.fits_alone"
             )
         new_width, new_text = max(max_width, width), max(max_text, text)
@@ -149,8 +160,8 @@ class DynamicBatchSampler:
             widths = input_widths(
                 self.index["width"][pool], self.index["height"][pool], self.limits.line_height
             )
-            texts = self.index["text_length"][pool].astype(np.int64)
-            order = np.lexsort((texts, widths))  # by width, then text length; stable
+            texts = self.limits.target_lengths(self.index, pool)
+            order = np.lexsort((texts, widths))  # by width, then target length; stable
             batches = pack(widths[order], texts[order], self.limits)
             if self.shuffle:
                 rng = np.random.Generator(
@@ -172,6 +183,8 @@ class DynamicBatchSampler:
 class LineCollator:
     """Collates records into a :class:`LineBatch`: each crop is resized to ``line_height`` keeping its
     aspect ratio (width per :func:`input_widths`), padded on the right with zeros and scaled to [0, 1].
+    Slices use the actual horizontal scale ``resized width / crop width``, so crop x maps exactly onto
+    the resized columns (it differs from ``line_height / crop height`` by under one column overall).
 
     This is the minimal deterministic preprocessing; configurable preprocessing and augmentation are #18.
     """
@@ -192,7 +205,8 @@ class LineCollator:
                 interpolation = cv2.INTER_AREA if shrink else cv2.INTER_LINEAR
                 image = cv2.resize(image, (width, self.line_height), interpolation=interpolation)
             images[row, :, :width] = image
-            scale = self.line_height / record.height
+            # The actual horizontal scale: the crop's columns fill all `width` resized columns exactly.
+            scale = width / record.width
             placements.append(
                 SamplePlacement.whole_line(record.line_id, record.width, len(record.text), scale)
             )

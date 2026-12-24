@@ -22,6 +22,7 @@ Finished datasets are immutable: alignments added later go into a new dataset ve
 
 from __future__ import annotations
 
+import itertools
 import json
 import os
 import shutil
@@ -367,6 +368,17 @@ class LineDataset:
 
     def __getitems__(self, samples: Sequence[int]) -> list[LineRecord]:
         return [self[int(sample)] for sample in samples]
+
+    def record_keys(self, shard: int) -> np.ndarray:
+        """Sorted keys of all records stored in a shard (read from LMDB keys only, not values)."""
+        with self._env(shard).begin() as txn:
+            cursor = txn.cursor()
+            if not cursor.set_range(_RECORD):
+                return np.zeros(0, dtype=np.int64)
+            keys = itertools.takewhile(
+                lambda key: key.startswith(_RECORD), cursor.iternext(keys=True, values=False)
+            )
+            return np.fromiter((int.from_bytes(key[1:], "big") for key in keys), dtype=np.int64)
 
     def find(self, line_id: str) -> int | None:
         """Sample ID of a line ID, or None."""

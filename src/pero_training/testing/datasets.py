@@ -85,6 +85,7 @@ def synthetic_index(path: Path, length: int, seed: int = 0) -> None:
     rows["height"] = rng.integers(30, 80, length)
     rows["width"] = (rows["height"] * rng.lognormal(2.5, 0.6, length)).clip(8, 20000)
     rows["text_length"] = (rows["width"] / rows["height"] * rng.uniform(1.0, 2.5, length)).clip(1, 2000)
+    rows["nfc_length"] = rows["text_length"]
     rows["source"] = rng.integers(0, 3, length)
     rows["page"] = np.arange(length) // 30 + 1
     rows["line_hash"] = rng.integers(1, 2**63, length)

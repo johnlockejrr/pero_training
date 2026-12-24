@@ -199,11 +199,11 @@ def check_lengths(lengths: torch.Tensor, size: int, name: str) -> None:
 class SourceSlice:
     """A horizontal piece of one source line crop, placed in the input frame of a sample.
 
-    The crop interval ``[crop_start, crop_end)`` (crop frame of line ``line_id``) is resized by ``scale``
-    and placed so that ``crop_start`` lands at input x ``input_start``. ``[text_start, text_end)`` is the
-    range of the line's raw text that the slice shows. For a whole line both intervals are complete; for a
-    partial slice the text range must come from a reliable alignment (#19); choosing it is the job of the
-    window builder (#10), not of this contract.
+    The crop interval ``[crop_start, crop_end)`` (crop frame of line ``line_id``) is resized horizontally
+    by ``scale`` and placed so that ``crop_start`` lands at input x ``input_start``.
+    ``[text_start, text_end)`` is the range of the line's raw text that the slice shows. For a whole line
+    both intervals are complete; for a partial slice the text range must come from a reliable alignment
+    (#19); choosing it is the job of the window builder (#10), not of this contract.
     """
 
     line_id: str

@@ -13,6 +13,7 @@ Columns (all little-endian):
 ``width``          uint32    crop width in pixels
 ``height``         uint16    crop height in pixels
 ``text_length``    uint32    length of the raw transcription in code points
+``nfc_length``     uint32    length of the NFC-normalized transcription in code points
 ``source``         uint16    index into the dataset's ``sources`` table (which may contain null)
 ``split``          uint8     index into the dataset's ``splits`` table (which may contain null)
 ``document``       uint64    hash of the document ID (0 = none)
@@ -31,6 +32,7 @@ from __future__ import annotations
 
 import enum
 import hashlib
+import unicodedata
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
@@ -46,6 +48,7 @@ INDEX_DTYPE = np.dtype(
         ("width", "<u4"),
         ("height", "<u2"),
         ("text_length", "<u4"),
+        ("nfc_length", "<u4"),
         ("source", "<u2"),
         ("split", "u1"),
         ("document", "<u8"),
@@ -117,6 +120,7 @@ def index_row(
         metadata["width"],
         metadata["height"],
         len(metadata["text"]),
+        len(unicodedata.normalize("NFC", metadata["text"])),  # NFC may lengthen text (U+0344 → 2)
         sources.id(metadata.get("source")),
         splits.id(metadata.get("split")),
         string_hash(metadata.get("document_id")),

@@ -60,10 +60,11 @@ def block_permutation(samples: np.ndarray, rng: np.random.Generator, block_size:
     (in random order, shuffled inside) to improve read locality on slow storage."""
     if block_size <= 1:
         return rng.permutation(samples)
-    blocks = np.arange(0, len(samples), block_size)
-    order = rng.permutation(len(blocks))
-    parts = [rng.permutation(samples[blocks[b] : blocks[b] + block_size]) for b in order]
-    return np.concatenate(parts) if parts else samples[:0]
+    # Sort by (random position of the sample's block, random key within the block): a few flat arrays,
+    # no per-block objects.
+    block_position = rng.permutation(-(-len(samples) // block_size))
+    keys = block_position[np.arange(len(samples)) // block_size] + rng.random(len(samples))
+    return np.asarray(samples[np.argsort(keys, kind="stable")])
 
 
 class TrainingSampler:

@@ -21,7 +21,9 @@ All horizontal positions are floats in pixels, `x` growing to the right. Four fr
   `CurvedLineTransform.from_params(geometry.transform)` rebuilds the mapping (`crop_to_page`,
   `page_to_crop`).
 - crop → input: per `SourceSlice` of the sample: `x_input = input_start + scale * (x_crop - crop_start)`,
-  where `scale = input height / crop height`.
+  where `scale` is the *horizontal* scale of the slice: for a crop resized to a whole number of columns,
+  `resized width / crop width`. It is close to `input height / crop height` but not equal, because
+  widths are rounded to whole columns.
 - token → input: `VisualSequence`: token `t` is centred at `x_input = offset + t * stride`, the same for
   every sample of a batch. `VisualSequence.token_range(x_start, x_end)` gives the tokens whose centres lie
   in an input interval.

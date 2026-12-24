@@ -217,13 +217,41 @@ def test_stats_and_validation_cli(tmp_path: Path, capsys: pytest.CaptureFixture[
 def test_benchmark_cli(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     write_dataset(tmp_path / "ds")
     arguments = ["data", "benchmark", str(tmp_path / "ds"), "--batches", "5", "--max-samples", "4"]
-    assert main([*arguments, "--split", "train"]) == 0
+    assert main([*arguments, "--split", "train", "--cold"]) == 0
     result = json.loads(capsys.readouterr().out)
     assert result["selected_lines"] == 20 and result["batches"] == 5
     assert 0 <= result["padding_fraction"] < 1
+    assert result["cold_cache_bytes_evicted"] > 0
 
 
 def test_cli_reports_missing_datasets(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     assert main(["data", "stats", str(tmp_path / "missing")]) == 2
     assert main(["data", "convert", str(tmp_path / "missing"), "--output", str(tmp_path / "out")]) == 2
     assert capsys.readouterr().err.count("error:") == 2
+
+
+def test_validation_detects_duplicate_and_missing_record_references(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    write_dataset(tmp_path / "ds")
+    keys = np.load(tmp_path / "ds" / "index" / "key.npy")
+    keys[6] = keys[5]  # rows 5 and 6 now reference the same record; record 6 is no longer referenced
+    np.save(tmp_path / "ds" / "index" / "key.npy", keys)
+    for column in (
+        "width",
+        "height",
+        "text_length",
+        "nfc_length",
+        "reading_order",
+        "flags",
+        "alignment",
+        "line_hash",
+    ):
+        values = np.load(tmp_path / "ds" / "index" / f"{column}.npy")
+        values[6] = values[5]  # make row 6 consistent with the record it references
+        np.save(tmp_path / "ds" / "index" / f"{column}.npy", values)
+    assert main(["data", "stats", str(tmp_path / "ds"), "--validate"]) == 1
+    validation = json.loads(capsys.readouterr().out)["validation"]
+    assert validation["problems"] == 2
+    assert "sample 6: references the same record as sample 5" in validation["messages"][0]
+    assert "record 6 of shard 0 is not referenced by any index row" in validation["messages"][1]

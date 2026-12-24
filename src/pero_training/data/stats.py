@@ -72,13 +72,45 @@ def dataset_stats(dataset: LineDataset, line_height: int = 48) -> dict[str, Any]
     }
 
 
+def _check_coverage(dataset: LineDataset, report: Callable[[int, str], None]) -> None:
+    """Every stored record is referenced by exactly one index row, and every row by a stored record."""
+    shards, keys = dataset.index["shard"], dataset.index["key"]
+    order = np.lexsort((keys, shards))
+    sorted_shards, sorted_keys = shards[order], keys[order]
+    same = np.flatnonzero((sorted_shards[1:] == sorted_shards[:-1]) & (sorted_keys[1:] == sorted_keys[:-1]))
+    for position in same:
+        sample, other = int(order[position + 1]), int(order[position])
+        report(
+            sample,
+            f"references the same record as sample {other} (shard {shards[sample]}, key {keys[sample]})",
+        )
+    starts = np.searchsorted(sorted_shards, np.arange(len(dataset.meta["shards"]) + 1))
+    if starts[-1] != len(order):
+        sample = int(order[starts[-1]])
+        report(sample, f"references shard {shards[sample]}, which does not exist")
+    for shard, info in enumerate(dataset.meta["shards"]):
+        stored = dataset.record_keys(shard)
+        referenced = np.unique(sorted_keys[starts[shard] : starts[shard + 1]])
+        if len(stored) != info["records"]:
+            report(-1, f"shard {shard} stores {len(stored)} records, dataset.json says {info['records']}")
+        for key in np.setdiff1d(stored, referenced)[:20]:
+            report(-1, f"record {key} of shard {shard} is not referenced by any index row (missing sample)")
+        unreferenced = len(np.setdiff1d(stored, referenced))
+        if unreferenced > 20:
+            report(-1, f"... {unreferenced - 20} more unreferenced records in shard {shard}")
+        for key in np.setdiff1d(referenced, stored)[:20]:
+            sample = int(np.flatnonzero((shards == shard) & (keys == key))[0])
+            report(sample, f"references record {key} of shard {shard}, which is not stored")
+
+
 def validate_dataset(
     dataset: LineDataset,
     max_messages: int = 100,
     progress: Callable[[int], None] | None = None,
 ) -> dict[str, Any]:
-    """Read every record: decode it, check it against the contracts and compare it with its index row.
-    Returns the number of checked records, the number of problems and the first messages."""
+    """Check that the index references every stored record exactly once, then read every record: decode
+    it, check it against the contracts and compare it with its index row. Returns the number of index
+    rows, the number of problems and the first messages."""
     sources = StringTable(list(dataset.sources))
     splits = StringTable(list(dataset.splits), limit=255)
     problems = 0
@@ -90,8 +122,10 @@ def validate_dataset(
         if len(messages) < max_messages:
             messages.append(f"sample {sample}: {message}")
 
+    _check_coverage(dataset, report)
     order = np.lexsort((dataset.index["key"], dataset.index["shard"]))  # read shards sequentially
-    for count, sample in enumerate(order.tolist(), start=1):
+    for count, sample in enumerate(order, start=1):
+        sample = int(sample)
         try:
             metadata, image = dataset.raw(sample)
             record_from_metadata(metadata, decode_image(image))
@@ -114,8 +148,10 @@ def validate_dataset(
 
 
 def process_memory_mb(pid: int) -> dict[str, float]:
-    """Resident (RSS), proportional (PSS: shared pages split between their users) and private (USS)
-    memory of a process in MiB, from Linux ``/proc``; empty where unavailable."""
+    """Resident (RSS), proportional (PSS: shared pages split between their users), private (USS) and
+    anonymous memory of a process in MiB, from Linux ``/proc``; empty where unavailable. RSS, PSS and USS
+    include mapped file pages (LMDB shards, index columns), which are reclaimable page cache; anonymous
+    memory (heap, arrays, tensors) is what the process itself allocated."""
     try:
         with open(f"/proc/{pid}/smaps_rollup", encoding="ascii") as rollup:
             fields = {
@@ -130,6 +166,7 @@ def process_memory_mb(pid: int) -> dict[str, float]:
         "rss": round(fields.get("Rss", 0) / 1024, 1),
         "pss": round(fields.get("Pss", 0) / 1024, 1),
         "uss": round(private / 1024, 1),
+        "anonymous": round(fields.get("Anonymous", 0) / 1024, 1),
     }
 
 
@@ -141,6 +178,24 @@ def _children(pid: int) -> list[int]:
     return children
 
 
+def evict_from_page_cache(path: str | Path) -> int:
+    """Ask the kernel to drop cached pages of a dataset's files (shards and index), so that the next reads
+    come from storage. Works without privileges for files no process has dirty pages in; returns bytes
+    advised. Not available on all platforms (then nothing happens)."""
+    advised = 0
+    root = Path(path)
+    for file in [*root.glob("shards/*.lmdb"), *root.glob("index/*.npy")]:
+        if not hasattr(os, "posix_fadvise"):
+            break
+        descriptor = os.open(file, os.O_RDONLY)
+        try:
+            os.posix_fadvise(descriptor, 0, 0, os.POSIX_FADV_DONTNEED)
+            advised += file.stat().st_size
+        finally:
+            os.close(descriptor)
+    return advised
+
+
 def benchmark_loading(
     path: str,
     limits: BatchLimits,
@@ -148,8 +203,11 @@ def benchmark_loading(
     workers: int = 0,
     splits: list[str] | None = None,
     seed: int = 0,
+    cold: bool = False,
 ) -> dict[str, Any]:
-    """Measure startup latency, loading throughput and padding of training batches read from ``path``."""
+    """Measure startup latency, loading throughput and padding of training batches read from ``path``.
+    With ``cold``, the dataset's files are evicted from the page cache first."""
+    evicted = evict_from_page_cache(path) if cold else 0
     baseline = process_memory_mb(os.getpid())
     started = time.perf_counter()
     dataset = LineDataset(path)
@@ -179,7 +237,8 @@ def benchmark_loading(
         "main_memory_mb_before_opening": baseline,
         "main_memory_mb_while_loading": process_memory_mb(os.getpid()),
         "worker_memory_mb_max": {
-            key: max((m.get(key, 0.0) for m in workers_memory), default=0.0) for key in ("rss", "pss", "uss")
+            key: max((m.get(key, 0.0) for m in workers_memory), default=0.0)
+            for key in ("rss", "pss", "uss", "anonymous")
         },
     }
     del batch, iterator, loader
@@ -198,5 +257,6 @@ def benchmark_loading(
         "mean_batch_size": round(lines / count, 2),
         "padding_fraction": round(1 - content / padded, 4) if padded else 0.0,
         "workers": workers,
+        "cold_cache_bytes_evicted": evicted,
         **memory,
     }

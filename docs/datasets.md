@@ -39,7 +39,7 @@ Records are read one at a time when a batch is loaded. Nothing is decoded at sta
 
 - shard and record key;
 - width and height;
-- raw text length;
+- text length, raw and after NFC normalization (NFC can lengthen a text: U+0344 becomes two code points);
 - source and split (IDs into the small `sources`/`splits` tables of `dataset.json`);
 - 64-bit hashes of the document and page IDs;
 - reading order;
@@ -123,7 +123,7 @@ function of the seed, the rank and the world size.
 ## Batching
 
 `DynamicBatchSampler(index, samples, limits, pool_size, shuffle, seed, rank, start)` takes a stream of
-sample IDs in pools of `pool_size`. It sorts each pool by model-input width, then text length, and cuts it
+sample IDs in pools of `pool_size`. It sorts each pool by model-input width, then target length, and cuts it
 greedily into batches within `BatchLimits`:
 
 | Limit | Meaning |
@@ -131,9 +131,14 @@ greedily into batches within `BatchLimits`:
 | `max_samples` | samples per batch |
 | `max_pixels` | padded input pixels: `samples × max input width × line_height` |
 | `max_visual_tokens` | padded visual tokens: `samples × ceil(max input width / visual_stride)` |
-| `max_text_length` | padded text: `samples × max raw text length` (code points; an upper bound for character tokenizers) |
+| `max_target_length` | padded targets: `samples × max target length` |
 
 The input width is `ceil(width × line_height / height)`, the width of a crop scaled to the model height.
+
+The target length of a sample is the number of character tokens its text produces after the
+`normalization` of the limits (`nfc`, the default, or `identity`; the `nfc_length` or `text_length`
+column), plus `target_overhead` special tokens per sample. Use 0 for CTC, and the number of tokens the
+decoder targets add for autoregressive models (e.g. 1 for EOS).
 With `shuffle`, the batches of each pool are emitted in random order. Evaluation uses `shuffle=False`.
 
 **Oversized samples.** Batching never truncates targets or trims images. A sample that does not fit the
@@ -145,7 +150,9 @@ crop inside lines need reliable alignments and are built by #10 on top of this A
 DataLoader. The batch sampler runs in each rank's main process. Workers only read and collate the samples
 of the batches they receive, so the batches do not depend on the number of workers. `LineCollator`
 resizes each crop to the line height, keeping its aspect ratio. It pads on the right with zeros, scales to
-[0, 1] and returns a `LineBatch`, with whole-line placements, true context widths and raw texts.
+[0, 1] and returns a `LineBatch`, with whole-line placements, true context widths and raw texts. A
+placement uses the actual horizontal scale `resized width / crop width`, so the crop maps exactly onto
+its resized columns even though the width is rounded to whole columns.
 Configurable preprocessing and augmentation are #18.
 
 **Checkpoints and restart.** The batch stream of a rank is determined by the seed, the rank, the world
@@ -167,8 +174,14 @@ and order do not depend on sharding (tested).
 - distributions of width, height, input width and text length;
 - geometry and alignment coverage.
 
-`--validate` also reads every record in storage order. It decodes the record, checks it against the data
-contracts and compares it with its index row. It exits with code 1 if it finds problems.
+`--validate` also:
+
+- checks that the index references every stored record exactly once, and reports rows that share a
+  record, records no row references (missing samples) and rows that reference absent records;
+- reads every record in storage order, decodes it, checks it against the data contracts and compares it
+  with its index row.
+
+It exits with code 1 if it finds problems.
 
 ## Benchmarks
 
@@ -179,44 +192,75 @@ contracts and compares it with its index row. It exits with code 1 if it finds p
 - padding;
 - memory of the main process and of the workers (Linux).
 
-Memory figures are RSS, PSS (shared pages split between the processes that use them) and USS (private
-memory). `benchmarks/synthetic_index.py` measures selection, sampling and batching on a large synthetic
-index with no records.
+Memory figures are RSS, PSS (shared pages split between the processes that use them), USS (private
+memory) and anonymous memory (what the process allocated: heap, arrays, tensors). RSS, PSS and USS also
+count mapped shard and index pages, which are reclaimable page cache. `--cold` evicts the dataset's files
+from the page cache first (`posix_fadvise`, no privileges needed). `benchmarks/synthetic_index.py`
+measures selection, sampling and batching on a large synthetic index with no records.
 
-The figures below come from a Ryzen 5 2600X (6 cores) with the dataset on a SATA SSD, with a warm page
-cache.
+All figures: Ryzen 5 2600X (6 cores, 12 threads), dataset on a local SATA SSD, batches of 32 training
+lines, 48 px JPEG crops, one shard per dataset, two runs per row unless noted.
 
-**Records** (`data benchmark`). The dataset is OCR_Brno_HWR: 4,415 lines, 48 px JPEG crops, 55 MB, one
-shard. 3,445 training lines were used, with batches of 32 lines.
+**Records** (`data benchmark`):
 
-| Workers | Lines/s (2 runs) | First batch | Padding | Main process USS | Max worker PSS / USS |
+| Dataset | Lines (train) | Size |
+|---|---|---|
+| Brno_HWR (handwriting) | 4,415 (3,445) | 55 MB |
+| IAM (handwriting) | 13,353 (10,657) | 205 MB |
+| READ, first 4,000 pages (handwriting) | 68,618 (54,156) | 1.1 GB |
+
+| Dataset | Workers | Warm cache, lines/s | Cold cache, lines/s | First batch (warm / cold) | Padding |
 |---|---|---|---|---|---|
-| 0 | 2,600–3,800 | 0.02–0.04 s | 1.2 % | 634 MB (527 MB before opening) | – |
-| 4 | 5,200–5,400 | 0.08 s | 1.2 % | 236 MB | 244 / 180 MB |
-| 8 | 6,550–6,750 | 0.14 s | 1.2 % | 237 MB | 154 / 115 MB |
+| Brno_HWR | 0 | 2,600–3,800 | – | 0.02–0.04 s | 1.2 % |
+| Brno_HWR | 4 | 5,200–5,400 | – | 0.08 s | 1.2 % |
+| Brno_HWR | 8 | 6,550–6,750 | – | 0.14 s | 1.2 % |
+| IAM | 0 | 2,900–3,200 | 1,300 | 0.03 / 0.05 s | 1.4 % |
+| IAM | 4 | 4,150 | 2,900–3,000 | 0.09–0.11 / 0.12 s | 1.4 % |
+| IAM | 8 | 5,100–5,200 | 4,300 | 0.15–0.16 / 0.17 s | 1.4 % |
+| READ | 0 | 2,850–2,950 | 1,150 | 0.03 / 0.05 s | 2.8 % |
+| READ | 4 | 3,450–3,500 | 2,450–2,500 | 0.10 / 0.12 s | 2.8 % |
+| READ | 8 | 4,600–4,750 | 3,750 | 0.15–0.17 / 0.17–0.18 s | 2.8 % |
 
-About 530 MB of the main process is the PyTorch import. Workers are forked from it, so their RSS counts
-shared pages; PSS and USS are the meaningful figures.
+Memory (one run, warm cache). About 530 MB of the main process (290 MB anonymous) is the PyTorch import,
+before the dataset is opened:
+
+| Dataset | Workers | Main process while loading: USS / anonymous | Largest worker: PSS / USS |
+|---|---|---|---|
+| IAM | 0 | 791 / 386 MB | – |
+| IAM | 8 | 237 / 292 MB | 225 / 171 MB |
+| READ | 0 | 842 / 382 MB | – |
+| READ | 4 | 277 / 292 MB | 419 / 338 MB |
+| READ | 8 | 278 / 293 MB | 230 / 180 MB |
+
+Observations:
+
+- Without workers, the main process allocates about 95 MB while loading, the same for both datasets. The
+  rest of its USS growth is mapped shard pages (reclaimable), which grows with the share of the dataset
+  read.
+- Workers are forked from the main process, so their RSS and anonymous memory count pages shared with
+  it. PSS is the meaningful per-worker figure: 170–420 MB, and it does not grow with dataset size.
+- Throughput scales with workers up to the 6 physical cores. Cold reads from the SATA SSD cost about
+  60 % of throughput without workers, 30 % with 4 and 15–20 % with 8, as workers overlap reads.
+- READ lines are wider (95th percentile 1,105 px against 875 px for IAM), so it loads fewer lines per
+  second.
 
 **Index** (`benchmarks/synthetic_index.py --lines 10000000`). The test selected 10M samples, applied
 source weights, filtered samples that do not fit alone, and used pools of 4,096.
 
-- Time to the first batch IDs: 1.65 s.
+- Time to the first batch IDs: 1.5–1.65 s (two runs).
 - Throughput: about 19,000 batch IDs/s (1.1M sample IDs/s).
 - Skipping 10,000 batches on resume: 1.0 s.
-- Memory: about 380 MB on top of the PyTorch import. Of this, about 120 MB is memory-mapped index columns
-  shared through the page cache. The rest is four int64 arrays: the selection, the group members, the
-  pass permutation, and a temporary.
+- Memory: about 380 MB RSS on top of the PyTorch import, of which about 260 MB is anonymous: four int64
+  arrays (the selection, the group members, the pass permutation and a temporary). The rest is
+  memory-mapped index columns, shared through the page cache.
 
 **Not measured yet:**
 
-- a representative 10k–100k-line subset;
-- the full 10M+ line dataset with real records;
-- a cold page cache;
-- local NVMe compared with shared storage or a local shard cache.
+- the full 10M+ line dataset with real records, and datasets of several shards;
+- local NVMe compared with shared storage (NFS) or a local shard cache.
 
-These need maintainer data and hardware; run `pero-training data benchmark` there and add the results
-here.
+These need large storage outside this development setup; run `pero-training data benchmark` (with and
+without `--cold`) there and add the results here.
 
 ## Limitations
 
@@ -224,7 +268,7 @@ here.
 - Duplicate line IDs across units are detected only when the writer is closed.
 - There is no per-record sampling weight, only weights per source (group). A weight column can be added
   to the index format.
-- Text length in the index is the raw code-point length. Limits for subword tokenizers will need a cached
+- The index stores character-token lengths (raw and NFC). Limits for subword tokenizers will need a cached
   tokenized length (#6/#11).
 - LMDB opens every shard of a dataset in each process that reads it. With the default 4 GiB shards,
   that is about 25 handles for a 100 GB dataset.

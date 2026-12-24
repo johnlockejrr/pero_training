@@ -16,7 +16,8 @@ from pero_training.data.batching import (
 )
 from pero_training.data.lmdb import LineDataset, ShardedLmdbWriter, write_units
 from pero_training.data.sampling import TrainingSampler, evaluation_samples, select_samples
-from pero_training.testing.datasets import synthetic_units
+from pero_training.testing.datasets import synthetic_record, synthetic_units
+from pero_training.text.normalization import NormalizationPolicy, NormalizedText
 
 
 def make_dataset(path: Path, shard_bytes: int = 1 << 30) -> LineDataset:
@@ -31,13 +32,13 @@ def dataset(tmp_path_factory: pytest.TempPathFactory) -> LineDataset:
     return make_dataset(tmp_path_factory.mktemp("batching") / "ds")
 
 
-LIMITS = BatchLimits(line_height=16, max_samples=8, max_pixels=16 * 400, max_text_length=40)
+LIMITS = BatchLimits(line_height=16, max_samples=8, max_pixels=16 * 400, max_target_length=40)
 
 
 def batch_size(batch: list[int], dataset: LineDataset, limits: BatchLimits) -> tuple[int, int, int]:
     index = dataset.index
     widths = input_widths(index["width"][batch], index["height"][batch], limits.line_height)
-    return len(batch), int(widths.max()), int(index["text_length"][batch].max())
+    return len(batch), int(widths.max()), int(limits.target_lengths(index, np.array(batch)).max())
 
 
 def test_input_widths_keep_aspect_ratio() -> None:
@@ -59,7 +60,7 @@ def test_pack_respects_limits_and_is_greedy() -> None:
         max_pixels=10 * 1200,
         max_visual_tokens=150,
         visual_stride=4,
-        max_text_length=200,
+        max_target_length=200,
     )
     batches = pack(widths, texts, limits)
     assert np.concatenate(batches).tolist() == list(range(500))
@@ -72,7 +73,7 @@ def test_pack_respects_limits_and_is_greedy() -> None:
 
 
 def test_fits_alone_selects_samples_that_can_be_batched(dataset: LineDataset) -> None:
-    limits = BatchLimits(line_height=16, max_pixels=16 * 60, max_text_length=6)
+    limits = BatchLimits(line_height=16, max_pixels=16 * 60, max_target_length=6)
     samples = np.arange(len(dataset))
     mask = limits.fits_alone(dataset.index, samples)
     widths = input_widths(dataset.index["width"], dataset.index["height"], 16)
@@ -144,3 +145,42 @@ def test_workers_and_sharding_do_not_change_batches(dataset: LineDataset, tmp_pa
     for other in (loaded(dataset, workers=2), loaded(sharded, workers=0), loaded(sharded, workers=2)):
         assert [ids for ids, _ in other] == [ids for ids, _ in reference]
         assert all(torch.equal(a, b) for (_, a), (_, b) in zip(other, reference, strict=True))
+
+
+def test_target_budget_counts_normalized_characters_and_special_tokens(tmp_path: Path) -> None:
+    texts = ["\u0344", "a\u0344b", "e\u0301", "abc"]  # NFC expands U+0344 to two code points
+    writer = ShardedLmdbWriter(tmp_path / "ds", "png")
+    writer.write_unit("u", [synthetic_record(f"l{i}", text=t) for i, t in enumerate(texts)], {})
+    writer.close({})
+    index = LineDataset(tmp_path / "ds").index
+    nfc = [len(NormalizedText.from_raw(t, NormalizationPolicy.NFC).text) for t in texts]
+    assert nfc == [2, 3, 1, 3]  # "a" + U+0308 composes to "ä"; U+0301 stays
+    assert index["nfc_length"].tolist() == nfc and index["text_length"].tolist() == [1, 3, 2, 3]
+    samples = np.arange(4)
+    assert BatchLimits(max_target_length=1).fits_alone(index, samples).tolist() == [False, False, True, False]
+    identity = BatchLimits(max_target_length=1, normalization="identity")
+    assert identity.fits_alone(index, samples).tolist() == [True, False, False, False]
+    with_eos = BatchLimits(max_target_length=3, target_overhead=1)
+    assert with_eos.target_lengths(index).tolist() == [3, 4, 2, 4]
+    assert with_eos.fits_alone(index, samples).tolist() == [True, False, True, False]
+    # Padded budget: 2 samples x max target length (with overhead).
+    batches = list(
+        DynamicBatchSampler(
+            index, samples, BatchLimits(max_target_length=8, target_overhead=1), shuffle=False
+        )
+    )
+    for batch in batches:
+        assert len(batch) * max(with_eos.target_lengths(index, np.array(batch))) <= 8
+
+
+def test_collator_placement_matches_rounded_resize_width() -> None:
+    record = LineRecord("a", np.full((32, 33, 3), 200, np.uint8), "abc")  # 33 * 48 / 32 = 49.5 → 50
+    batch = LineCollator(line_height=48)([record, LineRecord("b", np.zeros((48, 80, 3), np.uint8), "x")])
+    line = batch.placements[0].slices[0]
+    assert batch.images.shape[3] == 80 and batch.context_widths().tolist() == [50, 80]
+    assert line.input_end == pytest.approx(50.0)
+    assert line.crop_to_input(33) == pytest.approx(50.0) and line.crop_to_input(16.5) == pytest.approx(25.0)
+    assert line.input_to_crop(50) == pytest.approx(33.0)
+    content = batch.content_mask()[0]
+    assert content[:50].all() and not content[50:].any()  # the last resized column is content
+    assert torch.all(batch.images[0, :, :, :50] > 0.7) and torch.all(batch.images[0, :, :, 50:] == 0.0)

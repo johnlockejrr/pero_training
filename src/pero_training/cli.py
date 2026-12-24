@@ -157,9 +157,12 @@ def _data_benchmark(args: argparse.Namespace) -> int:
         line_height=args.line_height,
         max_samples=args.max_samples,
         max_pixels=args.max_pixels,
-        max_text_length=args.max_text_length,
+        max_target_length=args.max_target_length,
+        target_overhead=args.target_overhead,
     )
-    result = benchmark_loading(args.dataset, limits, args.batches, args.workers, args.split or None)
+    result = benchmark_loading(
+        args.dataset, limits, args.batches, args.workers, args.split or None, cold=args.cold
+    )
     sys.stdout.write(json.dumps(result, indent=2) + "\n")
     return 0
 
@@ -186,9 +189,13 @@ def _add_data_commands(commands: argparse._SubParsersAction[argparse.ArgumentPar
     bench.add_argument("--workers", type=int, default=0)
     bench.add_argument("--split", action="append", default=[], help="use only these splits (repeatable)")
     bench.add_argument("--line-height", type=int, default=48)
+    bench.add_argument("--cold", action="store_true", help="evict the dataset from the page cache first")
     bench.add_argument("--max-samples", type=int, default=32, help="samples per batch")
     bench.add_argument("--max-pixels", type=int, help="padded pixels per batch")
-    bench.add_argument("--max-text-length", type=int, help="padded characters per batch")
+    bench.add_argument(
+        "--max-target-length", type=int, help="padded target tokens (NFC characters) per batch"
+    )
+    bench.add_argument("--target-overhead", type=int, default=0, help="special tokens per target (e.g. EOS)")
     bench.set_defaults(handler=_data_benchmark)
 
 
