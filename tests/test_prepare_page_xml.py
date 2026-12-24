@@ -68,3 +68,42 @@ def test_page_2010_point_elements() -> None:
 def test_invalid_documents(data: bytes) -> None:
     with pytest.raises(PageXmlError):
         parse_page_xml(data)
+
+
+def page_with_reading_order(order: str, regions: str = "A B C D E") -> bytes:
+    region_xml = "".join(
+        f'<TextRegion id="{r}"><TextLine id="{r}1"><Baseline points="0,0 9,0"/></TextLine></TextRegion>'
+        for r in regions.split()
+    )
+    return (
+        '<PcGts xmlns="http://schema.primaresearch.org/PAGE/gts/pagecontent/2019-07-15">'
+        '<Page imageFilename="a"'
+        f' imageWidth="10" imageHeight="10"><ReadingOrder>{order}</ReadingOrder>{region_xml}</Page></PcGts>'
+    ).encode()
+
+
+def regions_in_order(data: bytes) -> list[str]:
+    return [line.region_id for line in parse_page_xml(data).lines]
+
+
+def test_nested_ordered_groups_keep_local_indices() -> None:
+    order = """<OrderedGroup id="root">
+      <OrderedGroupIndexed id="g2" index="1">
+        <RegionRefIndexed index="1" regionRef="D"/><RegionRefIndexed index="0" regionRef="C"/>
+      </OrderedGroupIndexed>
+      <OrderedGroupIndexed id="g1" index="0">
+        <RegionRefIndexed index="0" regionRef="A"/><RegionRefIndexed index="1" regionRef="B"/>
+      </OrderedGroupIndexed>
+    </OrderedGroup>"""
+    assert regions_in_order(page_with_reading_order(order)) == ["A", "B", "C", "D", "E"]
+
+
+def test_unordered_groups_and_group_region_refs() -> None:
+    order = """<OrderedGroup id="root">
+      <UnorderedGroupIndexed id="u" index="1"><RegionRef regionRef="E"/><RegionRef regionRef="C"/>
+      </UnorderedGroupIndexed>
+      <OrderedGroupIndexed id="t" index="0" regionRef="B"><RegionRefIndexed index="0" regionRef="D"/>
+      </OrderedGroupIndexed>
+    </OrderedGroup>"""
+    # The table region B precedes its members; the unordered group keeps document order; A is unlisted.
+    assert regions_in_order(page_with_reading_order(order)) == ["B", "D", "E", "C", "A"]

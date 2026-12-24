@@ -141,23 +141,34 @@ class LineCropper:
 
 
 def word_alignment(line: LineAnnotation, text: str, transform: CurvedLineTransform) -> Alignment | None:
-    """Alignment of PAGE words to the crop, if the words occur in ``text`` in order and their crop x
-    extents are monotonic; None otherwise (inconsistent word annotations are not used)."""
+    """Alignment of PAGE words to the crop, or None when the words do not determine it unambiguously.
+
+    The words are used only if every word has a polygon and a non-empty text, and the words, in document
+    order, cover the transcription exactly: each word starts at the next non-whitespace character and
+    only whitespace lies between, before and after them. Their crop x extents must also be monotonic.
+    Anything else (missing geometry, extra or missing words, different spelling) gives None; a word is
+    never matched to text by searching, which could pick the wrong occurrence of a repeated word.
+    """
     if not line.words:
         return None
     spans: list[AlignedSpan] = []
     cursor = 0
     for word in line.words:
-        start = text.find(word.text, cursor)
-        if start < 0:
+        if word.polygon is None or not word.text:
             return None
-        cursor = start + len(word.text)
+        while cursor < len(text) and text[cursor].isspace():
+            cursor += 1
+        if not text.startswith(word.text, cursor):
+            return None
+        start, cursor = cursor, cursor + len(word.text)
         u = transform.page_to_crop(word.polygon)[:, 0]
         x_start = float(np.clip(u.min(), 0, transform.width))
         x_end = float(np.clip(u.max(), 0, transform.width))
         if spans and x_start < spans[-1].x_start:
             return None
         spans.append(AlignedSpan(start, cursor, x_start, x_end))
+    if text[cursor:].strip():
+        return None
     covered = sum(s.text_end - s.text_start for s in spans)
     status = AlignmentStatus.ALIGNED if covered == len(text) else AlignmentStatus.PARTIAL
     return Alignment(AlignmentSource.PAGE_WORD, status, tuple(spans), provenance="page-xml-words")

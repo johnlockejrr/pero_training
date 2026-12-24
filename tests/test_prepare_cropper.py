@@ -104,3 +104,46 @@ def test_words_that_do_not_spell_the_text_are_ignored(tmp_path: Path) -> None:
     image = cv2.imread(str(tmp_path / "p.png"))
     cropped = LineCropper(CropConfig()).crop(image, page.lines[0], "something else")
     assert cropped.alignment is None
+
+
+def word(text: str | None, x0: float, x1: float, polygon: bool = True) -> object:
+    from pero_training.prepare.page_xml import WordAnnotation
+
+    box = np.array([[x0, 30.0], [x1, 30.0], [x1, 60.0], [x0, 60.0]]) if polygon else None
+    return WordAnnotation("w", box, text)
+
+
+def straight_transform():  # type: ignore[no-untyped-def]
+    from pero_training.prepare.transform import CurvedLineTransform
+
+    return CurvedLineTransform(np.array([[0.0, 50.0], [200.0, 50.0]]), top=20, height=40, baseline_row=20)
+
+
+@pytest.mark.parametrize(
+    ("text", "words"),
+    [
+        ("foo foo", [("foo", 0, 25, False), ("foo", 60, 90, True)]),  # first word without polygon
+        ("foo foo", [("foo", 60, 90, True)]),  # a word is missing
+        ("foo foo", [(None, 0, 25, True), ("foo", 60, 90, True)]),  # a word without text
+        ("foo bar", [("foo", 0, 25, True), ("baz", 60, 90, True)]),  # different spelling
+        ("foo bar baz", [("foo", 0, 25, True), ("bar", 60, 90, True)]),  # text not covered
+        ("foo bar", [("bar", 0, 25, True), ("foo", 60, 90, True)]),  # wrong order
+    ],
+)
+def test_incomplete_or_inconsistent_words_give_no_alignment(
+    text: str, words: list[tuple[object, ...]]
+) -> None:
+    from pero_training.prepare.cropper import word_alignment
+
+    annotation = line(text=text, words=tuple(word(t, a, b, p) for t, a, b, p in words))  # type: ignore[arg-type]
+    assert word_alignment(annotation, text, straight_transform()) is None
+
+
+def test_repeated_words_get_their_own_occurrence() -> None:
+    from pero_training.prepare.cropper import word_alignment
+
+    annotation = line(text=" foo foo,", words=(word("foo", 0, 25), word("foo", 60, 90), word(",", 91, 95)))
+    alignment = word_alignment(annotation, " foo foo,", straight_transform())  # type: ignore[arg-type]
+    assert alignment is not None
+    assert [(s.text_start, s.text_end) for s in alignment.spans] == [(1, 4), (5, 8), (8, 9)]
+    assert alignment.spans[1].x_start == pytest.approx(60.0)

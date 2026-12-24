@@ -8,7 +8,7 @@ import pytest
 
 from pero_training.cli import main
 from pero_training.config import CropConfig
-from pero_training.data.directory import DirectoryDatasetWriter, read_directory_dataset
+from pero_training.data.directory import DirectoryDatasetWriter, image_path, read_directory_dataset
 from pero_training.prepare.pipeline import (
     Grouping,
     PreparationError,
@@ -179,7 +179,7 @@ def test_line_list_import(tmp_path: Path) -> None:
     ]
     assert records[0].geometry is None
     # PNG input in a PNG dataset is copied byte for byte.
-    assert (tmp_path / "out" / "images" / "a-1.png").read_bytes() == (images / "a-1.png").read_bytes()
+    assert (tmp_path / "out" / image_path("a-1", "png")).read_bytes() == (images / "a-1.png").read_bytes()
 
 
 def test_cli_prepare_page_xml(pages: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
@@ -204,3 +204,35 @@ def test_cli_prepare_page_xml(pages: Path, tmp_path: Path, capsys: pytest.Captur
     assert {r.height for r in read_directory_dataset(output)} == {40}
     assert main(arguments) == 2  # the output exists and is finished
     assert "already contains" in capsys.readouterr().err
+
+
+def test_parallel_execution_is_bounded(tmp_path: Path) -> None:
+    from pero_training.prepare.pipeline import LineChunkTask, _run, process_line_chunk
+
+    drawn = []
+
+    def tasks():  # type: ignore[no-untyped-def]
+        for index in range(50):
+            drawn.append(index)
+            yield LineChunkTask(f"u{index}", (), tmp_path, Grouping(), "png", False)
+
+    results = _run(process_line_chunk, tasks(), workers=2)
+    first = next(results)
+    assert first.unit == "u0"
+    assert len(drawn) <= 2 * 2 + 1  # never more than 2 * workers tasks in flight
+    assert [r.unit for r in results] == [f"u{i}" for i in range(1, 50)]
+
+
+def test_equal_list_names_get_distinct_units(tmp_path: Path) -> None:
+    images = tmp_path / "images"
+    images.mkdir()
+    for name in ["a", "b"]:
+        cv2.imwrite(str(images / f"{name}.png"), np.full((8, 8, 3), 100, dtype=np.uint8))
+    for directory, name in [("one", "a"), ("two", "b")]:
+        (tmp_path / directory).mkdir()
+        (tmp_path / directory / "lines.all").write_text(f"{name}.png text\n", encoding="utf-8")
+    writer = DirectoryDatasetWriter(tmp_path / "out", "png")
+    lists = [str(tmp_path / "one" / "lines.all"), str(tmp_path / "two" / "lines.all")]
+    summary = prepare_line_lists(lists, images, writer, Grouping())
+    assert summary["units"] == 2 and summary["written"] == 2
+    assert writer.completed_units() == {"0:lines.all:0", "1:lines.all:0"}

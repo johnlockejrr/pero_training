@@ -9,11 +9,13 @@ from __future__ import annotations
 
 import glob
 import hashlib
+import itertools
 import logging
 import multiprocessing
 import re
-from collections import Counter
+from collections import Counter, deque
 from collections.abc import Callable, Iterable, Iterator, Sequence
+from concurrent.futures import Future, ProcessPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -263,11 +265,22 @@ def process_line_chunk(task: LineChunkTask) -> UnitResult:
 
 
 def _run(worker: Callable[[Any], UnitResult], tasks: Iterable[Any], workers: int) -> Iterator[UnitResult]:
+    """Results of ``worker`` over ``tasks`` in task order. With workers, at most ``2 * workers`` tasks are
+    submitted but not yet consumed, so memory stays bounded even when the consumer (the writer) or an
+    early task is slow."""
     if workers <= 0:
         yield from map(worker, tasks)
         return
-    with multiprocessing.get_context("spawn").Pool(workers) as pool:
-        yield from pool.imap(worker, tasks, chunksize=1)
+    iterator = iter(tasks)
+    with ProcessPoolExecutor(workers, mp_context=multiprocessing.get_context("spawn")) as executor:
+        pending: deque[Future[UnitResult]] = deque(
+            executor.submit(worker, task) for task in itertools.islice(iterator, 2 * workers)
+        )
+        while pending:
+            result = pending.popleft().result()
+            for task in itertools.islice(iterator, 1):
+                pending.append(executor.submit(worker, task))
+            yield result
 
 
 def _write_all(writer: DatasetWriter, results: Iterable[UnitResult], total: int) -> dict[str, Any]:
@@ -373,7 +386,7 @@ def prepare_line_lists(
     counts = {"units": 0, "resumed_units": 0}
 
     def tasks() -> Iterator[LineChunkTask]:
-        for list_path in (Path(p) for p in lists):
+        for list_number, list_path in enumerate(Path(p) for p in lists):
             chunk: list[tuple[str, str]] = []
             index = 0
             entries = read_line_list(list_path)
@@ -381,7 +394,7 @@ def prepare_line_lists(
                 chunk = [entry for _, entry in zip(range(chunk_size), entries, strict=False)]
                 if not chunk:
                     break
-                unit = f"{list_path.name}:{index}"
+                unit = f"{list_number}:{list_path.name}:{index}"  # unique even for equal file names
                 index += 1
                 counts["units"] += 1
                 if unit in completed:

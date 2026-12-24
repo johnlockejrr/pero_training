@@ -25,9 +25,11 @@ Sharded LMDB output (#2) will use the same preparation code.
 - The page image is looked up in `--images` (default: the XML file's directory): the `imageFilename` as
   given, its base name, then any file with a known image extension whose stem is the `imageFilename` stem
   or the XML stem (e.g. `Brno_HWR-00001.xml` ↔ `Brno_HWR-00001.jpg` when `imageFilename="00001"`).
-- Lines follow the page reading order: regions listed in `ReadingOrder` first, in its order, then the
-  remaining regions in document order; lines in document order within a region. `reading_order` is the
-  line's index in that order.
+- Lines follow the page reading order. The `ReadingOrder` hierarchy is traversed depth-first: members of
+  an ordered group are sorted by their (group-local) `index`, unordered groups keep document order, and a
+  group that references a region itself (e.g. a table) puts that region before its members. Regions not
+  listed follow in document order. Lines are in document order within a region. `reading_order` is the
+  line's index in the resulting order.
 
 ## Line geometry and crops
 
@@ -64,9 +66,12 @@ The transcription is the line's first `TextEquiv/Unicode`, stored unchanged. Lin
 `TextEquiv` (`no_text`) or with a whitespace-only transcription (`empty_text`, unless `--keep-empty`)
 are skipped.
 
-If the line's `Word` elements spell out its transcription in order, their polygons become a
-`page_word` alignment (text ranges with crop x extents); otherwise the words are ignored and counted
-under `notes.words_not_aligned`.
+A line's `Word` elements become a `page_word` alignment (text ranges with crop x extents) only if they
+determine it unambiguously: every word has a polygon and a text, and the words, in document order, cover
+the transcription exactly (each starts at the next non-whitespace character; only whitespace between,
+before and after them), with monotonic x extents. Otherwise the words are ignored and counted under
+`notes.words_not_aligned`; words are never matched by searching the text, which could assign a repeated
+word to the wrong occurrence.
 
 ## Splits and documents
 
@@ -83,11 +88,24 @@ Nothing is silently replaced: unusable lines and pages are skipped and counted b
 are logged and the first 1000 are kept in `dataset.json`.
 
 `--workers N` processes pages in N processes. Results are written in input order, so the output does not
-depend on N. Line lists are streamed in chunks of 1000 lines.
+depend on N. At most 2 × N pages (or list chunks) are in flight, so memory stays bounded when the writer
+or an early page is slow. Line lists are streamed in chunks of 1000 lines.
 
-An interrupted preparation continues with `--resume`: completed pages (or list chunks) are skipped and
-records of an interrupted one are dropped and redone. A resumed run must use the same settings (inputs,
-grouping, crop config, image format); otherwise it is refused.
+**Line IDs must be unique** across the dataset. Page-XML line IDs are unique by construction (unique page
+IDs, unique line IDs within a page); line-list IDs come from the image paths, and the same path listed
+twice (in one list or in several) is an error that stops the preparation. Duplicates are detected
+without keeping all IDs in memory: image paths are an injective function of the line ID and image files
+are created exclusively, so an existing file means a duplicate. Nothing is overwritten.
+
+An interrupted preparation continues with `--resume`: committed pages (or list chunks) are skipped and an
+interrupted one is undone and redone. Each unit is committed in this order: `pending.json` (the unit and
+its image paths), the image files, its manifest entries, its entry in `completed.jsonl`, removal of
+`pending.json`; journal writes are synced. On resume a torn last line of either journal and the manifest
+entries and images of the uncommitted unit are removed; damage to committed entries is reported as
+corruption instead of being repaired. Recovery streams the journals, so it needs little memory.
+
+A resumed run must use the same settings (inputs, grouping, crop config, image format); otherwise it is
+refused. The input files themselves must not change between the runs: their contents are not checked.
 
 ## Output
 
@@ -97,8 +115,9 @@ A directory dataset (`pero_training/data/directory.py`):
 dataset.json      format version, settings, totals (written when the preparation completes)
 settings.json     settings of the run (checked on resume)
 manifest.jsonl    one record per line: image path, text, IDs, reading order, split, geometry, alignment
-completed.jsonl   completed units with their statistics
-images/<page ID>/<line id>.jpg
+completed.jsonl   committed units with their statistics
+pending.json      the unit being committed (only during writing or after a crash)
+images/<xx>/<line ID, URL-encoded>.jpg     (xx: first two hex digits of the SHA-1 of the line ID)
 ```
 
 `read_directory_dataset(path)` returns the records as `LineRecord`s. Images are JPEG (quality 95) by

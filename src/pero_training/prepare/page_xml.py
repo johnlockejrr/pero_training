@@ -22,9 +22,11 @@ class PageXmlError(ValueError):
 
 @dataclass(frozen=True, slots=True)
 class WordAnnotation:
+    """A PAGE ``Word`` in document order; incomplete words are kept so that the order stays complete."""
+
     word_id: str
-    polygon: np.ndarray  # [N, 2] page points
-    text: str
+    polygon: np.ndarray | None  # [N, 2] page points; None if missing or malformed
+    text: str | None  # None if the word has no TextEquiv
 
 
 @dataclass(frozen=True, slots=True)
@@ -106,14 +108,45 @@ def _heights(custom: str | None) -> tuple[float, float] | None:
     return float(values[0]), float(values[1])
 
 
+_REGION_REFS = {"RegionRef", "RegionRefIndexed"}
+_ORDERED_GROUPS = {"OrderedGroup", "OrderedGroupIndexed"}
+_UNORDERED_GROUPS = {"UnorderedGroup", "UnorderedGroupIndexed"}
+
+
+def _index(element: ET.Element) -> int:
+    value = element.get("index", "")
+    return int(value) if value.lstrip("-").isdigit() else 2**31
+
+
+def _visit_group(group: ET.Element, out: list[str]) -> None:
+    """Append region IDs of a reading-order group depth-first. Indices order the members of an ordered
+    group locally; unordered groups keep document order. A group may itself reference a region (e.g. a
+    table), which then precedes its members."""
+    if group.get("regionRef"):
+        out.append(group.get("regionRef", ""))
+    members = [c for c in group if _local(c.tag) in _REGION_REFS | _ORDERED_GROUPS | _UNORDERED_GROUPS]
+    if _local(group.tag) in _ORDERED_GROUPS:
+        members.sort(key=_index)  # stable: members without an index keep document order, at the end
+    for member in members:
+        if _local(member.tag) in _REGION_REFS:
+            if member.get("regionRef"):
+                out.append(member.get("regionRef", ""))
+        else:
+            _visit_group(member, out)
+
+
 def _region_order(page: ET.Element) -> dict[str, int]:
-    order: dict[str, int] = {}
-    for element in page.iter():
-        if _local(element.tag) == "RegionRefIndexed":
-            region, index = element.get("regionRef"), element.get("index")
-            if region is not None and index is not None and index.lstrip("-").isdigit():
-                order[region] = int(index)
-    return order
+    """Rank of every region listed in the page's ReadingOrder (first occurrence wins)."""
+    order: list[str] = []
+    reading_order = _child(page, "ReadingOrder")
+    if reading_order is not None:
+        for group in reading_order:
+            if _local(group.tag) in _ORDERED_GROUPS | _UNORDERED_GROUPS:
+                _visit_group(group, order)
+    ranks: dict[str, int] = {}
+    for region in order:
+        ranks.setdefault(region, len(ranks))
+    return ranks
 
 
 def parse_page_xml(source: str | Path | bytes) -> PageAnnotation:
@@ -139,11 +172,10 @@ def parse_page_xml(source: str | Path | bytes) -> PageAnnotation:
     lines: list[LineAnnotation] = []
     for region in regions:
         for line in _children(region, "TextLine"):
-            words = []
-            for word in _children(line, "Word"):
-                polygon, text = _points(_child(word, "Coords")), _text(word)
-                if polygon is not None and text:
-                    words.append(WordAnnotation(word.get("id", ""), polygon, text))
+            words = [
+                WordAnnotation(word.get("id", ""), _points(_child(word, "Coords")), _text(word))
+                for word in _children(line, "Word")
+            ]
             lines.append(
                 LineAnnotation(
                     line_id=line.get("id", ""),
