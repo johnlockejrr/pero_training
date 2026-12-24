@@ -176,6 +176,42 @@ def _data_benchmark(args: argparse.Namespace) -> int:
     return 0
 
 
+def _data_augment_preview(args: argparse.Namespace) -> int:
+    import cv2
+    import numpy as np
+    import torch
+
+    from pero_training.augment.preview import render_preview
+    from pero_training.data.lmdb import LineDataset
+
+    config = load_config(args.config, args.override)
+    try:
+        dataset = LineDataset(args.dataset)
+    except (FileNotFoundError, ValueError) as error:
+        sys.stderr.write(f"error: {error}\n")
+        return 2
+    samples = np.arange(len(dataset))
+    if args.split:
+        wanted = [i for i, name in enumerate(dataset.splits) if name in args.split]
+        samples = samples[np.isin(dataset.index["split"], wanted)]
+    if len(samples) == 0:
+        sys.stderr.write("error: no lines to show\n")
+        return 2
+    rng = np.random.default_rng(args.seed)
+    chosen = np.sort(rng.choice(samples, size=min(args.lines, len(samples)), replace=False))
+    device = args.device or ("cuda" if torch.cuda.is_available() else "cpu")
+    collage = render_preview(
+        [dataset[int(i)] for i in chosen], config, args.variants, args.seed, device, args.font
+    )
+    if not cv2.imwrite(args.output, collage):
+        sys.stderr.write(f"error: cannot write {args.output}\n")
+        return 2
+    sys.stdout.write(
+        json.dumps({"output": args.output, "lines": len(chosen), "shape": list(collage.shape)}) + "\n"
+    )
+    return 0
+
+
 def _add_data_commands(commands: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
     data = commands.add_parser("data", help="convert, inspect, validate and benchmark datasets")
     data_commands = data.add_subparsers(dest="data_command", required=True, metavar="COMMAND")
@@ -206,6 +242,27 @@ def _add_data_commands(commands: argparse._SubParsersAction[argparse.ArgumentPar
     )
     bench.add_argument("--target-overhead", type=int, default=0, help="special tokens per target (e.g. EOS)")
     bench.set_defaults(handler=_data_benchmark)
+    preview = data_commands.add_parser(
+        "augment-preview", help="render augmented lines next to their transcriptions (PNG/JPEG collage)"
+    )
+    preview.add_argument("dataset")
+    preview.add_argument("--output", required=True, help="image file to write, e.g. preview.png")
+    preview.add_argument("-c", "--config", help="YAML config (preprocessing and augmentation sections)")
+    preview.add_argument(
+        "-o",
+        "--override",
+        action="append",
+        default=[],
+        metavar="KEY=VALUE",
+        help="override a config value, e.g. -o augmentation.preset=handwriting (repeatable)",
+    )
+    preview.add_argument("--lines", type=int, default=12, help="number of random lines (default 12)")
+    preview.add_argument("--variants", type=int, default=4, help="augmented rows per line (default 4)")
+    preview.add_argument("--seed", type=int, default=0)
+    preview.add_argument("--split", action="append", default=[], help="use only these splits (repeatable)")
+    preview.add_argument("--device", help="device of pixel augmentation (default: cuda if available)")
+    preview.add_argument("--font", help="TrueType font for transcriptions (default: a Unicode font found)")
+    preview.set_defaults(handler=_data_augment_preview)
 
 
 def _add_prepare_options(parser: argparse.ArgumentParser) -> None:

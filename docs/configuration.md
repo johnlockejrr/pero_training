@@ -6,7 +6,8 @@ built with pydantic).
 - **Unknown keys are errors.** Error messages name the file and the dotted key, e.g.
   `preprocessing.line_hieght: unknown key (check spelling and section)`.
 - **Defaults** are defined in code. `configs/base.yaml` lists every key of the current format with its
-  default.
+  default; the values of `augmentation.geometry` and `augmentation.pixel` are commented out there, so
+  that an augmentation preset can fill them.
 - **Overrides** use `dotted.key=value`; the value is parsed as YAML
   (`-o preprocessing.line_height=64`, `-o run.output_dir=null`).
 - **Resolved config**: `pero-training config check FILE` prints the config with all defaults filled in and
@@ -29,8 +30,8 @@ artifacts.
 | `run` | Run name, global seed, output directory. |
 | `preprocessing` | Conversion of stored line crops to model input. It is part of the model: training, evaluation and exported inference must use the same values. |
 | `text` | Normalization policy (`nfc`, `identity`) and handling of symbols outside the vocabulary (`error`, `replace` with `unknown_symbol`); see [text](design/text.md). |
-
 | `crop` | Line cropping from page images during data preparation; see [data preparation](data-preparation.md). |
+| `augmentation` | Training-time augmentation (`preset`, `geometry`, `pixel`); see [augmentation](augmentation.md). |
 
 Further sections (data, model, training, evaluation, export) are added with the features that use them.
 

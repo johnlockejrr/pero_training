@@ -124,11 +124,12 @@ def test_collator_resizes_pads_and_places_lines() -> None:
     assert batch.images.shape == (2, 3, 10, 15)
     assert batch.context_widths().tolist() == [15, 5]
     assert batch.sample_ids == ("a", "b") and batch.texts == ("abc", "")
-    assert torch.all(batch.images[0, 2] == 1.0) and torch.all(batch.images[0, :2] == 0.0)
-    assert torch.all(batch.images[1, :, :, 5:] == 0.0)  # right padding
+    assert batch.images.dtype == torch.uint8  # converted to float on the training device
+    assert torch.all(batch.images[0, 2] == 255) and torch.all(batch.images[0, :2] == 0)
+    assert torch.all(batch.images[1, :, :, 5:] == 0)  # right padding
     assert batch.placements[0].slices[0].scale == 0.5
     rgb = LineCollator(line_height=10, channel_order="rgb")(records)
-    assert torch.all(rgb.images[0, 0] == 1.0)
+    assert torch.all(rgb.images[0, 0] == 255)
 
 
 def test_collator_uses_the_plain_crop_of_records_with_margins() -> None:

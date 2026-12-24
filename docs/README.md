@@ -6,6 +6,8 @@
   splits, problem reports, restart and the directory dataset format.
 - [Datasets, sampling and batching](datasets.md): the sharded LMDB format and its index, samplers for
   training and evaluation under DDP, dynamic batching, statistics, validation and benchmarks.
+- [Augmentation](augmentation.md): training-time geometric (CPU) and pixel (device) augmentation,
+  presets, seeding and the `data augment-preview` collage.
 - [Data contracts](design/contracts.md): line records, alignments, batches, visual sequences, coordinate
   frames and text offsets shared by all components.
 - [Text](design/text.md): normalization with offset maps, vocabularies, tokenization and special tokens.
