@@ -115,8 +115,10 @@ class UnitResult:
         return {"written": len(self.records), "skipped": dict(self.skipped), "notes": dict(self.notes)}
 
 
-def _prepared(record: LineRecord, image_format: str, image_bytes: bytes | None = None) -> PreparedRecord:
-    return record_metadata(record), image_bytes or encode_image(record.image, image_format)
+def _prepared(
+    record: LineRecord, image_format: str, jpeg_quality: int, image_bytes: bytes | None = None
+) -> PreparedRecord:
+    return record_metadata(record), image_bytes or encode_image(record.image, image_format, jpeg_quality)
 
 
 def find_page_image(xml_path: Path, page: PageAnnotation, images_dir: Path | None) -> Path | None:
@@ -147,6 +149,7 @@ class PageTask:
     grouping: Grouping
     image_format: str
     keep_empty: bool
+    jpeg_quality: int = 95
 
 
 def process_page(task: PageTask) -> UnitResult:
@@ -217,7 +220,7 @@ def process_page(task: PageTask) -> UnitResult:
         except ContractError as error:
             result.skip("invalid_record", f"line {line.line_id}: {error}")
             continue
-        result.records.append(_prepared(record, task.image_format))
+        result.records.append(_prepared(record, task.image_format, task.jpeg_quality))
     return result
 
 
@@ -230,6 +233,7 @@ class LineChunkTask:
     image_format: str
     keep_empty: bool
     images_lmdb: Path | None = None  # ... or values of an LMDB keyed by the listed path (legacy PERO)
+    jpeg_quality: int = 95  # for images that are re-encoded (stored bytes in the output format are kept)
 
 
 _LEGACY_LMDB: dict[Path, Any] = {}
@@ -284,8 +288,8 @@ def process_line_chunk(task: LineChunkTask) -> UnitResult:
         except ContractError as error:
             result.skip("invalid_record", f"{name}: {error}")
             continue
-        reuse = Path(name).suffix.lower() in reuse_suffixes
-        result.records.append(_prepared(record, task.image_format, data if reuse else None))
+        reused = data if Path(name).suffix.lower() in reuse_suffixes else None
+        result.records.append(_prepared(record, task.image_format, task.jpeg_quality, reused))
     return result
 
 
@@ -380,6 +384,7 @@ def prepare_page_xml(
     images_dir: str | Path | None = None,
     workers: int = 0,
     keep_empty: bool = False,
+    jpeg_quality: int = 95,
 ) -> dict[str, Any]:
     """Crop every line of the PAGE XML files in ``inputs`` and write the records with ``writer``.
 
@@ -406,6 +411,7 @@ def prepare_page_xml(
             grouping,
             writer.image_format,
             keep_empty,
+            jpeg_quality,
         )
         for f in files
         if f.stem not in completed
@@ -435,6 +441,7 @@ def prepare_line_lists(
     keep_empty: bool = False,
     chunk_size: int = 1000,
     images_lmdb: str | Path | None = None,
+    jpeg_quality: int = 95,
 ) -> dict[str, Any]:
     """Import already cropped line images listed in ``lists`` (no page geometry), read from files in
     ``images_dir`` or, for legacy PERO datasets, from the LMDB ``images_lmdb`` whose keys are the listed
@@ -468,6 +475,7 @@ def prepare_line_lists(
                     writer.image_format,
                     keep_empty,
                     Path(images_lmdb) if images_lmdb is not None else None,
+                    jpeg_quality,
                 )
 
     summary = _write_all(writer, _run(process_line_chunk, tasks(), workers), total=0)

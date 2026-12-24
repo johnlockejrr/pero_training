@@ -256,13 +256,11 @@ source weights, filtered samples that do not fit alone, and used pools of 4,096.
   arrays (the selection, the group members, the pass permutation and a temporary). The rest is
   memory-mapped index columns, shared through the page cache.
 
-**Not measured yet:**
-
-- the full 10M+ line dataset with real records, and datasets of several shards;
-- local NVMe compared with shared storage (NFS) or a local shard cache.
-
-These need large storage outside this development setup; run `pero-training data benchmark` (with and
-without `--cold`) there and add the results here.
+**Not measured:** a full-size dataset (10M+ real lines, many shards, much larger than RAM). The
+representative datasets above and the synthetic 10M index cover the format, the sampler and batching;
+full-scale behaviour is checked in real training runs, with `pero-training data benchmark` (with and
+without `--cold`) on the training machine. Datasets are expected on local storage; shared network storage
+is not a supported target.
 
 ## Limitations
 

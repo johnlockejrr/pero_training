@@ -222,6 +222,12 @@ def test_cli_prepare_page_xml(pages: Path, tmp_path: Path, capsys: pytest.Captur
     assert main(arguments) == 2  # the output exists and is finished
     assert "already contains" in capsys.readouterr().err
 
+    low = tmp_path / "low"
+    assert main([*arguments[:4], str(low), *arguments[5:], "--jpeg-quality", "30"]) == 0
+    assert json.loads((low / "dataset.json").read_text())["settings"]["jpeg_quality"] == 30
+    low_bytes = sum(len(LineDataset(low).raw(i)[1]) for i in range(6))
+    assert low_bytes < sum(len(dataset.raw(i)[1]) for i in range(6))
+
 
 def test_parallel_execution_is_bounded(tmp_path: Path) -> None:
     from pero_training.prepare.pipeline import LineChunkTask, _run, process_line_chunk
