@@ -32,6 +32,7 @@ artifacts.
 | `text` | Normalization policy (`nfc`, `identity`) and handling of symbols outside the vocabulary (`error`, `replace` with `unknown_symbol`); see [text](design/text.md). |
 | `crop` | Line cropping from page images during data preparation; see [data preparation](data-preparation.md). |
 | `augmentation` | Training-time augmentation (`preset`, `geometry`, `pixel`); see [augmentation](augmentation.md). |
+| `evaluation` | OCR evaluation (`relaxed` scores, number of `examples`); see [evaluation](evaluation.md). |
 
 Further sections (data, model, training, evaluation, export) are added with the features that use them.
 

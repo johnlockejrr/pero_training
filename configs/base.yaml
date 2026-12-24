@@ -50,3 +50,6 @@ augmentation:          # training only; see docs/augmentation.md
   #   tint: {probability: 0.0, range: [0.92, 1.08]}
   #   noise: {probability: 0.0, range: [0.005, 0.03]}
   #   jpeg: {probability: 0.0, range: [40, 90]}
+evaluation:            # see docs/evaluation.md; texts use text.normalization
+  relaxed: false       # also report scores after NFKC and case folding
+  examples: 20         # worst lines rendered to examples.png (0 = none)

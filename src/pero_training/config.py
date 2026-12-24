@@ -296,6 +296,14 @@ class AugmentationConfig(Section):
         return _merge(preset, data)
 
 
+class EvaluationConfig(Section):
+    """OCR evaluation (see pero_training/evaluation and docs/evaluation.md). Texts are normalized with
+    ``text.normalization``."""
+
+    relaxed: bool = Field(False, description="Also report scores after NFKC and case folding.")
+    examples: int = Field(20, ge=0, description="Worst lines rendered to examples.png (0 = none).")
+
+
 class Config(Section):
     format_version: Literal[1] = CONFIG_FORMAT_VERSION
     run: RunConfig = RunConfig()
@@ -303,6 +311,7 @@ class Config(Section):
     text: TextConfig = TextConfig()
     crop: CropConfig = CropConfig()
     augmentation: AugmentationConfig = AugmentationConfig()
+    evaluation: EvaluationConfig = EvaluationConfig()
 
 
 def _format_validation_error(error: ValidationError, origin: str) -> str:

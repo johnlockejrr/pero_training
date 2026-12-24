@@ -8,6 +8,8 @@
   training and evaluation under DDP, dynamic batching, statistics, validation and benchmarks.
 - [Augmentation](augmentation.md): training-time geometric (CPU) and pixel (device) augmentation,
   presets, seeding and the `data augment-preview` collage.
+- [Evaluation](evaluation.md): CER/WER definitions, the evaluator, result files, prediction files,
+  comparing runs, throughput and DDP.
 - [Data contracts](design/contracts.md): line records, alignments, batches, visual sequences, coordinate
   frames and text offsets shared by all components.
 - [Text](design/text.md): normalization with offset maps, vocabularies, tokenization and special tokens.
