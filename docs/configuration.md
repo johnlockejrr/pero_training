@@ -30,6 +30,8 @@ artifacts.
 | `preprocessing` | Conversion of stored line crops to model input. It is part of the model: training, evaluation and exported inference must use the same values. |
 | `text` | Normalization policy (`nfc`, `identity`) and handling of symbols outside the vocabulary (`error`, `replace` with `unknown_symbol`); see [text](design/text.md). |
 
+| `crop` | Line cropping from page images during data preparation; see [data preparation](data-preparation.md). |
+
 Further sections (data, model, training, evaluation, export) are added with the features that use them.
 
 ## Preprocessing contract

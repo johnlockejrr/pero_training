@@ -153,6 +153,7 @@ class LineRecord:
     page_id: str | None = None
     reading_order: int | None = None  # index of the line in the page's reading order
     source: str | None = None  # dataset/source name, used for weighting and per-source metrics
+    split: str | None = None  # e.g. "train"/"val"/"test", assigned per document before lines are sampled
     geometry: CropGeometry | None = None
     alignment: Alignment | None = None
 

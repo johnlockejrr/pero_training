@@ -17,7 +17,9 @@ All horizontal positions are floats in pixels, `x` growing to the right. Four fr
 
 - crop → page: through `CropGeometry.transform`, whose layout is defined by the cropper named in
   `CropGeometry.cropper` (name and version). Curved lines need the cropper's own mapping; a straight-line
-  formula is not valid for them.
+  formula is not valid for them. For `curved-arc@1`,
+  `CurvedLineTransform.from_params(geometry.transform)` rebuilds the mapping (`crop_to_page`,
+  `page_to_crop`).
 - crop → input: per `SourceSlice` of the sample: `x_input = input_start + scale * (x_crop - crop_start)`,
   where `scale = input height / crop height`.
 - token → input: `VisualSequence`: token `t` is centred at `x_input = offset + t * stride`, the same for
@@ -49,7 +51,8 @@ BGR to its networks). The channel order and value range of *network input* are p
 `LineRecord` is one line crop with:
 
 - `line_id` (required, stable across re-preparation), `document_id`, `page_id`, `reading_order` (index
-  of the line in its page), `source` (dataset name used for sampling weights and per-source metrics);
+  of the line in its page), `source` (dataset name used for sampling weights and per-source metrics),
+  `split` (assigned per document, see below);
 - `geometry`: `CropGeometry` or `None` for imported pre-cropped lines;
 - `alignment`: `Alignment` or `None` (never attempted).
 

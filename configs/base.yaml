@@ -12,3 +12,12 @@ text:
   normalization: nfc   # nfc or identity; existing PERO vocabularies assume NFC
   unknown: error       # error | replace (symbols outside the vocabulary)
   unknown_symbol: "\uFFFD"
+crop:                  # line cropping from page images (data preparation)
+  height: 48
+  mode: line_height    # line_height (PERO geometry) | ascender
+  vertical_scale: 1.15
+  baseline_position: 0.7
+  top_padding: 0.4
+  horizontal_padding: 0.0
+  smoothing_sigma: 0.0
+  min_width: 4
