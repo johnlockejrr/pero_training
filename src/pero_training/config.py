@@ -304,6 +304,73 @@ class EvaluationConfig(Section):
     examples: int = Field(20, ge=0, description="Worst lines rendered to examples.png (0 = none).")
 
 
+class ConvBlock(Section):
+    """A VGG block: ``convs`` 3×3 convolutions with ``channels`` outputs and ``activation``, then max
+    pooling by ``pool`` (rows, columns)."""
+
+    channels: int = Field(gt=0)
+    convs: int = Field(2, ge=1)
+    pool: tuple[int, int] = (2, 2)
+    activation: Literal["relu", "leaky_relu"] = "relu"
+
+    @model_validator(mode="after")
+    def _positive_pool(self) -> ConvBlock:
+        if min(self.pool) < 1:
+            raise ValueError("pool factors must be >= 1")
+        return self
+
+
+#: The convolutional part of PERO's ``VGG_LSTM_B64_L17_S4_CB4`` (horizontal stride 4).
+_PERO_VGG_BLOCKS = (
+    ConvBlock(channels=64, convs=2, pool=(2, 2)),
+    ConvBlock(channels=128, convs=2, pool=(2, 2)),
+    ConvBlock(channels=256, convs=3, pool=(2, 1)),
+    ConvBlock(channels=512, convs=2, pool=(2, 1), activation="leaky_relu"),
+)
+
+
+class BackboneConfig(Section):
+    """Image backbone: VGG blocks, then batch normalization and the maximum over the remaining rows
+    (see pero_training/models/backbone.py). The horizontal stride is the product of the column pools."""
+
+    type: Literal["vgg"] = "vgg"
+    blocks: tuple[ConvBlock, ...] = Field(_PERO_VGG_BLOCKS, min_length=1)
+    batch_norm: bool = True
+    dropout: float = Field(0.1, ge=0, lt=1, description="Dropout after each block (training only).")
+
+
+class EncoderConfig(Section):
+    """Sequence encoder over the backbone features (see pero_training/models/sequence.py).
+
+    ``multiscale_rnn``: bidirectional recurrent layers at ``scales`` temporal resolutions (1, 1/2, 1/4,
+    ... by max pooling), upsampled and summed, then ``final_layers`` more bidirectional layers.
+    ``none``: the backbone features are used directly."""
+
+    type: Literal["multiscale_rnn", "none"] = "multiscale_rnn"
+    cell: Literal["lstm", "gru"] = "lstm"
+    hidden: int = Field(256, gt=0, description="Hidden size per direction.")
+    layers: int = Field(2, ge=1, description="Layers per scale.")
+    scales: int = Field(3, ge=1)
+    final_layers: int = Field(1, ge=0)
+    dropout: float = Field(0.0, ge=0, lt=1, description="Dropout between recurrent layers.")
+
+
+class ModelConfig(Section):
+    """The recognition model. The defaults reproduce PERO's ``VGG_LSTM_B64_L17_S4_CB4`` CTC model
+    (17.1M parameters with 511 characters)."""
+
+    type: Literal["ctc"] = "ctc"
+    backbone: BackboneConfig = BackboneConfig()
+    encoder: EncoderConfig = EncoderConfig()
+    output_kernel: int = Field(3, ge=1, description="Width of the 1D convolution producing the logits (odd).")
+
+    @model_validator(mode="after")
+    def _odd_kernel(self) -> ModelConfig:
+        if self.output_kernel % 2 == 0:
+            raise ValueError("output_kernel must be odd (centred on its frame)")
+        return self
+
+
 class Config(Section):
     format_version: Literal[1] = CONFIG_FORMAT_VERSION
     run: RunConfig = RunConfig()
@@ -312,6 +379,7 @@ class Config(Section):
     crop: CropConfig = CropConfig()
     augmentation: AugmentationConfig = AugmentationConfig()
     evaluation: EvaluationConfig = EvaluationConfig()
+    model: ModelConfig = ModelConfig()
 
 
 def _format_validation_error(error: ValidationError, origin: str) -> str:

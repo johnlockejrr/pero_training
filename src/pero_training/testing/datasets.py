@@ -57,6 +57,34 @@ def synthetic_record(
     return record_metadata(record), encode_image(image, image_format)
 
 
+def rendered_units(
+    lines: int = 16,
+    alphabet: str = "abcdeklmnorstx",
+    height: int = 32,
+    seed: int = 0,
+    split: str | None = None,
+) -> list[tuple[str, list[PreparedRecord], dict[str, Any]]]:
+    """One unit of ``lines`` records showing random words from ``alphabet`` rendered with an OpenCV font
+    (dark text on light background), for training tests that need readable images."""
+    import cv2
+
+    rng = np.random.default_rng(seed)
+    records = []
+    for number in range(lines):
+        words = [
+            "".join(rng.choice(list(alphabet), size=int(rng.integers(2, 6))))
+            for _ in range(int(rng.integers(1, 4)))
+        ]
+        text = " ".join(words)
+        scale = height / 40
+        (width, _), _ = cv2.getTextSize(text, cv2.FONT_HERSHEY_SIMPLEX, scale, 2)
+        image = np.full((height, width + 8, 3), 235, dtype=np.uint8)
+        cv2.putText(image, text, (4, int(height * 0.72)), cv2.FONT_HERSHEY_SIMPLEX, scale, (20, 20, 20), 2)
+        record = LineRecord(f"rendered/l{number:03d}", image, text, source="rendered", split=split)
+        records.append((record_metadata(record), encode_image(image, "png")))
+    return [("rendered", records, {"written": len(records)})]
+
+
 def synthetic_units(
     pages: int = 6,
     lines_per_page: int = 5,

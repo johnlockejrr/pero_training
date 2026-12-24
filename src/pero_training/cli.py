@@ -9,17 +9,19 @@ from __future__ import annotations
 import argparse
 import json
 import logging
+import os
 import sys
 from pathlib import Path
 from typing import TYPE_CHECKING
 
 from pero_training import __version__
-from pero_training.config import ConfigError, dump_config, load_config
+from pero_training.config import Config, ConfigError, dump_config, load_config
 
 if TYPE_CHECKING:
     import numpy as np
 
     from pero_training.data.lmdb import LineDataset
+    from pero_training.evaluation import Evaluation, EvaluationSettings
 
 
 def _config_check(args: argparse.Namespace) -> int:
@@ -235,12 +237,11 @@ def _selected_samples(dataset: LineDataset, splits: list[str]) -> np.ndarray:
 
 
 def _evaluate_predictions(args: argparse.Namespace) -> int:
-    import cv2
 
     from pero_training.augment.preview import load_font
     from pero_training.data.lmdb import LineDataset
-    from pero_training.evaluation import EvaluationSettings, evaluate_predictions, summarize
-    from pero_training.evaluation.report import read_predictions, render_examples, worst_lines, write_results
+    from pero_training.evaluation import EvaluationSettings, evaluate_predictions
+    from pero_training.evaluation.report import read_predictions
     from pero_training.text.normalization import NormalizationPolicy
 
     config = load_config(args.config, args.override)
@@ -256,16 +257,83 @@ def _evaluate_predictions(args: argparse.Namespace) -> int:
     variants = ("diplomatic", "relaxed") if config.evaluation.relaxed else ("diplomatic",)
     settings = EvaluationSettings(NormalizationPolicy(config.text.normalization), variants)
     evaluation = evaluate_predictions(dataset, predictions, samples, settings)
+    _write_evaluation(
+        args, config, dataset, evaluation, settings, ("missing_predictions", "unused_predictions")
+    )
+    return 0
+
+
+def _write_evaluation(
+    args: argparse.Namespace,
+    config: Config,
+    dataset: LineDataset,
+    evaluation: Evaluation,
+    settings: EvaluationSettings,
+    reported: tuple[str, ...] = (),
+    extra: dict[str, object] | None = None,
+) -> None:
+    """Write the result files of an evaluation and print a one-line summary."""
+    import cv2
+
+    from pero_training.evaluation import summarize
+    from pero_training.evaluation.report import render_examples, worst_lines, write_results
+
     summary = summarize(evaluation, settings)
-    summary.update({"dataset": str(Path(args.dataset).resolve()), "splits": args.split or None})
+    summary.update(
+        {"dataset": str(Path(args.dataset).resolve()), "splits": args.split or None, **(extra or {})}
+    )
     write_results(args.output, summary, evaluation, settings)
     if config.evaluation.examples:
         lines = worst_lines(evaluation, config.evaluation.examples)
         collage = render_examples(dataset, lines, settings, config.preprocessing.line_height, args.font)
         cv2.imwrite(str(Path(args.output) / "examples.png"), collage)
     overall = summary["metrics"]["diplomatic"]["overall"]
-    brief = {k: summary[k] for k in ("evaluated", "missing_predictions", "unused_predictions", "fingerprint")}
+    brief = {k: summary[k] for k in ("evaluated", *reported, "fingerprint")}
     sys.stdout.write(json.dumps({**brief, **{k: overall[k] for k in ("cer", "wer", "line_accuracy")}}) + "\n")
+
+
+def _evaluate_model(args: argparse.Namespace) -> int:
+    import torch
+
+    from pero_training.augment.preview import load_font
+    from pero_training.data.batching import BatchLimits
+    from pero_training.data.lmdb import LineDataset
+    from pero_training.evaluation import EvaluationSettings, evaluate_recognizer
+    from pero_training.models import CtcRecognizer, load_checkpoint
+    from pero_training.models.checkpoint import CheckpointError
+    from pero_training.text.normalization import NormalizationPolicy
+
+    device = torch.device(args.device or ("cuda" if torch.cuda.is_available() else "cpu"))
+    try:
+        loaded = load_checkpoint(args.checkpoint, device)
+        # Model, preprocessing and text handling come from the checkpoint; evaluation options from -c/-o.
+        config = loaded.config.model_copy(
+            update={"evaluation": load_config(args.config, args.override).evaluation}
+        )
+        if args.font and config.evaluation.examples:
+            load_font(12, args.font)
+        dataset = LineDataset(args.dataset)
+        samples = _selected_samples(dataset, args.split)
+    except (OSError, ValueError, CheckpointError) as error:
+        sys.stderr.write(f"error: {error}\n")
+        return 2
+    variants = ("diplomatic", "relaxed") if config.evaluation.relaxed else ("diplomatic",)
+    settings = EvaluationSettings(NormalizationPolicy(config.text.normalization), variants)
+    dtype = {"fp32": None, "bf16": torch.bfloat16, "fp16": torch.float16}[args.precision]
+    recognizer = CtcRecognizer(loaded.model, loaded.tokenizer, dtype)
+    limits = BatchLimits(line_height=config.preprocessing.line_height, max_pixels=args.max_pixels)
+    evaluation = evaluate_recognizer(
+        dataset,
+        recognizer,
+        samples,
+        limits,
+        device,
+        config.preprocessing.channel_order,
+        settings,
+        workers=args.workers,
+        conditions={"checkpoint": str(Path(args.checkpoint).resolve()), "precision": args.precision},
+    )
+    _write_evaluation(args, config, dataset, evaluation, settings, ("excluded",))
     return 0
 
 
@@ -284,6 +352,52 @@ def _evaluate_compare(args: argparse.Namespace) -> int:
     return 0 if result["comparable"] else 1
 
 
+def _model_import_legacy(args: argparse.Namespace) -> int:
+    import torch
+
+    from pero_training.models import build_ctc_model, save_checkpoint
+    from pero_training.models.legacy import LEGACY_NET, import_legacy_state_dict
+    from pero_training.text.tokenizer import CharTokenizer, LayoutKind
+    from pero_training.text.vocabulary import Vocabulary, VocabularyError
+
+    try:
+        engine = json.loads(Path(args.engine).read_text(encoding="utf-8"))
+        if engine.get("net_name") != LEGACY_NET:
+            raise ValueError(f"net {engine.get('net_name')!r} is not supported (only {LEGACY_NET})")
+        overrides = [
+            f"preprocessing.line_height={engine['line_px_height']}",
+            f"crop.height={engine['line_px_height']}",
+            f"crop.vertical_scale={engine['line_vertical_scale']}",
+            *args.override,
+        ]
+        config = load_config(args.config, overrides)
+        tokenizer = CharTokenizer(Vocabulary.from_pero_engine(args.engine), LayoutKind.CTC)
+        model = build_ctc_model(config.model, tokenizer)
+        import_legacy_state_dict(model, torch.load(args.weights, map_location="cpu", weights_only=True))
+    except (OSError, KeyError, ValueError, VocabularyError, RuntimeError) as error:
+        sys.stderr.write(f"error: {error}\n")
+        return 2
+    save_checkpoint(args.output, config, tokenizer, model, {"imported_from": LEGACY_NET})
+    sys.stdout.write(json.dumps({"output": args.output, "classes": model.classes}) + "\n")
+    return 0
+
+
+def _add_model_commands(commands: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
+    model = commands.add_parser("model", help="model checkpoints")
+    model_commands = model.add_subparsers(dest="model_command", required=True, metavar="COMMAND")
+    legacy = model_commands.add_parser(
+        "import-legacy", help="convert PERO VGG_LSTM_B64_L17_S4_CB4 training weights to a checkpoint"
+    )
+    legacy.add_argument("engine", help="the model's ocr_engine.json (characters, line height, net name)")
+    legacy.add_argument("weights", help="legacy training state dict (checkpoint_*.pth)")
+    legacy.add_argument("--output", required=True, help="checkpoint to write")
+    legacy.add_argument("-c", "--config", help="YAML config")
+    legacy.add_argument(
+        "-o", "--override", action="append", default=[], metavar="KEY=VALUE", help="override a config value"
+    )
+    legacy.set_defaults(handler=_model_import_legacy)
+
+
 def _add_evaluate_commands(commands: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
     evaluate = commands.add_parser("evaluate", help="evaluate OCR results and compare evaluations")
     evaluate_commands = evaluate.add_subparsers(dest="evaluate_command", required=True, metavar="COMMAND")
@@ -300,6 +414,21 @@ def _add_evaluate_commands(commands: argparse._SubParsersAction[argparse.Argumen
     )
     predictions.add_argument("--font", help="TrueType font for examples.png")
     predictions.set_defaults(handler=_evaluate_predictions)
+    model = evaluate_commands.add_parser("model", help="evaluate a model checkpoint on a dataset")
+    model.add_argument("checkpoint", help="model checkpoint (.pt)")
+    model.add_argument("dataset", help="LMDB dataset with the references")
+    model.add_argument("--output", required=True, help="directory for metrics.json, lines.jsonl, ...")
+    model.add_argument("--split", action="append", default=[], help="evaluate only these splits")
+    model.add_argument("--device", help="torch device (default: cuda if available)")
+    model.add_argument("--precision", choices=["fp32", "bf16", "fp16"], default="fp32")
+    model.add_argument("--max-pixels", type=int, default=2_000_000, help="input pixels per batch")
+    model.add_argument("--workers", type=int, default=2, help="data loader workers")
+    model.add_argument("-c", "--config", help="YAML config (evaluation section)")
+    model.add_argument(
+        "-o", "--override", action="append", default=[], metavar="KEY=VALUE", help="override a config value"
+    )
+    model.add_argument("--font", help="TrueType font for examples.png")
+    model.set_defaults(handler=_evaluate_model)
     comparison = evaluate_commands.add_parser(
         "compare", help="compare two evaluation directories (exit code 1 if not on identical lines)"
     )
@@ -447,10 +576,15 @@ def build_parser() -> argparse.ArgumentParser:
     lines.set_defaults(handler=_prepare)
     _add_data_commands(commands)
     _add_evaluate_commands(commands)
+    _add_model_commands(commands)
     return parser
 
 
 def main(argv: list[str] | None = None) -> int:
+    # Batches sorted by width grow step by step; without expandable segments the CUDA caching allocator
+    # reserves a new segment for each slightly larger size and can fill the GPU with unused cache. Set
+    # before torch initializes CUDA; an explicit user setting wins.
+    os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
     args = build_parser().parse_args(argv)
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     try:

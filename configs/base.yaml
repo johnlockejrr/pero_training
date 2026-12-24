@@ -53,3 +53,23 @@ augmentation:          # training only; see docs/augmentation.md
 evaluation:            # see docs/evaluation.md; texts use text.normalization
   relaxed: false       # also report scores after NFKC and case folding
   examples: 20         # worst lines rendered to examples.png (0 = none)
+model:                 # see docs/models.md; the defaults are PERO's VGG_LSTM_B64_L17_S4_CB4
+  type: ctc
+  backbone:
+    type: vgg
+    blocks:            # channels, 3x3 convolutions, max pooling (rows, columns), activation
+      - {channels: 64, convs: 2, pool: [2, 2], activation: relu}
+      - {channels: 128, convs: 2, pool: [2, 2], activation: relu}
+      - {channels: 256, convs: 3, pool: [2, 1], activation: relu}
+      - {channels: 512, convs: 2, pool: [2, 1], activation: leaky_relu}
+    batch_norm: true
+    dropout: 0.1
+  encoder:
+    type: multiscale_rnn # multiscale_rnn | none
+    cell: lstm         # lstm | gru
+    hidden: 256        # per direction
+    layers: 2          # per scale
+    scales: 3          # temporal resolutions 1, 1/2, 1/4
+    final_layers: 1
+    dropout: 0.0
+  output_kernel: 3
