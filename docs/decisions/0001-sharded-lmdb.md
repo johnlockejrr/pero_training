@@ -1,6 +1,6 @@
 # 0001 Sharded LMDB storage
 
-**Status:** accepted (2026-12). Implemented by #2.
+**Status:** accepted (2026-12). Implemented by #2; the format is described in [datasets](../datasets.md).
 
 ## Context
 

@@ -4,6 +4,8 @@
 - [Configuration](configuration.md): config files, versioning, overrides and resolved configs.
 - [Data preparation](data-preparation.md): cropping lines from PAGE XML pages, importing line lists,
   splits, problem reports, restart and the directory dataset format.
+- [Datasets, sampling and batching](datasets.md): the sharded LMDB format and its index, samplers for
+  training and evaluation under DDP, dynamic batching, statistics, validation and benchmarks.
 - [Data contracts](design/contracts.md): line records, alignments, batches, visual sequences, coordinate
   frames and text offsets shared by all components.
 - [Text](design/text.md): normalization with offset maps, vocabularies, tokenization and special tokens.

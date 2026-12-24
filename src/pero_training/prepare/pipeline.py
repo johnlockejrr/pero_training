@@ -24,8 +24,8 @@ import cv2
 
 from pero_training.config import CropConfig
 from pero_training.contracts import ContractError, CropGeometry, LineRecord
-from pero_training.data.directory import DatasetWriter, PreparedRecord
 from pero_training.data.records import decode_image, encode_image, record_metadata
+from pero_training.data.writing import DatasetWriter, PreparedRecord
 from pero_training.prepare.cropper import CROPPER_NAME, CropError, LineCropper
 from pero_training.prepare.page_xml import PageAnnotation, PageXmlError, parse_page_xml
 
@@ -222,10 +222,36 @@ def process_page(task: PageTask) -> UnitResult:
 class LineChunkTask:
     unit: str
     entries: tuple[tuple[str, str], ...]  # (image path as listed, text)
-    images_dir: Path
+    images_dir: Path | None  # images are files relative to this directory ...
     grouping: Grouping
     image_format: str
     keep_empty: bool
+    images_lmdb: Path | None = None  # ... or values of an LMDB keyed by the listed path (legacy PERO)
+
+
+_LEGACY_LMDB: dict[Path, Any] = {}
+
+
+def _read_image_bytes(task: LineChunkTask, name: str) -> bytes:
+    if task.images_lmdb is None:
+        assert task.images_dir is not None
+        return (task.images_dir / name).read_bytes()
+    import lmdb
+
+    env = _LEGACY_LMDB.get(task.images_lmdb)
+    if env is None:  # opened once per worker process
+        env = _LEGACY_LMDB[task.images_lmdb] = lmdb.open(
+            str(task.images_lmdb),
+            readonly=True,
+            lock=False,
+            readahead=False,
+            subdir=task.images_lmdb.is_dir(),
+        )
+    with env.begin() as txn:
+        data = txn.get(name.encode("utf-8"))
+    if data is None:
+        raise OSError(f"no key {name!r} in {task.images_lmdb}")
+    return bytes(data)
 
 
 def process_line_chunk(task: LineChunkTask) -> UnitResult:
@@ -235,12 +261,11 @@ def process_line_chunk(task: LineChunkTask) -> UnitResult:
         if not text.strip() and not task.keep_empty:
             result.skip("empty_text", f"{name} has an empty transcription")
             continue
-        path = task.images_dir / name
         try:
-            data = path.read_bytes()
+            data = _read_image_bytes(task, name)
             image = decode_image(data)
         except (OSError, ValueError):
-            result.skip("unreadable_image", f"cannot read {path}")
+            result.skip("unreadable_image", f"cannot read image {name}")
             continue
         line_id = str(Path(name).with_suffix("")).replace("\\", "/")
         document_id = task.grouping.document_of(line_id)
@@ -256,7 +281,7 @@ def process_line_chunk(task: LineChunkTask) -> UnitResult:
         except ContractError as error:
             result.skip("invalid_record", f"{name}: {error}")
             continue
-        reuse = path.suffix.lower() in reuse_suffixes
+        reuse = Path(name).suffix.lower() in reuse_suffixes
         result.records.append(_prepared(record, task.image_format, data if reuse else None))
     return result
 
@@ -373,15 +398,20 @@ def read_line_list(path: Path) -> Iterator[tuple[str, str]]:
 
 def prepare_line_lists(
     lists: Sequence[str],
-    images_dir: str | Path,
+    images_dir: str | Path | None,
     writer: DatasetWriter,
     grouping: Grouping,
     workers: int = 0,
     keep_empty: bool = False,
     chunk_size: int = 1000,
+    images_lmdb: str | Path | None = None,
 ) -> dict[str, Any]:
-    """Import already cropped line images listed in ``lists`` (no page geometry). Lists are streamed in
-    chunks of ``chunk_size`` lines; each chunk is a unit of work and of resumption."""
+    """Import already cropped line images listed in ``lists`` (no page geometry), read from files in
+    ``images_dir`` or, for legacy PERO datasets, from the LMDB ``images_lmdb`` whose keys are the listed
+    image names. Lists are streamed in chunks of ``chunk_size`` lines; each chunk is a unit of work and of
+    resumption."""
+    if (images_dir is None) == (images_lmdb is None):
+        raise PreparationError("give either an image directory or an image LMDB")
     completed = writer.completed_units()
     counts = {"units": 0, "resumed_units": 0}
 
@@ -401,7 +431,13 @@ def prepare_line_lists(
                     counts["resumed_units"] += 1
                     continue
                 yield LineChunkTask(
-                    unit, tuple(chunk), Path(images_dir), grouping, writer.image_format, keep_empty
+                    unit,
+                    tuple(chunk),
+                    Path(images_dir) if images_dir is not None else None,
+                    grouping,
+                    writer.image_format,
+                    keep_empty,
+                    Path(images_lmdb) if images_lmdb is not None else None,
                 )
 
     summary = _write_all(writer, _run(process_line_chunk, tasks(), workers), total=0)

@@ -9,6 +9,7 @@ import pytest
 from pero_training.cli import main
 from pero_training.config import CropConfig
 from pero_training.data.directory import DirectoryDatasetWriter, image_path, read_directory_dataset
+from pero_training.data.lmdb import LineDataset
 from pero_training.prepare.pipeline import (
     Grouping,
     PreparationError,
@@ -201,7 +202,9 @@ def test_cli_prepare_page_xml(pages: Path, tmp_path: Path, capsys: pytest.Captur
     assert totals["written"] == 6
     meta = json.loads((output / "dataset.json").read_text())
     assert meta["settings"]["crop"]["height"] == 40
-    assert {r.height for r in read_directory_dataset(output)} == {40}
+    dataset = LineDataset(output)  # sharded LMDB is the default format
+    assert {dataset[i].height for i in range(len(dataset))} == {40}
+    assert set(dataset.index["height"]) == {40}
     assert main(arguments) == 2  # the output exists and is finished
     assert "already contains" in capsys.readouterr().err
 
