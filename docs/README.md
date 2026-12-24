@@ -1,0 +1,14 @@
+# Documentation
+
+- [Contributing](CONTRIBUTING.md): development setup, checks, and the rules every change follows.
+- [Configuration](configuration.md): config files, versioning, overrides and resolved configs.
+- [Data contracts](design/contracts.md): line records, alignments, batches, visual sequences, coordinate
+  frames and text offsets shared by all components.
+- Decisions (why things are the way they are):
+  - [0001 Sharded LMDB storage](decisions/0001-sharded-lmdb.md)
+  - [0002 Lightning Fabric orchestration](decisions/0002-lightning-fabric.md)
+  - [0003 PERO OCR compatibility target](decisions/0003-pero-compatibility.md)
+  - [0004 Code reuse and provenance](decisions/0004-code-reuse.md)
+
+Documentation describes what exists. A change updates the document that describes the behaviour it
+changes; plans live in GitHub issues, not here.

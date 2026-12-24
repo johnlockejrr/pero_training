@@ -221,3 +221,15 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# Project: never commit data, models or run outputs (the repository is public).
+/data/
+/models/
+/runs/
+/outputs/
+*.lmdb
+*.pt
+*.pth
+*.safetensors
+.mypy_cache/
+.ruff_cache/

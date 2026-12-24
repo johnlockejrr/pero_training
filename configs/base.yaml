@@ -1,0 +1,10 @@
+# Resolved defaults of the current config format. Copy and adjust; unknown keys are errors.
+# Print the fully resolved config with: pero-training config check configs/base.yaml
+format_version: 1
+run:
+  name: null
+  seed: 0
+  output_dir: null
+preprocessing:
+  line_height: 48      # PERO models use 48 px lines
+  channel_order: bgr   # order of channels fed to the network (PERO uses BGR)
