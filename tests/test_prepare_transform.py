@@ -138,3 +138,14 @@ def test_line_outside_page() -> None:
     )
     with pytest.raises(TransformError, match="outside"):
         transform.crop(np.zeros((100, 100, 3), dtype=np.uint8))
+
+
+def test_margins_do_not_make_an_outside_line_valid() -> None:
+    # The plain crop ends at y = -2.18, above the page; only its margin rows would reach the image.
+    baseline = np.array([[10.0, -6.0], [90.0, -6.0]])
+    page = np.zeros((100, 100, 3), dtype=np.uint8)
+    for margin_rows in (0, 12):
+        transform = CurvedLineTransform(baseline, top=10, height=48, baseline_row=34, margin_rows=margin_rows)
+        assert transform.maps()[1].max() > 0 if margin_rows else transform.maps()[1].max() < 0
+        with pytest.raises(TransformError, match="outside"):
+            transform.crop(page)

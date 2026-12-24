@@ -40,7 +40,7 @@ from pero_training.data.records import RECORD_FORMAT_VERSION, decode_image, reco
 from pero_training.data.writing import DatasetError, PreparedRecord, prepare_output, write_json_atomic
 
 LMDB_FORMAT = "pero-training-lmdb"
-LMDB_FORMAT_VERSION = 1
+LMDB_FORMAT_VERSION = 2  # 2: margin index columns, plain crop sizes
 DEFAULT_SHARD_BYTES = 4 << 30
 
 _RECORD = b"r"
@@ -130,7 +130,12 @@ class ShardedLmdbWriter:
         self.settings = prepare_output(
             self.path,
             resume,
-            {"format_version": LMDB_FORMAT_VERSION, "image_format": image_format, **(settings or {})},
+            {
+                "format_version": LMDB_FORMAT_VERSION,
+                "record_format_version": RECORD_FORMAT_VERSION,
+                "image_format": image_format,
+                **(settings or {}),
+            },
         )
         (self.path / "shards").mkdir(exist_ok=True)
         self._sources = StringTable()
@@ -335,8 +340,12 @@ class LineDataset:
         self.meta: dict[str, Any] = json.loads(meta_path.read_text(encoding="utf-8"))
         if self.meta.get("format") != LMDB_FORMAT:
             raise ValueError(f"{self.path} is not an LMDB dataset (format {self.meta.get('format')!r})")
-        if self.meta.get("format_version") != LMDB_FORMAT_VERSION:
-            raise ValueError(f"unsupported LMDB dataset version {self.meta.get('format_version')!r}")
+        versions = (self.meta.get("format_version"), self.meta.get("record_format_version"))
+        if versions != (LMDB_FORMAT_VERSION, RECORD_FORMAT_VERSION):
+            raise ValueError(
+                f"{self.path}: unsupported LMDB dataset version {versions[0]!r} (records {versions[1]!r}); "
+                f"supported: {LMDB_FORMAT_VERSION} (records {RECORD_FORMAT_VERSION}); prepare it again"
+            )
         self.index = LineIndex(self.path / "index", int(self.meta["length"]))
         self.sources: list[str | None] = self.meta["sources"]
         self.splits: list[str | None] = self.meta["splits"]

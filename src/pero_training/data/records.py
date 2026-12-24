@@ -17,7 +17,7 @@ from pero_training.contracts import (
 )
 
 #: Version of the per-record metadata layout below.
-RECORD_FORMAT_VERSION = 1
+RECORD_FORMAT_VERSION = 2  # 2: crop margins
 
 
 def alignment_to_dict(alignment: Alignment) -> dict[str, Any]:

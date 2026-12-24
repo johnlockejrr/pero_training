@@ -140,6 +140,22 @@ def test_resume_refuses_changed_settings(tmp_path: Path) -> None:
         ShardedLmdbWriter(tmp_path / "ds", "png", resume=True, settings={"crop": 64})
 
 
+def test_other_format_versions_are_rejected(tmp_path: Path) -> None:
+    write_dataset(tmp_path / "ds")
+    meta_path = tmp_path / "ds" / "dataset.json"
+    meta = json.loads(meta_path.read_text())
+    for key in ("format_version", "record_format_version"):
+        meta_path.write_text(json.dumps({**meta, key: 1}))
+        with pytest.raises(ValueError, match="prepare it again"):
+            LineDataset(tmp_path / "ds")
+    # An interrupted run of an older version cannot be resumed, whatever its other settings.
+    ShardedLmdbWriter(tmp_path / "partial", "png")
+    settings_path = tmp_path / "partial" / "settings.json"
+    settings_path.write_text(json.dumps({**json.loads(settings_path.read_text()), "format_version": 1}))
+    with pytest.raises(FileExistsError, match="format_version"):
+        ShardedLmdbWriter(tmp_path / "partial", "png", resume=True)
+
+
 def test_duplicate_line_ids_are_rejected(tmp_path: Path) -> None:
     writer = ShardedLmdbWriter(tmp_path / "ds", "png")
     with pytest.raises(DatasetError, match="duplicate line IDs"):

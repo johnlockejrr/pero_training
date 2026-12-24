@@ -185,16 +185,30 @@ class CurvedLineTransform:
         """Rectified crop ``[crop_height, crop_width, ...]``, margins included. Areas outside the page
         replicate the nearest edge pixel (a constant black border would look like ink)."""
         map_x, map_y = self.maps()
+        # The line must touch the page with its plain crop: margins alone would yield a plain crop made
+        # only of replicated border pixels.
+        rows = slice(self.margin_rows, self.margin_rows + self.height)
+        columns = slice(self.margin_columns, self.margin_columns + self.width)
+        if self._outside(image, map_x[rows, columns], map_y[rows, columns]):
+            raise TransformError("the line lies completely outside the page image")
         x0 = max(0, int(np.floor(map_x.min())) - 1)
         y0 = max(0, int(np.floor(map_y.min())) - 1)
         x1 = min(image.shape[1], int(np.ceil(map_x.max())) + 2)
         y1 = min(image.shape[0], int(np.ceil(map_y.max())) + 2)
-        if x1 <= x0 or y1 <= y0:
-            raise TransformError("the line lies completely outside the page image")
         region = image[y0:y1, x0:x1]
         return cv2.remap(
             region, map_x - x0, map_y - y0, interpolation=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE
         )
+
+    @staticmethod
+    def _outside(image: np.ndarray, map_x: np.ndarray, map_y: np.ndarray) -> bool:
+        """The rule for a line outside the page: the bounding box of its sampling positions, widened by
+        the interpolation footprint, does not intersect the image."""
+        x0 = max(0, int(np.floor(map_x.min())) - 1)
+        y0 = max(0, int(np.floor(map_y.min())) - 1)
+        x1 = min(image.shape[1], int(np.ceil(map_x.max())) + 2)
+        y1 = min(image.shape[0], int(np.ceil(map_y.max())) + 2)
+        return x1 <= x0 or y1 <= y0
 
     # Points ---------------------------------------------------------------------------------------------
 

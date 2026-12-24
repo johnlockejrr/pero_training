@@ -99,6 +99,11 @@ shares them between processes. Shards open lazily, read-only and without locks, 
 dataset object can be pickled into DataLoader workers, and handles inherited through `fork` are never
 reused.
 
+**Format versions.** `dataset.json` records the dataset format version and the record format version
+(currently 2 and 2; version 2 added crop margins). A dataset of any other version is refused when it is
+opened, and an interrupted preparation of another version is refused on resume, before anything is
+processed. There is no migration: prepare the dataset again.
+
 ## Sampling
 
 Samplers work on sample IDs and the index (`pero_training/data/sampling.py`). Their output is a pure

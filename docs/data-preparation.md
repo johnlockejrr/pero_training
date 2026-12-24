@@ -75,8 +75,10 @@ slightly different geometry (shifted or scaled vertically, slanted, wavy). It ne
 the crop, so the crop can be stored with margins: `margin_vertical` × `height` rows above and below and
 `margin_horizontal` × `height` columns at both ends, at the crop's own scale. Margin columns continue
 straight along the end tangents of the baseline. The line crop itself, the *plain* crop, is the centre of
-the stored image and samples the same page positions as a crop without margins, so validation and
-inference see the same pixels (up to rare rounding differences of one grey level in OpenCV's remap).
+the stored image and samples exactly the same page positions as a crop without margins. Uncompressed,
+the pixels are the same up to rare rounding differences of one grey level in OpenCV's remap. Stored as
+JPEG they differ by compression noise, because the margins shift the 8×8 JPEG blocks (about 1.3 grey
+levels on average on Brno_HWR at quality 95).
 Keep the horizontal margin small: beyond the baseline ends there may be another line (table cells,
 columns), and geometric augmentation needs columns only for slant. For example, at height 48,
 `margin_vertical=0.25` and `margin_horizontal=0.125` store 12 extra rows above and below and 6 columns at

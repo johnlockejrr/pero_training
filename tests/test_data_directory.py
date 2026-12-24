@@ -10,6 +10,7 @@ from pero_training.data.directory import (
     DirectoryDatasetWriter,
     image_path,
     read_directory_dataset,
+    read_directory_units,
 )
 from pero_training.data.records import encode_image, record_metadata
 
@@ -192,3 +193,21 @@ def test_completion_entries_record_manifest_size(tmp_path: Path) -> None:
     entries = list(writer.unit_stats())
     assert [e["records"] for e in entries] == [2, 1]
     assert entries[-1]["manifest_end"] == (out / "manifest.jsonl").stat().st_size
+
+
+def test_other_format_versions_are_rejected(tmp_path: Path) -> None:
+    out = tmp_path / "out"
+    written_dataset(out).close({})
+    assert len(list(read_directory_dataset(out))) == 3
+    meta = json.loads((out / "dataset.json").read_text())
+    for key in ("format_version", "record_format_version"):
+        (out / "dataset.json").write_text(json.dumps({**meta, key: 1}))
+        for read in (read_directory_dataset, read_directory_units):
+            with pytest.raises(ValueError, match="prepare it again"):
+                next(iter(read(out)))
+    partial = tmp_path / "partial"
+    DirectoryDatasetWriter(partial, "png")
+    settings = json.loads((partial / "settings.json").read_text())
+    (partial / "settings.json").write_text(json.dumps({**settings, "record_format_version": 1}))
+    with pytest.raises(FileExistsError, match="record_format_version"):
+        DirectoryDatasetWriter(partial, "png", resume=True)

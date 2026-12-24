@@ -130,9 +130,9 @@ def validate_dataset(
         try:
             metadata, image = dataset.raw(sample)
             record = record_from_metadata(metadata, decode_image(image))
-            transform = record.geometry.transform if record.geometry is not None else {}
-            if "margin_rows" in transform:
-                margins = (transform["margin_rows"], transform["margin_columns"])
+            if record.geometry is not None and record.geometry.transform:
+                transform = record.geometry.transform  # absent margins mean 0, as in from_params
+                margins = (transform.get("margin_rows", 0), transform.get("margin_columns", 0))
                 if margins != record.margins:
                     report(sample, f"margins {record.margins} differ from the crop transform's {margins}")
             stored = dataset.index.row(sample)
