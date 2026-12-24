@@ -12,7 +12,7 @@ from __future__ import annotations
 import hashlib
 import time
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any, Protocol
 
 import numpy as np
@@ -22,14 +22,35 @@ from pero_training.augment.pixel import model_input
 from pero_training.contracts import LineBatch
 from pero_training.data.batching import BatchLimits, DynamicBatchSampler, LineCollator, line_loader
 from pero_training.data.sampling import evaluation_samples
-from pero_training.evaluation.metrics import LineScore, Totals, evaluation_text
+from pero_training.evaluation.metrics import VARIANTS, LineScore, Totals, evaluation_text
 from pero_training.text.normalization import NormalizationPolicy
 
 
 @dataclass(frozen=True, slots=True)
 class Prediction:
+    """A recognized line: ``text`` and, where the model provides one, a line ``confidence`` in [0, 1]
+    (any real number type, stored as a Python float)."""
+
     text: str
-    confidence: float | None = None  # line confidence in [0, 1], where the model provides one
+    confidence: float | None = None
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.text, str):
+            raise ValueError(f"prediction text must be a string, got {type(self.text).__name__}")
+        try:
+            self.text.encode("utf-8")
+        except UnicodeEncodeError as error:
+            raise ValueError(f"prediction text is not valid Unicode ({error.reason})") from None
+        if self.confidence is not None:
+            if isinstance(self.confidence, bool | str | bytes):
+                raise ValueError(f"confidence must be a number, got {self.confidence!r}")
+            try:
+                confidence = float(self.confidence)
+            except (TypeError, ValueError):
+                raise ValueError(f"confidence must be a number, got {self.confidence!r}") from None
+            if not 0.0 <= confidence <= 1.0:
+                raise ValueError(f"confidence must lie in [0, 1], got {confidence}")
+            object.__setattr__(self, "confidence", confidence)
 
 
 class Recognizer(Protocol):
@@ -52,8 +73,16 @@ class LineResult:
 
 @dataclass(frozen=True, slots=True)
 class EvaluationSettings:
+    """Normalization policy and the reported variants; ``diplomatic`` is always among them (aligned
+    errors, examples and comparisons default to it)."""
+
     policy: NormalizationPolicy = NormalizationPolicy.NFC
     variants: tuple[str, ...] = ("diplomatic",)
+
+    def __post_init__(self) -> None:
+        unknown = set(self.variants) - set(VARIANTS)
+        if unknown or "diplomatic" not in self.variants or len(set(self.variants)) != len(self.variants):
+            raise ValueError(f"variants must be distinct, include 'diplomatic' and come from {VARIANTS}")
 
 
 def score_line(
@@ -72,6 +101,8 @@ def score_line(
         )
         for variant in settings.variants
     }
+    if missing:  # a missing prediction is never correct, even for an empty reference
+        scores = {variant: replace(score, exact=False) for variant, score in scores.items()}
     return LineResult(
         sample, line_id, source, reference, prediction.text, prediction.confidence, scores, missing
     )
@@ -87,10 +118,11 @@ class Evaluation:
     info: dict[str, Any] = field(default_factory=dict)
 
 
-def samples_fingerprint(dataset: Any, samples: np.ndarray) -> str:
-    """Identifies the evaluated set of lines (by line-ID hashes), to compare runs on identical data."""
-    hashes = np.sort(np.asarray(dataset.index["line_hash"][np.asarray(samples)], dtype="<u8"))
-    return hashlib.sha256(hashes.tobytes()).hexdigest()[:16]
+def fingerprint(lines: Sequence[LineResult]) -> str:
+    """Identifies the evaluated lines by their IDs and raw references (order-independent), so that runs
+    are compared only on identical lines and transcriptions."""
+    digests = sorted(hashlib.sha256(f"{line.line_id}\0{line.reference}".encode()).digest() for line in lines)
+    return hashlib.sha256(b"".join(digests)).hexdigest()[:16]
 
 
 def evaluate_recognizer(
@@ -161,7 +193,7 @@ def evaluate_recognizer(
         "characters_per_second": round(characters / recognition, 2) if recognition else None,
         "batch_limits": {k: getattr(limits, k) for k in limits.__dataclass_fields__},
         "workers": workers,
-        **(conditions or {}),
+        "conditions": dict(conditions or {}),
     }
     if cuda:
         timing["peak_memory_mb"] = round(torch.cuda.max_memory_allocated(device) / 2**20, 1)
@@ -169,7 +201,7 @@ def evaluate_recognizer(
         lines,
         excluded={"too_large": int((~fits).sum())},
         timing=timing,
-        info={"samples": len(samples), "fingerprint": samples_fingerprint(dataset, selected)},
+        info={"samples": len(samples)},
     )
 
 
@@ -207,7 +239,6 @@ def evaluate_predictions(
         excluded={},
         info={
             "samples": len(samples),
-            "fingerprint": samples_fingerprint(dataset, samples),
             "missing_predictions": len(lines) - used,
             "unused_predictions": len(predictions) - used,
         },
@@ -246,6 +277,7 @@ def summarize(evaluation: Evaluation, settings: EvaluationSettings) -> dict[str,
         "normalization": settings.policy.value,
         "variants": list(settings.variants),
         "evaluated": len(evaluation.lines),
+        "fingerprint": fingerprint(evaluation.lines),
         "excluded": evaluation.excluded,
         **evaluation.info,
         "metrics": metrics,

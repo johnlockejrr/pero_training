@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 from collections.abc import Sequence
+from dataclasses import replace
 from pathlib import Path
 
 import numpy as np
@@ -147,10 +148,56 @@ def test_recognizer_evaluation_end_to_end(dataset: LineDataset, tmp_path: Path) 
     assert first["metrics"] == second["metrics"] and first["fingerprint"] == second["fingerprint"]
 
 
+def test_fingerprint_covers_references(dataset: LineDataset) -> None:
+    samples = np.arange(len(dataset))
+    predictions = {dataset.metadata(i)["line_id"]: Prediction("x") for i in samples}
+    original = summarize(evaluate_predictions(dataset, predictions, samples), EvaluationSettings())
+    edited = evaluate_predictions(dataset, predictions, samples)
+    edited.lines[0] = replace(edited.lines[0], reference=edited.lines[0].reference + "y")
+    changed = summarize(edited, EvaluationSettings())
+    assert changed["fingerprint"] != original["fingerprint"]
+    assert not compare(original, changed)["comparable"]
+
+
+def test_predictions_are_validated() -> None:
+    assert Prediction("a", np.float32(0.25)).confidence == 0.25
+    assert type(Prediction("a", np.float32(0.25)).confidence) is float
+    for confidence in ("hi", 7, True, -0.1):
+        with pytest.raises(ValueError, match="confidence"):
+            Prediction("a", confidence)  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="string"):
+        Prediction(None)  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="Unicode"):
+        Prediction("\ud800")
+    with pytest.raises(ValueError, match="diplomatic"):
+        EvaluationSettings(variants=("relaxed",))
+
+
+def test_numpy_confidence_survives_writing(dataset: LineDataset, tmp_path: Path) -> None:
+    class NumpyConfidence(_Echo):
+        def __call__(self, batch: LineBatch) -> Sequence[Prediction]:
+            return [Prediction(t, np.float32(0.5)) for t in batch.texts]
+
+    limits = BatchLimits(line_height=16, max_pixels=16 * 200)
+    evaluation = gather(evaluate_recognizer(dataset, NumpyConfidence(), np.arange(3), limits))
+    settings = EvaluationSettings()
+    write_results(tmp_path / "out", summarize(evaluation, settings), evaluation, settings)
+    assert json.loads((tmp_path / "out" / "lines.jsonl").read_text().splitlines()[0])["confidence"] == 0.5
+
+
+def test_a_missing_prediction_is_never_exact(dataset: LineDataset) -> None:
+    from pero_training.evaluation.evaluator import score_line
+
+    line = score_line(0, "x", None, "", Prediction(""), EvaluationSettings(), missing=True)
+    assert not line.scores["diplomatic"].exact
+
+
 def test_too_large_lines_are_excluded_and_counted(dataset: LineDataset) -> None:
     samples = np.arange(len(dataset))
     limits = BatchLimits(line_height=16, max_pixels=16 * 40)
-    evaluation = evaluate_recognizer(dataset, _Echo(), samples, limits)
+    evaluation = evaluate_recognizer(dataset, _Echo(), samples, limits, conditions={"lines": -1})
+    assert evaluation.timing["lines"] == len(evaluation.lines)  # conditions cannot replace measurements
+    assert evaluation.timing["conditions"] == {"lines": -1}
     excluded = evaluation.excluded["too_large"]
     assert 0 < excluded < len(dataset) and len(evaluation.lines) + excluded == len(dataset)
 
@@ -203,7 +250,8 @@ def test_predictions_file_evaluation_and_comparison(dataset: LineDataset, tmp_pa
     good_metrics = json.loads((output / "good" / "metrics.json").read_text())
     assert good_metrics["metrics"]["diplomatic"]["overall"]["cer"] == 0.0
     result = compare(good_metrics, json.loads((output / "worse" / "metrics.json").read_text()))
-    assert result["comparable"] and result["metrics"]["overall"]["cer"]["difference"] > 0
+    assert result["comparable"] and result["overall"]["cer"]["difference"] > 0
+    assert set(result["sources"]) == {"a", "b"}
     assert main(["evaluate", "compare", str(output / "good"), str(output / "worse")]) == 0
 
     val = output / "val"
@@ -220,6 +268,26 @@ def test_malformed_prediction_files_are_reported(tmp_path: Path) -> None:
     path.write_text('{"text": "x"}\n')
     with pytest.raises(ValueError, match=":1: expected"):
         read_predictions(path)
+    for entry in ('{"line_id": "a", "text": null}', '{"line_id": "a", "text": 3}'):
+        path.write_text(entry + "\n")
+        with pytest.raises(ValueError, match=":1: prediction text must be a string"):
+            read_predictions(path)
+    path.write_text('{"line_id": "a", "text": "x", "confidence": "hi"}\n')
+    with pytest.raises(ValueError, match=":1: confidence"):
+        read_predictions(path)
+
+
+def test_cli_rejects_bad_inputs(
+    dataset: LineDataset, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    predictions = tmp_path / "p.jsonl"
+    predictions.write_text('{"line_id": "a", "text": "x"}\n')
+    base = ["evaluate", "predictions", str(dataset.path)]
+    assert main([*base, str(predictions), "--output", str(tmp_path / "o"), "--split", "tset"]) == 2
+    assert "unknown split" in capsys.readouterr().err
+    assert main([*base, str(tmp_path), "--output", str(tmp_path / "o")]) == 2  # a directory
+    assert main([*base, str(predictions), "--output", str(tmp_path / "o"), "--font", "missing.ttf"]) == 2
+    assert "font" in capsys.readouterr().err and not (tmp_path / "o").exists()
 
 
 def _distributed_rank(rank: int, world_size: int, init: str, path: str, output: str) -> None:

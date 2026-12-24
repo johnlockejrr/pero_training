@@ -52,12 +52,12 @@ def write_results(
     """Write ``metrics.json`` and ``lines.jsonl`` into ``directory`` (created if needed)."""
     root = Path(directory)
     root.mkdir(parents=True, exist_ok=True)
+    (root / "metrics.json").write_text(  # first: the metrics survive a failure in the line records
+        json.dumps(summary, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+    )
     with (root / "lines.jsonl").open("w", encoding="utf-8") as out:
         for line in evaluation.lines:
             out.write(json.dumps(line_record(line, settings), ensure_ascii=False) + "\n")
-    (root / "metrics.json").write_text(
-        json.dumps(summary, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
-    )
 
 
 def worst_lines(evaluation: Evaluation, count: int, variant: str = "diplomatic") -> list[LineResult]:
@@ -130,9 +130,14 @@ def read_predictions(path: str | Path) -> dict[str, Prediction]:
                 line_id, text = entry["line_id"], entry["text"]
             except (json.JSONDecodeError, KeyError, TypeError) as error:
                 raise ValueError(f"{path}:{number}: expected a line_id and a text ({error})") from None
+            if not isinstance(line_id, str):
+                raise ValueError(f"{path}:{number}: line_id must be a string")
             if line_id in predictions:
                 raise ValueError(f"{path}:{number}: duplicate prediction for {line_id!r}")
-            predictions[line_id] = Prediction(text, entry.get("confidence"))
+            try:
+                predictions[line_id] = Prediction(text, entry.get("confidence"))
+            except ValueError as error:
+                raise ValueError(f"{path}:{number}: {error}") from None
     return predictions
 
 
@@ -140,24 +145,29 @@ def compare(first: dict[str, Any], second: dict[str, Any], variant: str = "diplo
     """Differences ``second - first`` of the overall and per-source metrics of two ``metrics.json``
     summaries; ``comparable`` is false unless both evaluated the same lines with the same normalization."""
 
-    def numbers(summary: dict[str, Any]) -> dict[str, dict[str, Any]]:
+    def numbers(summary: dict[str, Any]) -> tuple[dict[str, Any], dict[str, dict[str, Any]]]:
         metrics = summary["metrics"].get(variant)
         if metrics is None:
             raise ValueError(f"variant {variant!r} was not evaluated")
-        return {"overall": metrics["overall"], **metrics["sources"]}
+        return metrics["overall"], metrics["sources"]
 
-    a, b = numbers(first), numbers(second)
-    rows = {}
-    for name in sorted(set(a) | set(b)):
-        row = {}
+    def row(x_metrics: dict[str, Any], y_metrics: dict[str, Any]) -> dict[str, Any]:
+        result = {}
         for key in ("cer", "wer", "line_accuracy", "lines"):
-            x, y = a.get(name, {}).get(key), b.get(name, {}).get(key)
-            row[key] = {"first": x, "second": y, "difference": None if x is None or y is None else y - x}
-        rows[name] = row
+            x, y = x_metrics.get(key), y_metrics.get(key)
+            result[key] = {"first": x, "second": y, "difference": None if x is None or y is None else y - x}
+        return result
+
+    (a_overall, a_sources), (b_overall, b_sources) = numbers(first), numbers(second)
+    sources = {
+        name: row(a_sources.get(name, {}), b_sources.get(name, {}))
+        for name in sorted(set(a_sources) | set(b_sources))
+    }
     same_lines = first.get("fingerprint") == second.get("fingerprint") and first.get("fingerprint")
     return {
         "variant": variant,
         "comparable": bool(same_lines) and first.get("normalization") == second.get("normalization"),
         "fingerprints": [first.get("fingerprint"), second.get("fingerprint")],
-        "metrics": rows,
+        "overall": row(a_overall, b_overall),
+        "sources": sources,
     }

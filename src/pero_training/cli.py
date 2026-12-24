@@ -196,9 +196,10 @@ def _data_augment_preview(args: argparse.Namespace) -> int:
     except (FileNotFoundError, ValueError) as error:
         sys.stderr.write(f"error: {error}\n")
         return 2
-    samples = _selected_samples(dataset, args.split)
-    if len(samples) == 0:
-        sys.stderr.write("error: no lines to show\n")
+    try:
+        samples = _selected_samples(dataset, args.split)
+    except ValueError as error:
+        sys.stderr.write(f"error: {error}\n")
         return 2
     rng = np.random.default_rng(args.seed)
     chosen = np.sort(rng.choice(samples, size=min(args.lines, len(samples)), replace=False))
@@ -216,19 +217,27 @@ def _data_augment_preview(args: argparse.Namespace) -> int:
 
 
 def _selected_samples(dataset: LineDataset, splits: list[str]) -> np.ndarray:
-    """All samples of ``dataset``, or those of the named ``splits``."""
+    """All samples of ``dataset``, or those of the named ``splits``. Unknown split names and an empty
+    selection are errors (ValueError)."""
     import numpy as np
 
     samples = np.arange(len(dataset))
     if splits:
+        unknown = sorted(set(splits) - {name for name in dataset.splits if name is not None})
+        if unknown:
+            known = sorted(name for name in dataset.splits if name is not None)
+            raise ValueError(f"unknown split(s) {unknown}; the dataset has {known}")
         wanted = [i for i, name in enumerate(dataset.splits) if name in splits]
         samples = samples[np.isin(dataset.index["split"], wanted)]
+    if len(samples) == 0:
+        raise ValueError("no lines selected")
     return samples
 
 
 def _evaluate_predictions(args: argparse.Namespace) -> int:
     import cv2
 
+    from pero_training.augment.preview import load_font
     from pero_training.data.lmdb import LineDataset
     from pero_training.evaluation import EvaluationSettings, evaluate_predictions, summarize
     from pero_training.evaluation.report import read_predictions, render_examples, worst_lines, write_results
@@ -236,12 +245,14 @@ def _evaluate_predictions(args: argparse.Namespace) -> int:
 
     config = load_config(args.config, args.override)
     try:
+        if args.font and config.evaluation.examples:
+            load_font(12, args.font)  # fail before the evaluation, not after it
         dataset = LineDataset(args.dataset)
         predictions = read_predictions(args.predictions)
-    except (FileNotFoundError, ValueError) as error:
+        samples = _selected_samples(dataset, args.split)
+    except (OSError, ValueError) as error:
         sys.stderr.write(f"error: {error}\n")
         return 2
-    samples = _selected_samples(dataset, args.split)
     variants = ("diplomatic", "relaxed") if config.evaluation.relaxed else ("diplomatic",)
     settings = EvaluationSettings(NormalizationPolicy(config.text.normalization), variants)
     evaluation = evaluate_predictions(dataset, predictions, samples, settings)

@@ -55,22 +55,24 @@ summary = summarize(evaluation, settings)
 `samples` are the evaluated lines, typically the held-out split (`val`/`test`, assigned per document or
 page during [data preparation](data-preparation.md)). Lines are batched without augmentation and in a
 fixed order. A line that does not fit the batch limits alone is excluded and counted in
-`excluded.too_large`.
+`excluded.too_large`. A prediction's `confidence`, if given, must lie in [0, 1] (NumPy and torch scalars
+are converted to floats); its text must be a valid Unicode string. The diplomatic variant is always
+reported.
 
 **DDP.** Each rank evaluates a contiguous, disjoint part of the samples (`evaluation_samples`, no
 padding); `gather` collects the lines of all ranks and keeps each sample once, so a padded distributed
 sampler would not count duplicates either. Every rank gets the same summary.
 
 **Throughput.** `timing` reports the device, batch limits, workers, the time spent in the recognizer
-(synchronized on CUDA), lines and characters per second, and the CUDA peak memory; `conditions` adds
-what the recognizer does not report itself. Under DDP, `timing.ranks` lists each rank's timing.
+(synchronized on CUDA), lines and characters per second, and the CUDA peak memory; `timing.conditions`
+holds what the caller passes as `conditions` (what the recognizer does not report itself). Under DDP, `timing.ranks` lists each rank's timing.
 
 ## Result files
 
 `report.write_results(directory, summary, evaluation, settings)` writes:
 
 - `metrics.json`: normalization, variants, evaluated and excluded counts, a `fingerprint` of the
-  evaluated lines, and per variant the `overall` metrics and the metrics of each `source` (`cer`, `wer`,
+  evaluated lines (their IDs and raw references), and per variant the `overall` metrics and the metrics of each `source` (`cer`, `wer`,
   `line_accuracy`, `exact_lines`, `empty_references`, character and word `errors`, `substitutions`,
   `deletions`, `insertions` and `reference` lengths), plus `timing`.
 - `lines.jsonl`: per line the sample, line ID, source, raw reference and prediction, confidence, per
@@ -92,8 +94,12 @@ pero-training evaluate predictions DATASET predictions.jsonl --output runs/eval-
 pero-training evaluate compare runs/eval-a runs/eval-b [--variant relaxed]
 ```
 
-A line without a prediction is scored as an empty prediction and counted in `missing_predictions`;
-predictions of other lines are counted in `unused_predictions`. Duplicate line IDs are an error.
+A line without a prediction is scored as an empty prediction, never as exact (even for an empty
+reference), and counted in `missing_predictions`; predictions of other lines are counted in
+`unused_predictions`. Duplicate line IDs, non-string texts and invalid confidences are errors that name
+the file line. Unknown `--split` names and an empty selection are errors.
 
-Two evaluations are comparable when their `fingerprint`s (a hash of the evaluated line IDs) and
-normalizations are equal; `evaluate compare` reports differences of the overall and per-source metrics.
+Two evaluations are comparable when their `fingerprint`s (a hash of the evaluated line IDs together
+with their raw references, so a dataset prepared again with corrected transcriptions is not comparable)
+and normalizations are equal; `evaluate compare` reports differences of the `overall` metrics and of
+each source's metrics (`sources`).

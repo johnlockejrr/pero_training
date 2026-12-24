@@ -34,7 +34,7 @@ artifacts.
 | `augmentation` | Training-time augmentation (`preset`, `geometry`, `pixel`); see [augmentation](augmentation.md). |
 | `evaluation` | OCR evaluation (`relaxed` scores, number of `examples`); see [evaluation](evaluation.md). |
 
-Further sections (data, model, training, evaluation, export) are added with the features that use them.
+Further sections (data, model, training, export) are added with the features that use them.
 
 ## Preprocessing contract
 
