@@ -1,5 +1,6 @@
 import itertools
 import json
+import warnings
 from pathlib import Path
 
 import cv2
@@ -20,6 +21,7 @@ from pero_training.augment.geometry import source_positions
 from pero_training.cli import main
 from pero_training.config import (
     AUGMENTATION_PRESETS,
+    ConfigError,
     GeometryAugmentation,
     PixelAugmentation,
     PixelOperation,
@@ -27,8 +29,8 @@ from pero_training.config import (
     load_config,
 )
 from pero_training.contracts import AlignedSpan, Alignment, AlignmentSource, AlignmentStatus, LineRecord
-from pero_training.data.batching import BatchLimits, LineCollator, batch_seed
-from pero_training.data.lmdb import ShardedLmdbWriter, write_units
+from pero_training.data.batching import BatchLimits, LineCollator, batch_seed, input_widths, line_loader
+from pero_training.data.lmdb import LineDataset, ShardedLmdbWriter, write_units
 from pero_training.testing.datasets import synthetic_units
 
 STRONG = GeometryAugmentation(
@@ -179,7 +181,7 @@ def test_model_input_converts_uint8_on_the_device() -> None:
     assert batch.images.dtype == torch.uint8
     converted = model_input(batch, "cpu")
     assert converted.images.dtype == torch.float32 and torch.allclose(converted.images, torch.tensor(0.2))
-    augmented = model_input(batch, "cpu", PixelAugmenter(ALL_PIXEL), seed=3)
+    augmented = model_input(batch, "cpu", PixelAugmenter(ALL_PIXEL))
     assert not torch.allclose(augmented.images, converted.images)
 
 
@@ -214,10 +216,36 @@ def test_record_augmenter_compresses_after_geometry() -> None:
 
 def test_width_factor_reserves_room_for_widened_lines() -> None:
     limits = BatchLimits(line_height=10, width_factor=1.15)
-    assert limits.packing_widths(np.array([100]), np.array([10])).tolist() == [115]
+    assert limits.packing_widths(np.array([100]), np.array([10])).tolist() == [116]  # + 1 for rounding
+    # The widest augmentation of every crop size fits its reserved width.
+    for factor in (1.08, 1.15, 1.3):
+        limits = BatchLimits(line_height=48, width_factor=factor)
+        widths, heights = np.meshgrid(np.arange(2, 400), np.array([30, 40, 48, 64, 100]))
+        widths, heights = widths.ravel(), heights.ravel()
+        augmented = np.round((widths - 1) * factor).astype(np.int64) + 1
+        assert np.all(input_widths(augmented, heights, 48) <= limits.packing_widths(widths, heights))
     with pytest.raises(ValueError):
         BatchLimits(width_factor=0.9)
     assert STRONG.width_factor == 1.2 and GeometryAugmentation(horizontal_scale=1.3).width_factor == 1.0
+
+
+def test_a_recurring_batch_gets_new_draws_at_each_position(tmp_path: Path) -> None:
+    writer = ShardedLmdbWriter(tmp_path / "ds", "png")
+    write_units(synthetic_units(), writer)
+    writer.close({})
+    dataset = LineDataset(tmp_path / "ds")
+    config = load_config(None, ["augmentation.preset=handwriting"]).augmentation
+    collate = LineCollator(16, augment=RecordAugmenter(config), seed=3)
+    pixel = PixelAugmenter(config.pixel)
+
+    def run(workers: int) -> list[torch.Tensor]:
+        batches = line_loader(dataset, [[4], [4], [4, 5]], collate, workers=workers)
+        return [model_input(b, "cpu", pixel).images for b in batches]
+
+    first = run(0)
+    assert not torch.equal(first[0], first[1])  # the same one-line batch at two positions
+    assert all(torch.equal(a, b) for a, b in zip(first, run(0), strict=True))  # reproducible
+    assert all(torch.equal(a, b) for a, b in zip(first, run(2), strict=True))  # independent of workers
 
 
 def test_presets_fill_values_and_explicit_values_win() -> None:
@@ -235,6 +263,36 @@ def test_presets_fill_values_and_explicit_values_win() -> None:
     assert load_config().augmentation.geometry.probability == 0  # off by default
     with pytest.raises(ValueError, match="range"):
         load_config(None, ["augmentation.pixel.blur.range=[2, 1]"])
+    with pytest.raises(ConfigError, match="preset"):
+        load_config(None, ["augmentation.preset=[a]"])
+
+
+@pytest.mark.parametrize(
+    "override",
+    [
+        "gamma.range=[-1, 2]",
+        "noise.range=[-0.1, 0.1]",
+        "low_resolution.range=[0, 0.5]",
+        "jpeg.range=[500, 600]",
+    ],
+)
+def test_operation_ranges_are_bounded(override: str) -> None:
+    with pytest.raises(ConfigError, match="must lie within"):
+        load_config(None, [f"augmentation.pixel.{override}"])
+
+
+def test_presets_work_on_top_of_base_yaml() -> None:
+    base = Path(__file__).parents[1] / "configs" / "base.yaml"
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        assert load_config(base) == load_config()
+        config = load_config(base, ["augmentation.preset=handwriting"])
+        assert config.augmentation.geometry.probability > 0 and config.augmentation.pixel.blur.probability > 0
+        config_from_dict(config.model_dump(mode="json"))  # its resolved form loads without a warning
+    switched = config.model_dump(mode="json")
+    switched["augmentation"]["preset"] = "printed"
+    with pytest.warns(UserWarning, match="no effect"):
+        config_from_dict(switched)
 
 
 def test_cli_augment_preview(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:

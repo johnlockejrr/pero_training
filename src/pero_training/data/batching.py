@@ -29,12 +29,52 @@ from pero_training.contracts import LineBatch, LineRecord, SamplePlacement
 from pero_training.data.index import LineIndex, string_hash
 
 
-def batch_seed(seed: int, sample_ids: Sequence[str], stream: int = 0) -> int:
-    """A 63-bit seed from the run ``seed``, the batch's sample IDs and a ``stream`` number (separating the
-    random streams of augmentation stages). Batches are deterministic given the sampler, so seeds do not
-    depend on loader workers; a sample repeated in another batch gets a new draw."""
-    sequence = np.random.SeedSequence([seed, string_hash("\n".join(sample_ids)), stream])
-    return int(sequence.generate_state(1, np.uint64)[0] >> np.uint64(1))
+def batch_seed(seed: int, sample_ids: Sequence[str], stream: int = 0, position: int | None = None) -> int:
+    """A 63-bit seed from the run ``seed``, the batch's sample IDs, a ``stream`` number (separating the
+    random streams of augmentation stages) and the batch's ``position`` in the batch stream. Batches and
+    their positions are deterministic given the sampler, so seeds do not depend on loader workers and are
+    reproduced on resume; the position gives a recurring batch (e.g. a single long line) a new draw."""
+    entropy = [seed, string_hash("\n".join(sample_ids)), stream]
+    if position is not None:
+        entropy.append(position)
+    return int(np.random.SeedSequence(entropy).generate_state(1, np.uint64)[0] >> np.uint64(1))
+
+
+class NumberedRecords(list[LineRecord]):
+    """The records of a batch together with the batch's position in the batch stream (``number``)."""
+
+    def __init__(self, records: Iterable[LineRecord], number: int) -> None:
+        super().__init__(records)
+        self.number = number
+
+
+class _NumberedBatches:
+    """Batches of a batch sampler as ``(batch number, sample)`` pairs, numbered from the sampler's
+    ``start`` (so that numbers continue after a resume)."""
+
+    def __init__(self, batch_sampler: Iterable[list[int]]) -> None:
+        self.batch_sampler = batch_sampler
+
+    def __iter__(self) -> Iterator[list[tuple[int, int]]]:
+        start = int(getattr(self.batch_sampler, "start", 0))
+        for number, batch in enumerate(self.batch_sampler, start=start):
+            yield [(number, sample) for sample in batch]
+
+
+class _NumberedDataset:
+    """Reads the samples of numbered batches and returns them as :class:`NumberedRecords`."""
+
+    def __init__(self, dataset: Any) -> None:
+        self.dataset = dataset
+
+    def __len__(self) -> int:
+        return len(self.dataset)
+
+    def __getitems__(self, keys: Sequence[tuple[int, int]]) -> NumberedRecords:
+        samples = [sample for _, sample in keys]
+        read = getattr(self.dataset, "__getitems__", None)
+        records = read(samples) if read is not None else [self.dataset[s] for s in samples]
+        return NumberedRecords(records, keys[0][0])
 
 
 def input_widths(widths: np.ndarray, heights: np.ndarray, line_height: int) -> np.ndarray:
@@ -83,11 +123,12 @@ class BatchLimits:
 
     def packing_widths(self, widths: np.ndarray, heights: np.ndarray) -> np.ndarray:
         """Input widths used against the limits: :func:`input_widths` times ``width_factor``, rounded up,
-        so that batches stay within the limits when augmentation widens their lines."""
+        plus one column for the rounding of the augmented width before resizing, so that batches stay
+        within the limits when augmentation widens their lines."""
         result = input_widths(widths, heights, self.line_height)
         if self.width_factor == 1:
             return result
-        return np.asarray(np.ceil(result * self.width_factor), dtype=np.int64)
+        return np.asarray(np.ceil(result * self.width_factor), dtype=np.int64) + 1
 
     def target_lengths(self, index: LineIndex, samples: np.ndarray | slice = slice(None)) -> np.ndarray:
         """Target lengths of ``samples`` (default: all) in character tokens, special tokens included."""
@@ -225,9 +266,12 @@ class LineCollator:
         self.seed = seed
 
     def __call__(self, records: Sequence[LineRecord]) -> LineBatch:
+        """Collate ``records``; :class:`NumberedRecords` (from :func:`line_loader`) also give the batch
+        position, which enters the seeds of augmentation."""
+        position = getattr(records, "number", None)
+        ids = tuple(r.line_id for r in records)
         if self.augment is not None:
-            ids = tuple(r.line_id for r in records)
-            rng = np.random.default_rng(batch_seed(self.seed, ids, stream=0))
+            rng = np.random.default_rng(batch_seed(self.seed, ids, 0, position))
             records = [self.augment(record, rng) for record in records]
         heights = np.array([r.plain_height for r in records])
         widths = input_widths(np.array([r.plain_width for r in records]), heights, self.line_height)
@@ -253,6 +297,7 @@ class LineCollator:
             placements=tuple(placements),
             sample_ids=tuple(r.line_id for r in records),
             texts=tuple(r.text for r in records),
+            seed=batch_seed(self.seed, ids, 1, position),
         )
 
 
@@ -266,10 +311,11 @@ def line_loader(
 ) -> torch.utils.data.DataLoader[Any]:
     """A DataLoader reading the batches of ``batch_sampler`` from ``dataset`` (e.g. a
     `pero_training.data.lmdb.LineDataset`). Each worker opens its own shard handles. ``pin_memory`` pins
-    the ``uint8`` batches for asynchronous copies to a GPU."""
+    the ``uint8`` batches for asynchronous copies to a GPU. Batches are numbered from the sampler's
+    ``start`` and the collator receives the number (:class:`NumberedRecords`) for seeding."""
     return torch.utils.data.DataLoader(
-        dataset,
-        batch_sampler=batch_sampler,
+        _NumberedDataset(dataset),  # type: ignore[arg-type]
+        batch_sampler=_NumberedBatches(batch_sampler),
         collate_fn=collate,
         num_workers=workers,
         prefetch_factor=prefetch_factor if workers else None,

@@ -119,8 +119,10 @@ Example: a line with 32 px left margin, 32 px of content and 32 px right margin,
 
 ## Batches
 
-- `LineBatch`: `images` `[B, 3, H, W]` float; per sample a `SamplePlacement`, a `sample_id` (the line ID
-  for single lines) and the target `text` before tokenization (empty at inference). `context_mask()` and
+- `LineBatch`: `images` `[B, 3, H, W]`, `uint8` as loaded and float in [0, 1] as model input
+  (`pero_training.augment.model_input` converts them on the device); per sample a `SamplePlacement`, a
+  `sample_id` (the line ID for single lines) and the target `text` before tokenization (empty at
+  inference); `seed` for random processing on the device (set by the collator). `context_mask()` and
   `content_mask()` give `[B, W]` masks of the two extents above.
 - `TargetBatch`: token `ids` `[B, L]` int64, `lengths` `[B]` int64 and `pad_id`. Positions at or beyond
   `lengths[i]` are padding and ignored by losses. Special token IDs (CTC blank, BOS, EOS, PAD) are defined

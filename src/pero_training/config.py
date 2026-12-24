@@ -9,6 +9,7 @@ The resolved config (defaults filled in, overrides applied) is what runs record 
 
 from __future__ import annotations
 
+import warnings
 from pathlib import Path
 from typing import Any, Literal
 
@@ -156,6 +157,29 @@ class PixelAugmentation(Section):
                 completed[name] = {**field.get_default().model_dump(), **value}
         return completed
 
+    @model_validator(mode="after")
+    def _bounded(self) -> PixelAugmentation:
+        """Strength ranges must lie within the meaningful bounds of each operation (catches typos)."""
+        for name, (low, high) in _PIXEL_BOUNDS.items():
+            first, last = getattr(self, name).range
+            if first < low or last > high:
+                raise ValueError(f"{name}.range must lie within [{low}, {high}], got {[first, last]}")
+        return self
+
+
+#: Allowed strength ranges of the pixel operations.
+_PIXEL_BOUNDS: dict[str, tuple[float, float]] = {
+    "low_resolution": (0.05, 1.0),
+    "blur": (0.0, 10.0),
+    "motion_blur": (1.0, 31.0),
+    "contrast": (0.0, 5.0),
+    "brightness": (-1.0, 1.0),
+    "gamma": (0.05, 10.0),
+    "tint": (0.0, 5.0),
+    "noise": (0.0, 1.0),
+    "jpeg": (1.0, 100.0),
+}
+
 
 _PIXEL_PRESET: dict[str, Any] = {
     "low_resolution": {"probability": 0.2},
@@ -207,6 +231,23 @@ AUGMENTATION_PRESETS: dict[str, dict[str, Any]] = {
 }
 
 
+def _leaves(data: dict[str, Any], prefix: str = "") -> dict[str, Any]:
+    """Flatten nested dicts to ``{"a.b": value}``."""
+    result: dict[str, Any] = {}
+    for key, value in data.items():
+        if isinstance(value, dict):
+            result.update(_leaves(value, f"{prefix}{key}."))
+        else:
+            result[f"{prefix}{key}"] = value
+    return result
+
+
+def _preset_values(name: str) -> dict[str, Any]:
+    """All flattened augmentation values that preset ``name`` resolves to (JSON types)."""
+    resolved = AugmentationConfig.model_validate({"preset": name}).model_dump(mode="json")
+    return _leaves({k: v for k, v in resolved.items() if k != "preset"})
+
+
 def _merge(base: dict[str, Any], override: dict[str, Any]) -> dict[str, Any]:
     merged = dict(base)
     for key, value in override.items():
@@ -230,10 +271,29 @@ class AugmentationConfig(Section):
     @model_validator(mode="before")
     @classmethod
     def _apply_preset(cls, data: Any) -> Any:
-        if not isinstance(data, dict):
-            return data
+        if not isinstance(data, dict) or not isinstance(data.get("preset", "none"), str):
+            return data  # field validation reports the error
         preset = AUGMENTATION_PRESETS.get(data.get("preset", "none"))
-        return data if preset is None else _merge(preset, data)
+        if not preset:
+            return data
+        # A preset has no effect when the config sets every value it defines to the values of another
+        # preset (or the defaults): typically a full copy of configs/base.yaml with only the preset
+        # changed, or a resolved config whose preset was changed. Intentional overrides do not match.
+        explicit = _leaves({k: v for k, v in data.items() if k != "preset"})
+        defined = _leaves(preset)
+        if all(key in explicit for key in defined):
+            for other in AUGMENTATION_PRESETS:
+                values = _preset_values(other)
+                if other != data["preset"] and all(explicit[k] == values[k] for k in defined):
+                    warnings.warn(
+                        f"augmentation.preset={data['preset']} has no effect: its values are all set "
+                        f"explicitly, to those of preset {other!r} (remove the keys that should come from "
+                        "the preset)",
+                        UserWarning,
+                        stacklevel=2,
+                    )
+                    break
+        return _merge(preset, data)
 
 
 class Config(Section):

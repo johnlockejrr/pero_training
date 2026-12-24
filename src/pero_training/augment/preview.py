@@ -64,7 +64,7 @@ def augmented_rows(
     )
     batch = collate([record] * variants)
     augmenter = PixelAugmenter(config.augmentation.pixel)
-    batch = model_input(batch, device, augmenter, seed=seed)
+    batch = model_input(batch, device, augmenter)
     order = preprocessing.channel_order
     rows = _to_bgr(plain.images, plain.context_widths().tolist(), order)
     return rows + _to_bgr(batch.images, batch.context_widths().tolist(), order)

@@ -30,8 +30,13 @@ augmentation:
 ```
 
 The resolved config (`pero-training config check`) lists every value, so a stored run does not depend
-on the preset definitions. `configs/base.yaml` lists all keys with the values of `preset: none`; since
-explicit values win, a config that uses a preset should keep only the keys it changes.
+on the preset definitions. Since explicit values win, a config that uses a preset should set only the
+keys it changes; `configs/base.yaml` therefore lists the augmentation values as comments. A preset whose
+every value is set explicitly to something else has no effect, and loading such a config warns (e.g. a
+full copy of the defaults with only the preset changed, or a resolved config whose preset was changed).
+
+Strength ranges are checked against the meaningful bounds of each operation (e.g. `gamma` within
+[0.05, 10], `jpeg` within [1, 100]).
 
 The presets are conservative starting points, not tuned values. Check them on your data with
 `data augment-preview` (below).
@@ -73,7 +78,10 @@ dropped from the augmented record.
 
 **Batch limits.** `horizontal_scale` makes lines wider than the index says. Set
 `BatchLimits(width_factor=config.augmentation.geometry.width_factor)` so batches stay within their
-limits.
+limits; packing then reserves the widened width plus one column for rounding.
+
+**Narrowing and CTC.** `horizontal_scale` also narrows lines (down to `1 / horizontal_scale`), leaving
+fewer frames for the same text. The training loop must check CTC feasibility after augmentation (#6).
 
 ## Pixel operations
 
@@ -101,12 +109,14 @@ call on a GPU, while libjpeg takes well under a millisecond per line.
 
 ## Seeding
 
-Random draws are seeded from the seed given to `LineCollator` and `model_input` (the run seed in
-training), the line IDs of the batch and a stage number (`batch_seed`).
-Batches are deterministic given the sampler (see [datasets](datasets.md)), so augmentation does not depend
-on the number of loader workers and is reproduced when a run resumes. A line repeated in another batch
-gets a new draw. Pixel strengths are drawn on the CPU and noise on the device, so results are
-reproducible on the same device type.
+Random draws are seeded from the seed given to `LineCollator` (the run seed in training), the line IDs of
+the batch, the batch's position in the batch stream and a stage number (`batch_seed`). `line_loader`
+numbers the batches from the sampler's `start` and hands the number to the collator, which also stores
+the seed of the device stage in `LineBatch.seed` for `model_input`. Batches and their positions are
+deterministic given the sampler (see [datasets](datasets.md)), so augmentation does not depend on the
+number of loader workers and is reproduced when a run resumes. A batch that recurs with the same lines
+(common for single long lines) gets a new draw at each position. Pixel strengths are drawn on the CPU and
+noise on the device, so results are reproducible on the same device type.
 
 ## Cost
 

@@ -6,7 +6,8 @@ built with pydantic).
 - **Unknown keys are errors.** Error messages name the file and the dotted key, e.g.
   `preprocessing.line_hieght: unknown key (check spelling and section)`.
 - **Defaults** are defined in code. `configs/base.yaml` lists every key of the current format with its
-  default.
+  default; the values of `augmentation.geometry` and `augmentation.pixel` are commented out there, so
+  that an augmentation preset can fill them.
 - **Overrides** use `dotted.key=value`; the value is parsed as YAML
   (`-o preprocessing.line_height=64`, `-o run.output_dir=null`).
 - **Resolved config**: `pero-training config check FILE` prints the config with all defaults filled in and

@@ -130,14 +130,14 @@ def model_input(
     batch: LineBatch,
     device: torch.device | str,
     augmenter: PixelAugmenter | None = None,
-    seed: int = 0,
     non_blocking: bool = True,
 ) -> LineBatch:
     """Move a loaded batch to ``device`` and convert ``uint8`` images to float in [0, 1] there; then
-    apply ``augmenter`` (training only)."""
+    apply ``augmenter`` (training only), seeded with ``batch.seed`` (set by the collator)."""
     images = batch.images.to(device, non_blocking=non_blocking)
     if images.dtype == torch.uint8:
         images = images.float().div_(255.0)
     if augmenter is not None:
-        images = augmenter(images, batch.context_widths(), batch_seed(seed, batch.sample_ids, stream=1))
+        seed = batch.seed if batch.seed is not None else batch_seed(0, batch.sample_ids, stream=1)
+        images = augmenter(images, batch.context_widths(), seed)
     return dataclasses.replace(batch, images=images)

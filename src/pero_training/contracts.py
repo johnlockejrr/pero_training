@@ -351,12 +351,15 @@ class LineBatch:
     * ``placements``: per-sample :class:`SamplePlacement`.
     * ``sample_ids``: per-sample identifiers (the line ID for single-line samples).
     * ``texts``: per-sample target text before tokenization (empty at inference).
+    * ``seed``: seed of random processing of the batch on the device (pixel augmentation), set by the
+      collator from the run seed, the sample IDs and the batch position; None if not set.
     """
 
     images: torch.Tensor
     placements: tuple[SamplePlacement, ...]
     sample_ids: tuple[str, ...]
     texts: tuple[str, ...] = ()
+    seed: int | None = None
 
     def __post_init__(self) -> None:
         _require(self.images.ndim == 4 and self.images.shape[1] == 3, "images must be [B, 3, H, W]")
