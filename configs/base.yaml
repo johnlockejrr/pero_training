@@ -8,3 +8,7 @@ run:
 preprocessing:
   line_height: 48      # PERO models use 48 px lines
   channel_order: bgr   # order of channels fed to the network (PERO uses BGR)
+text:
+  normalization: nfc   # nfc or identity; existing PERO vocabularies assume NFC
+  unknown: error       # error | replace (symbols outside the vocabulary)
+  unknown_symbol: "\uFFFD"

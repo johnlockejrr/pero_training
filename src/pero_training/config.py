@@ -42,10 +42,21 @@ class PreprocessingConfig(Section):
     channel_order: Literal["bgr", "rgb"] = "bgr"
 
 
+class TextConfig(Section):
+    """Text normalization and handling of symbols outside the vocabulary (see docs/design/text.md)."""
+
+    normalization: Literal["nfc", "identity"] = "nfc"
+    unknown: Literal["error", "replace"] = Field(
+        "error", description="'error' rejects unknown symbols; 'replace' maps them to unknown_symbol."
+    )
+    unknown_symbol: str = Field("\ufffd", min_length=1, max_length=1)
+
+
 class Config(Section):
     format_version: Literal[1] = CONFIG_FORMAT_VERSION
     run: RunConfig = RunConfig()
     preprocessing: PreprocessingConfig = PreprocessingConfig()
+    text: TextConfig = TextConfig()
 
 
 def _format_validation_error(error: ValidationError, origin: str) -> str:

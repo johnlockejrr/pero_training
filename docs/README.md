@@ -4,6 +4,7 @@
 - [Configuration](configuration.md): config files, versioning, overrides and resolved configs.
 - [Data contracts](design/contracts.md): line records, alignments, batches, visual sequences, coordinate
   frames and text offsets shared by all components.
+- [Text](design/text.md): normalization with offset maps, vocabularies, tokenization and special tokens.
 - Decisions (why things are the way they are):
   - [0001 Sharded LMDB storage](decisions/0001-sharded-lmdb.md)
   - [0002 Lightning Fabric orchestration](decisions/0002-lightning-fabric.md)

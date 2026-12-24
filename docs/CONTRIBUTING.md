@@ -25,6 +25,11 @@ uv run mypy
 uv run pytest
 ```
 
+Some tests use private resources when they are available locally and are skipped otherwise:
+
+- `PERO_TRAINING_MODELS`: a directory of PERO OCR models (`*/ocr_engine.json`), e.g.
+  `PERO_TRAINING_MODELS=../models uv run pytest`.
+
 ## Rules
 
 - **The repository is public.** Never commit datasets, model weights, run outputs, or paths and names that
