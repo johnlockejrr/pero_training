@@ -129,14 +129,14 @@ class Crash(BaseException):
 def crash_after_pending(monkeypatch: pytest.MonkeyPatch) -> None:
     import pero_training.data.directory as directory
 
-    write_atomic = directory._write_atomic
+    write_atomic = directory.write_atomic
 
     def write_then_crash(path: Path, data: str) -> None:
         write_atomic(path, data)
         if path.name == "pending.json":
             raise Crash
 
-    monkeypatch.setattr(directory, "_write_atomic", write_then_crash)
+    monkeypatch.setattr(directory, "write_atomic", write_then_crash)
 
 
 def test_duplicate_is_rejected_before_pending_journal(

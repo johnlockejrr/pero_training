@@ -12,8 +12,8 @@ Layout::
 Units are committed one at a time (see :meth:`DirectoryDatasetWriter.write_unit`), so an interrupted
 preparation can be resumed: records of the interrupted unit are removed and the unit is redone.
 
-This format is for fixtures, inspection and small datasets; large training sets use the sharded LMDB
-format (#2), which is written through the same :class:`DatasetWriter` interface.
+This format is for fixtures, inspection and small datasets; training uses the sharded LMDB format
+(`pero_training.data.lmdb`), written through the same `DatasetWriter` interface.
 """
 
 from __future__ import annotations
@@ -23,37 +23,32 @@ import json
 import os
 from collections.abc import Iterator, Sequence
 from pathlib import Path
-from typing import Any, Protocol
+from typing import Any
 from urllib.parse import quote
 
 from pero_training.contracts import LineRecord
 from pero_training.data.records import RECORD_FORMAT_VERSION, decode_image, record_from_metadata
+from pero_training.data.writing import (
+    DatasetError,
+    PreparedRecord,
+    fsync_write,
+    prepare_output,
+    write_atomic,
+    write_json_atomic,
+)
+
+__all__ = [
+    "DIRECTORY_FORMAT_VERSION",
+    "DatasetError",
+    "DirectoryDatasetWriter",
+    "PreparedRecord",
+    "image_path",
+    "read_directory_dataset",
+    "read_directory_units",
+]
 
 DIRECTORY_FORMAT_VERSION = 1
 _MAX_NAME = 180
-
-#: A prepared record: its metadata (see `pero_training.data.records.record_metadata`) and encoded image.
-PreparedRecord = tuple[dict[str, Any], bytes]
-
-
-class DatasetError(RuntimeError):
-    """The dataset cannot be written or resumed consistently (duplicates, corrupted journal, ...)."""
-
-
-class DatasetWriter(Protocol):
-    """Destination of prepared records. Records of one unit (e.g. a page) are committed together, so a
-    resumed preparation can skip committed units and redo an interrupted one. Images arrive encoded in
-    ``image_format``, so that encoding can run in parallel workers. Line IDs must be unique across the
-    whole dataset; writers reject duplicates.
-    """
-
-    image_format: str
-
-    def completed_units(self) -> set[str]: ...
-
-    def write_unit(self, unit: str, records: Sequence[PreparedRecord], stats: dict[str, Any]) -> None: ...
-
-    def close(self, info: dict[str, Any]) -> None: ...
 
 
 def image_path(line_id: str, extension: str) -> str:
@@ -64,19 +59,6 @@ def image_path(line_id: str, extension: str) -> str:
     if len(name) > _MAX_NAME:  # "%%" never occurs in quote() output, so this form cannot collide
         name = f"{name[: _MAX_NAME - 44]}%%{digest}"
     return f"images/{digest[:2]}/{name}.{extension}"
-
-
-def _fsync_write(handle: Any, data: str) -> None:
-    handle.write(data)
-    handle.flush()
-    os.fsync(handle.fileno())
-
-
-def _write_atomic(path: Path, data: str) -> None:
-    temporary = path.with_name(path.name + ".tmp")
-    with temporary.open("w", encoding="utf-8") as handle:
-        _fsync_write(handle, data)
-    os.replace(temporary, path)
 
 
 def _journal_lines(path: Path) -> Iterator[tuple[int, int, dict[str, Any] | None]]:
@@ -118,24 +100,7 @@ class DirectoryDatasetWriter:
     ) -> None:
         self.path = Path(path)
         self.image_format = image_format
-        if (self.path / "dataset.json").exists():
-            raise FileExistsError(f"{self.path} already contains a finished dataset")
-        if self.path.exists() and any(self.path.iterdir()) and not resume:
-            raise FileExistsError(f"{self.path} is not empty; use resume to continue an interrupted run")
-        self.path.mkdir(parents=True, exist_ok=True)
-        self.settings = json.loads(json.dumps({"image_format": image_format, **(settings or {})}))
-        settings_path = self.path / "settings.json"
-        if settings_path.exists():
-            previous = json.loads(settings_path.read_text(encoding="utf-8"))
-            if previous != self.settings:
-                keys = previous.keys() | self.settings.keys()
-                changed = sorted(k for k in keys if previous.get(k) != self.settings.get(k))
-                raise FileExistsError(
-                    f"cannot resume {self.path}: settings differ from the interrupted run "
-                    f"({', '.join(changed)})"
-                )
-        else:
-            _write_atomic(settings_path, json.dumps(self.settings, ensure_ascii=False, indent=2) + "\n")
+        self.settings = prepare_output(self.path, resume, {"image_format": image_format, **(settings or {})})
         self._manifest_size = 0
         self._completed = self._recover()
         self._manifest = (self.path / "manifest.jsonl").open("a", encoding="utf-8")
@@ -233,7 +198,7 @@ class DirectoryDatasetWriter:
                     "an earlier unit already wrote it"
                 )
         pending_path = self.path / "pending.json"
-        _write_atomic(pending_path, json.dumps({"unit": unit, "images": paths}, ensure_ascii=False))
+        write_atomic(pending_path, json.dumps({"unit": unit, "images": paths}, ensure_ascii=False))
         created: list[Path] = []
         try:
             for relative, (_, image) in zip(paths, records, strict=True):
@@ -251,10 +216,10 @@ class DirectoryDatasetWriter:
             json.dumps({"unit": unit, "image": relative, **metadata}, ensure_ascii=False) + "\n"
             for relative, (metadata, _) in zip(paths, records, strict=True)
         )
-        _fsync_write(self._manifest, entries)
+        fsync_write(self._manifest, entries)
         self._manifest_size += len(entries.encode("utf-8"))
         commit = {"unit": unit, "records": len(records), "manifest_end": self._manifest_size, **stats}
-        _fsync_write(self._done, json.dumps(commit, ensure_ascii=False) + "\n")
+        fsync_write(self._done, json.dumps(commit, ensure_ascii=False) + "\n")
         self._completed.add(unit)
         pending_path.unlink()
 
@@ -275,7 +240,7 @@ class DirectoryDatasetWriter:
             "settings": self.settings,
             **info,
         }
-        _write_atomic(self.path / "dataset.json", json.dumps(meta, ensure_ascii=False, indent=2) + "\n")
+        write_json_atomic(self.path / "dataset.json", meta)
 
 
 def read_directory_dataset(path: str | Path) -> Iterator[LineRecord]:
@@ -292,3 +257,32 @@ def read_directory_dataset(path: str | Path) -> Iterator[LineRecord]:
             entry = json.loads(line)
             image = decode_image((root / entry["image"]).read_bytes())
             yield record_from_metadata(entry, image)
+
+
+def read_directory_units(path: str | Path) -> Iterator[tuple[str, list[PreparedRecord], dict[str, Any]]]:
+    """Units of a finished directory dataset as ``(unit, prepared records, unit statistics)``, in commit
+    order, with images as stored (not re-encoded); used to convert datasets to other formats."""
+    root = Path(path)
+    if not (root / "dataset.json").exists():
+        raise FileNotFoundError(f"{root} is not a finished directory dataset (no dataset.json)")
+    with (
+        (root / "manifest.jsonl").open(encoding="utf-8") as manifest,
+        (root / "completed.jsonl").open(encoding="utf-8") as done,
+    ):
+        entries = (json.loads(line) for line in manifest)
+        pending = next(entries, None)
+        for line in done:
+            commit = json.loads(line)
+            unit = commit.pop("unit")
+            count = commit.pop("records")
+            commit.pop("manifest_end")
+            records: list[PreparedRecord] = []
+            for _ in range(count):
+                if pending is None or pending["unit"] != unit:
+                    raise DatasetError(f"{root}: manifest does not match the committed unit {unit!r}")
+                metadata = {k: v for k, v in pending.items() if k not in ("unit", "image")}
+                records.append((metadata, (root / pending["image"]).read_bytes()))
+                pending = next(entries, None)
+            yield unit, records, commit
+        if pending is not None:
+            raise DatasetError(f"{root}: manifest has records of no committed unit")

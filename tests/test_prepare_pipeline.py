@@ -9,11 +9,13 @@ import pytest
 from pero_training.cli import main
 from pero_training.config import CropConfig
 from pero_training.data.directory import DirectoryDatasetWriter, image_path, read_directory_dataset
+from pero_training.data.lmdb import LineDataset
 from pero_training.prepare.pipeline import (
     Grouping,
     PreparationError,
     SplitSpec,
     find_page_image,
+    page_numbers,
     prepare_line_lists,
     prepare_page_xml,
     total_stats,
@@ -75,6 +77,12 @@ def test_page_preparation_reports_every_problem(pages: Path, tmp_path: Path) -> 
     first = records[0]
     assert first.line_id == "doc1-p1/l001" and first.page_id == "doc1-p1" and first.document_id == "doc1"
     assert first.reading_order == 0 and first.source == "synthetic" and first.height == 48
+    assert first.region_id == "r1"
+    assert sorted({(r.page_id, r.page_number) for r in records}) == [
+        ("doc1-p1", 0),
+        ("doc1-p2", 1),
+        ("doc2-p1", 0),
+    ]
     assert first.geometry is not None and first.geometry.cropper == "curved-arc@1"
     assert first.alignment is not None  # from PAGE words
     # Splits are per document.
@@ -136,6 +144,13 @@ def test_split_spec() -> None:
 def test_document_pattern_must_match() -> None:
     with pytest.raises(PreparationError, match="does not match"):
         Grouping(document_pattern=r"^doc(\d+)").document_of("page7")
+
+
+def test_page_numbers_follow_natural_order_within_documents() -> None:
+    pages = ["b-p10", "a-p2", "b-p9", "a-p10", "a-p1", "other"]
+    numbers = page_numbers(pages, Grouping(document_pattern=r"^(\w)-"))
+    assert numbers == {"a-p1": 0, "a-p2": 1, "a-p10": 2, "b-p9": 0, "b-p10": 1}
+    assert page_numbers(pages, Grouping()) == dict.fromkeys(pages, 0)  # one page per document
 
 
 def test_find_page_image(tmp_path: Path) -> None:
@@ -201,7 +216,9 @@ def test_cli_prepare_page_xml(pages: Path, tmp_path: Path, capsys: pytest.Captur
     assert totals["written"] == 6
     meta = json.loads((output / "dataset.json").read_text())
     assert meta["settings"]["crop"]["height"] == 40
-    assert {r.height for r in read_directory_dataset(output)} == {40}
+    dataset = LineDataset(output)  # sharded LMDB is the default format
+    assert {dataset[i].height for i in range(len(dataset))} == {40}
+    assert set(dataset.index["height"]) == {40}
     assert main(arguments) == 2  # the output exists and is finished
     assert "already contains" in capsys.readouterr().err
 

@@ -151,6 +151,8 @@ class LineRecord:
     text: str
     document_id: str | None = None
     page_id: str | None = None
+    page_number: int | None = None  # position of the page in its document (0-based)
+    region_id: str | None = None  # ID of the text region (block) of the line, unique within the page
     reading_order: int | None = None  # index of the line in the page's reading order
     source: str | None = None  # dataset/source name, used for weighting and per-source metrics
     split: str | None = None  # e.g. "train"/"val"/"test", assigned per document before lines are sampled
@@ -168,6 +170,8 @@ class LineRecord:
         _require(self.image.shape[0] > 0 and self.image.shape[1] > 0, f"line {self.line_id}: empty image")
         if self.reading_order is not None:
             _require(self.reading_order >= 0, f"line {self.line_id}: reading_order must be >= 0")
+        if self.page_number is not None:
+            _require(self.page_number >= 0, f"line {self.line_id}: page_number must be >= 0")
         if self.alignment is not None:
             self.alignment.validate_for(self.text, self.width)
 
@@ -199,11 +203,11 @@ def check_lengths(lengths: torch.Tensor, size: int, name: str) -> None:
 class SourceSlice:
     """A horizontal piece of one source line crop, placed in the input frame of a sample.
 
-    The crop interval ``[crop_start, crop_end)`` (crop frame of line ``line_id``) is resized by ``scale``
-    and placed so that ``crop_start`` lands at input x ``input_start``. ``[text_start, text_end)`` is the
-    range of the line's raw text that the slice shows. For a whole line both intervals are complete; for a
-    partial slice the text range must come from a reliable alignment (#19); choosing it is the job of the
-    window builder (#10), not of this contract.
+    The crop interval ``[crop_start, crop_end)`` (crop frame of line ``line_id``) is resized horizontally
+    by ``scale`` and placed so that ``crop_start`` lands at input x ``input_start``.
+    ``[text_start, text_end)`` is the range of the line's raw text that the slice shows. For a whole line
+    both intervals are complete; for a partial slice the text range must come from a reliable alignment
+    (#19); choosing it is the job of the window builder (#10), not of this contract.
     """
 
     line_id: str

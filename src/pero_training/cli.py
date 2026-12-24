@@ -25,6 +25,8 @@ def _config_check(args: argparse.Namespace) -> int:
 def _prepare(args: argparse.Namespace) -> int:
     # Imported here so that commands that do not prepare data do not load OpenCV.
     from pero_training.data.directory import DirectoryDatasetWriter
+    from pero_training.data.lmdb import ShardedLmdbWriter
+    from pero_training.data.writing import DatasetError, DatasetWriter
     from pero_training.prepare.pipeline import (
         Grouping,
         PreparationError,
@@ -45,41 +47,156 @@ def _prepare(args: argparse.Namespace) -> int:
             "command": args.prepare_command,
             "inputs": [str(Path(p)) for p in args.inputs],
             "images": args.images,
+            "images_lmdb": getattr(args, "images_lmdb", None),
             "source": args.source,
             "document_pattern": args.document_pattern,
             "split": args.split,
             "keep_empty": args.keep_empty,
             "crop": config.crop.model_dump(mode="json") if args.prepare_command == "page-xml" else None,
         }
-        writer = DirectoryDatasetWriter(args.output, args.image_format, args.resume, settings)
+        writer: DatasetWriter
+        if args.format == "lmdb":
+            writer = ShardedLmdbWriter(
+                args.output, args.image_format, args.resume, settings, shard_bytes=args.shard_mb << 20
+            )
+        else:
+            writer = DirectoryDatasetWriter(args.output, args.image_format, args.resume, settings)
         if args.prepare_command == "page-xml":
             run = prepare_page_xml(
                 args.inputs, writer, config.crop, grouping, args.images, args.workers, args.keep_empty
             )
         else:
             run = prepare_line_lists(
-                args.inputs, args.images, writer, grouping, args.workers, args.keep_empty
+                args.inputs,
+                args.images,
+                writer,
+                grouping,
+                args.workers,
+                args.keep_empty,
+                images_lmdb=args.images_lmdb,
             )
-    except (PreparationError, FileExistsError) as error:
+        totals = total_stats(writer.unit_stats())
+        writer.close(
+            {
+                "command": args.prepare_command,
+                "inputs": [str(Path(p)) for p in args.inputs],
+                "grouping": {
+                    "source": args.source,
+                    "document_pattern": args.document_pattern,
+                    "split": args.split,
+                },
+                "config": config.model_dump(mode="json"),
+                "totals": totals,
+                "last_run_messages": run["messages"],
+            }
+        )
+    except (PreparationError, FileExistsError, DatasetError) as error:
         sys.stderr.write(f"error: {error}\n")
         return 2
-    totals = total_stats(writer.unit_stats())
-    writer.close(
-        {
-            "command": args.prepare_command,
-            "inputs": [str(Path(p)) for p in args.inputs],
-            "grouping": {
-                "source": args.source,
-                "document_pattern": args.document_pattern,
-                "split": args.split,
-            },
-            "config": config.model_dump(mode="json"),
-            "totals": totals,
-            "last_run_messages": run["messages"],
-        }
-    )
     sys.stdout.write(json.dumps(totals, ensure_ascii=False, indent=2) + "\n")
     return 0
+
+
+def _data_convert(args: argparse.Namespace) -> int:
+    from pero_training.data.directory import read_directory_units
+    from pero_training.data.lmdb import ShardedLmdbWriter, write_units
+    from pero_training.data.writing import DatasetError
+    from pero_training.prepare.pipeline import total_stats
+
+    source = Path(args.source)
+    try:
+        meta = json.loads((source / "dataset.json").read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        sys.stderr.write(f"error: {source} is not a finished directory dataset (no dataset.json)\n")
+        return 2
+    settings = {"converted_from": str(source), "source_settings": meta.get("settings")}
+    try:
+        writer = ShardedLmdbWriter(
+            args.output,
+            meta["settings"]["image_format"],
+            args.resume,
+            settings,
+            shard_bytes=args.shard_mb << 20,
+        )
+        write_units(read_directory_units(source), writer)
+        totals = total_stats(writer.unit_stats())
+        info = {k: v for k, v in meta.items() if k not in ("format", "format_version", "settings")}
+        writer.close({**info, "converted_from": str(source), "totals": totals})
+    except (FileExistsError, DatasetError) as error:
+        sys.stderr.write(f"error: {error}\n")
+        return 2
+    sys.stdout.write(json.dumps(totals, ensure_ascii=False, indent=2) + "\n")
+    return 0
+
+
+def _data_stats(args: argparse.Namespace) -> int:
+    from pero_training.data.lmdb import LineDataset
+    from pero_training.data.stats import dataset_stats, validate_dataset
+
+    try:
+        dataset = LineDataset(args.dataset)
+    except (FileNotFoundError, ValueError) as error:
+        sys.stderr.write(f"error: {error}\n")
+        return 2
+    result: dict[str, object] = dataset_stats(dataset, args.line_height)
+    problems = 0
+    if args.validate:
+        logger = logging.getLogger("pero_training.data")
+        validation = validate_dataset(dataset, progress=lambda n: logger.info("%d records checked", n))
+        result["validation"] = validation
+        problems = validation["problems"]
+    sys.stdout.write(json.dumps(result, ensure_ascii=False, indent=2) + "\n")
+    return 1 if problems else 0
+
+
+def _data_benchmark(args: argparse.Namespace) -> int:
+    from pero_training.data.batching import BatchLimits
+    from pero_training.data.stats import benchmark_loading
+
+    limits = BatchLimits(
+        line_height=args.line_height,
+        max_samples=args.max_samples,
+        max_pixels=args.max_pixels,
+        max_target_length=args.max_target_length,
+        target_overhead=args.target_overhead,
+    )
+    result = benchmark_loading(
+        args.dataset, limits, args.batches, args.workers, args.split or None, cold=args.cold
+    )
+    sys.stdout.write(json.dumps(result, indent=2) + "\n")
+    return 0
+
+
+def _add_data_commands(commands: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
+    data = commands.add_parser("data", help="convert, inspect, validate and benchmark datasets")
+    data_commands = data.add_subparsers(dest="data_command", required=True, metavar="COMMAND")
+    convert = data_commands.add_parser("convert", help="convert a directory dataset to sharded LMDB")
+    convert.add_argument("source", help="finished directory dataset")
+    convert.add_argument("--output", required=True, help="output LMDB dataset directory")
+    convert.add_argument("--shard-mb", type=int, default=4096, help="shard size in MiB (default 4096)")
+    convert.add_argument("--resume", action="store_true", help="continue an interrupted conversion")
+    convert.set_defaults(handler=_data_convert)
+    stats = data_commands.add_parser("stats", help="statistics of an LMDB dataset (from its index)")
+    stats.add_argument("dataset")
+    stats.add_argument("--line-height", type=int, default=48, help="model input height for input widths")
+    stats.add_argument(
+        "--validate", action="store_true", help="also read and check every record (exit code 1 on problems)"
+    )
+    stats.set_defaults(handler=_data_stats)
+    bench = data_commands.add_parser("benchmark", help="measure loading of training batches")
+    bench.add_argument("dataset")
+    bench.add_argument("--batches", type=int, default=200)
+    bench.add_argument("--workers", type=int, default=0)
+    bench.add_argument("--split", action="append", default=[], help="use only these splits (repeatable)")
+    bench.add_argument("--line-height", type=int, default=48)
+    bench.add_argument("--cold", action="store_true", help="evict the dataset from the page cache first")
+    bench.add_argument("--max-samples", type=int, default=32, help="samples per batch")
+    bench.add_argument("--max-pixels", type=int, help="padded pixels per batch")
+    bench.add_argument(
+        "--max-target-length", type=int, help="padded target tokens (NFC characters) per batch"
+    )
+    bench.add_argument("--target-overhead", type=int, default=0, help="special tokens per target (e.g. EOS)")
+    bench.set_defaults(handler=_data_benchmark)
 
 
 def _add_prepare_options(parser: argparse.ArgumentParser) -> None:
@@ -93,6 +210,13 @@ def _add_prepare_options(parser: argparse.ArgumentParser) -> None:
         help="override a config value, e.g. -o crop.height=64 (repeatable)",
     )
     parser.add_argument("--output", required=True, help="output dataset directory")
+    parser.add_argument(
+        "--format",
+        choices=["lmdb", "directory"],
+        default="lmdb",
+        help="sharded LMDB (training format, default) or a directory of image files (inspection)",
+    )
+    parser.add_argument("--shard-mb", type=int, default=4096, help="LMDB shard size in MiB (default 4096)")
     parser.add_argument("--source", help="source/dataset name stored with every record")
     parser.add_argument(
         "--document-pattern",
@@ -142,11 +266,16 @@ def build_parser() -> argparse.ArgumentParser:
         "lines", help="import cropped line images from line lists ('<image> <transcription>' per line)"
     )
     lines.add_argument("inputs", nargs="+", help="line list files")
-    lines.add_argument(
-        "--images", required=True, help="directory the image paths in the lists are relative to"
+    images = lines.add_mutually_exclusive_group(required=True)
+    images.add_argument("--images", help="directory the image paths in the lists are relative to")
+    images.add_argument(
+        "--images-lmdb",
+        metavar="LMDB",
+        help="legacy PERO image LMDB whose keys are the image names in the lists",
     )
     _add_prepare_options(lines)
     lines.set_defaults(handler=_prepare)
+    _add_data_commands(commands)
     return parser
 
 

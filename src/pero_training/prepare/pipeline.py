@@ -24,8 +24,8 @@ import cv2
 
 from pero_training.config import CropConfig
 from pero_training.contracts import ContractError, CropGeometry, LineRecord
-from pero_training.data.directory import DatasetWriter, PreparedRecord
 from pero_training.data.records import decode_image, encode_image, record_metadata
+from pero_training.data.writing import DatasetWriter, PreparedRecord
 from pero_training.prepare.cropper import CROPPER_NAME, CropError, LineCropper
 from pero_training.prepare.page_xml import PageAnnotation, PageXmlError, parse_page_xml
 
@@ -141,6 +141,7 @@ def find_page_image(xml_path: Path, page: PageAnnotation, images_dir: Path | Non
 class PageTask:
     xml_path: Path
     page_id: str
+    page_number: int | None
     images_dir: Path | None
     crop: CropConfig
     grouping: Grouping
@@ -205,6 +206,8 @@ def process_page(task: PageTask) -> UnitResult:
                 text=line.text,
                 document_id=document_id,
                 page_id=task.page_id,
+                page_number=task.page_number,
+                region_id=line.region_id or None,
                 reading_order=line.reading_order,
                 source=task.grouping.source,
                 split=split,
@@ -222,10 +225,36 @@ def process_page(task: PageTask) -> UnitResult:
 class LineChunkTask:
     unit: str
     entries: tuple[tuple[str, str], ...]  # (image path as listed, text)
-    images_dir: Path
+    images_dir: Path | None  # images are files relative to this directory ...
     grouping: Grouping
     image_format: str
     keep_empty: bool
+    images_lmdb: Path | None = None  # ... or values of an LMDB keyed by the listed path (legacy PERO)
+
+
+_LEGACY_LMDB: dict[Path, Any] = {}
+
+
+def _read_image_bytes(task: LineChunkTask, name: str) -> bytes:
+    if task.images_lmdb is None:
+        assert task.images_dir is not None
+        return (task.images_dir / name).read_bytes()
+    import lmdb
+
+    env = _LEGACY_LMDB.get(task.images_lmdb)
+    if env is None:  # opened once per worker process
+        env = _LEGACY_LMDB[task.images_lmdb] = lmdb.open(
+            str(task.images_lmdb),
+            readonly=True,
+            lock=False,
+            readahead=False,
+            subdir=task.images_lmdb.is_dir(),
+        )
+    with env.begin() as txn:
+        data = txn.get(name.encode("utf-8"))
+    if data is None:
+        raise OSError(f"no key {name!r} in {task.images_lmdb}")
+    return bytes(data)
 
 
 def process_line_chunk(task: LineChunkTask) -> UnitResult:
@@ -235,12 +264,11 @@ def process_line_chunk(task: LineChunkTask) -> UnitResult:
         if not text.strip() and not task.keep_empty:
             result.skip("empty_text", f"{name} has an empty transcription")
             continue
-        path = task.images_dir / name
         try:
-            data = path.read_bytes()
+            data = _read_image_bytes(task, name)
             image = decode_image(data)
         except (OSError, ValueError):
-            result.skip("unreadable_image", f"cannot read {path}")
+            result.skip("unreadable_image", f"cannot read image {name}")
             continue
         line_id = str(Path(name).with_suffix("")).replace("\\", "/")
         document_id = task.grouping.document_of(line_id)
@@ -256,7 +284,7 @@ def process_line_chunk(task: LineChunkTask) -> UnitResult:
         except ContractError as error:
             result.skip("invalid_record", f"{name}: {error}")
             continue
-        reuse = path.suffix.lower() in reuse_suffixes
+        reuse = Path(name).suffix.lower() in reuse_suffixes
         result.records.append(_prepared(record, task.image_format, data if reuse else None))
     return result
 
@@ -304,6 +332,29 @@ def _write_all(writer: DatasetWriter, results: Iterable[UnitResult], total: int)
     return {"written": written, "skipped": dict(skipped), "notes": dict(notes), "messages": messages}
 
 
+def natural_key(text: str) -> tuple[str | int, ...]:
+    """Sort key that compares digit runs as numbers: ``p2`` < ``p10``."""
+    return tuple(int(part) if i % 2 else part for i, part in enumerate(re.split(r"(\d+)", text)))
+
+
+def page_numbers(page_ids: Iterable[str], grouping: Grouping) -> dict[str, int]:
+    """Position of every page in its document: pages of a document are numbered from 0 in the natural
+    order of their IDs (see :func:`natural_key`). Pages that the document pattern does not match get no
+    number here; they fail when they are processed."""
+    documents: dict[str, list[str]] = {}
+    for page_id in page_ids:
+        try:
+            document_id = grouping.document_of(page_id)
+        except PreparationError:
+            continue
+        documents.setdefault(document_id, []).append(page_id)
+    return {
+        page_id: number
+        for pages in documents.values()
+        for number, page_id in enumerate(sorted(pages, key=natural_key))
+    }
+
+
 def discover_files(inputs: Sequence[str], suffix: str = ".xml") -> list[Path]:
     """Files named by ``inputs``: files as given, directories searched recursively for ``suffix``,
     glob patterns (``**`` allowed) expanded. Sorted and deduplicated."""
@@ -332,7 +383,9 @@ def prepare_page_xml(
 ) -> dict[str, Any]:
     """Crop every line of the PAGE XML files in ``inputs`` and write the records with ``writer``.
 
-    Page IDs are the XML file stems; they must be unique. Returns a summary of written and skipped lines.
+    Page IDs are the XML file stems; they must be unique. Page numbers are computed over all ``inputs``
+    (see :func:`page_numbers`), so a resumed run must be given the same inputs. Returns a summary of
+    written and skipped lines.
     """
     files = discover_files(inputs)
     if not files:
@@ -341,11 +394,13 @@ def prepare_page_xml(
     duplicates = sorted(stem for stem, count in stems.items() if count > 1)
     if duplicates:
         raise PreparationError(f"page IDs (file stems) must be unique; duplicated: {duplicates[:5]}")
+    numbers = page_numbers(stems, grouping)
     completed = writer.completed_units()
     tasks = [
         PageTask(
             f,
             f.stem,
+            numbers.get(f.stem),
             Path(images_dir) if images_dir else None,
             crop,
             grouping,
@@ -373,15 +428,20 @@ def read_line_list(path: Path) -> Iterator[tuple[str, str]]:
 
 def prepare_line_lists(
     lists: Sequence[str],
-    images_dir: str | Path,
+    images_dir: str | Path | None,
     writer: DatasetWriter,
     grouping: Grouping,
     workers: int = 0,
     keep_empty: bool = False,
     chunk_size: int = 1000,
+    images_lmdb: str | Path | None = None,
 ) -> dict[str, Any]:
-    """Import already cropped line images listed in ``lists`` (no page geometry). Lists are streamed in
-    chunks of ``chunk_size`` lines; each chunk is a unit of work and of resumption."""
+    """Import already cropped line images listed in ``lists`` (no page geometry), read from files in
+    ``images_dir`` or, for legacy PERO datasets, from the LMDB ``images_lmdb`` whose keys are the listed
+    image names. Lists are streamed in chunks of ``chunk_size`` lines; each chunk is a unit of work and of
+    resumption."""
+    if (images_dir is None) == (images_lmdb is None):
+        raise PreparationError("give either an image directory or an image LMDB")
     completed = writer.completed_units()
     counts = {"units": 0, "resumed_units": 0}
 
@@ -401,7 +461,13 @@ def prepare_line_lists(
                     counts["resumed_units"] += 1
                     continue
                 yield LineChunkTask(
-                    unit, tuple(chunk), Path(images_dir), grouping, writer.image_format, keep_empty
+                    unit,
+                    tuple(chunk),
+                    Path(images_dir) if images_dir is not None else None,
+                    grouping,
+                    writer.image_format,
+                    keep_empty,
+                    Path(images_lmdb) if images_lmdb is not None else None,
                 )
 
     summary = _write_all(writer, _run(process_line_chunk, tasks(), workers), total=0)

@@ -11,10 +11,14 @@ pero-training prepare page-xml data/page_xml --images data/images --output datas
 # Import cropped line images from a line list: one "<image path> <transcription>" per line.
 pero-training prepare lines lines.all --images data/lines --output datasets/brno_lines \
     --document-pattern '^(.*)-r\d+-l\d+$' --split train=0.8,val=0.1,test=0.1
+
+# Import a legacy PERO dataset: an image LMDB keyed by the image names of the line list.
+pero-training prepare lines lines.trn --images-lmdb lines.lmdb --output datasets/legacy
 ```
 
-Both commands print totals of written and skipped lines and write a [directory dataset](#output).
-Sharded LMDB output (#2) will use the same preparation code.
+Both commands print totals of written and skipped lines. They write a sharded LMDB dataset, the training
+format ([datasets](datasets.md)), or with `--format directory` a [directory dataset](#output) for
+inspection and fixtures. A directory dataset can be converted later with `pero-training data convert`.
 
 ## Pages and images
 
@@ -29,7 +33,11 @@ Sharded LMDB output (#2) will use the same preparation code.
   an ordered group are sorted by their (group-local) `index`, unordered groups keep document order, and a
   group that references a region itself (e.g. a table) puts that region before its members. Regions not
   listed follow in document order. Lines are in document order within a region. `reading_order` is the
-  line's index in the resulting order.
+  line's index in the resulting order, and `region_id` is the ID of the line's `TextRegion`.
+- `page_number` is the page's position in its document (see `--document-pattern` below): the pages of a
+  document are numbered from 0 in the natural order of their IDs, comparing digit runs as numbers
+  (`p2` before `p10`). The numbers are computed over all inputs, so a resumed run must be given the same
+  inputs. Imported line lists have no page number or region.
 
 ## Line geometry and crops
 
@@ -93,26 +101,35 @@ or an early page is slow. Line lists are streamed in chunks of 1000 lines.
 
 **Line IDs must be unique** across the dataset. Page-XML line IDs are unique by construction (unique page
 IDs, unique line IDs within a page); line-list IDs come from the image paths, and the same path listed
-twice (in one list or in several) is an error that stops the preparation. Duplicates are detected
-without keeping all IDs in memory: image paths are an injective function of the line ID and image files
-are created exclusively, so an existing file means a duplicate. Nothing is overwritten.
+twice (in one list or in several) is an error. Duplicates are detected without keeping all IDs in
+memory and nothing is overwritten:
+
+- LMDB datasets reject duplicates within a unit immediately and duplicates across units when the dataset
+  is finished, by sorting the line-ID hashes of the index; the dataset then stays unfinished.
+- Directory datasets stop at the first duplicate: image paths are an injective function of the line ID
+  and image files are created exclusively, so an existing file means a duplicate.
 
 An interrupted preparation continues with `--resume`: committed pages (or list chunks) are skipped and an
-interrupted one is undone and redone. One writer per dataset is assumed. Each unit is committed in this
-order: check that none of its image paths exists (a duplicate), write `pending.json` (the unit and its
-image paths), create the image files, append its manifest entries, append its entry to `completed.jsonl`
-with its record count and the new manifest size, remove `pending.json`; journal writes are synced.
-`completed.jsonl` is the commit log. On resume its torn last line is dropped; the manifest must be intact
-up to the last committed size and list exactly the committed records, and everything after that size is
-removed together with the images listed in `pending.json`. Damage to committed data, including the last
-committed manifest entry, is reported as corruption rather than repaired. Recovery streams the journals.
+interrupted one is redone. One writer per dataset is assumed.
+
+- LMDB datasets write each unit in one transaction (see [datasets](datasets.md#format)), so an
+  interrupted unit leaves no trace and nothing needs to be repaired.
+- Directory datasets commit each unit in this order: check that none of its image paths exists (a
+  duplicate), write `pending.json` (the unit and its image paths), create the image files, append its
+  manifest entries, append its entry to `completed.jsonl` with its record count and the new manifest
+  size, remove `pending.json`; journal writes are synced. `completed.jsonl` is the commit log. On resume
+  its torn last line is dropped; the manifest must be intact up to the last committed size and list
+  exactly the committed records, and everything after that size is removed together with the images
+  listed in `pending.json`. Damage to committed data, including the last committed manifest entry, is
+  reported as corruption rather than repaired. Recovery streams the journals.
 
 A resumed run must use the same settings (inputs, grouping, crop config, image format); otherwise it is
 refused. The input files themselves must not change between the runs: their contents are not checked.
 
 ## Output
 
-A directory dataset (`pero_training/data/directory.py`):
+The default output is a sharded LMDB dataset, described in [datasets](datasets.md). With
+`--format directory`, a directory dataset (`pero_training/data/directory.py`):
 
 ```
 dataset.json      format version, settings, totals (written when the preparation completes)
