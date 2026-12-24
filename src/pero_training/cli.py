@@ -52,6 +52,7 @@ def _prepare(args: argparse.Namespace) -> int:
             "document_pattern": args.document_pattern,
             "split": args.split,
             "keep_empty": args.keep_empty,
+            "jpeg_quality": args.jpeg_quality,
             "crop": config.crop.model_dump(mode="json") if args.prepare_command == "page-xml" else None,
         }
         writer: DatasetWriter
@@ -63,7 +64,14 @@ def _prepare(args: argparse.Namespace) -> int:
             writer = DirectoryDatasetWriter(args.output, args.image_format, args.resume, settings)
         if args.prepare_command == "page-xml":
             run = prepare_page_xml(
-                args.inputs, writer, config.crop, grouping, args.images, args.workers, args.keep_empty
+                args.inputs,
+                writer,
+                config.crop,
+                grouping,
+                args.images,
+                args.workers,
+                args.keep_empty,
+                args.jpeg_quality,
             )
         else:
             run = prepare_line_lists(
@@ -74,6 +82,7 @@ def _prepare(args: argparse.Namespace) -> int:
                 args.workers,
                 args.keep_empty,
                 images_lmdb=args.images_lmdb,
+                jpeg_quality=args.jpeg_quality,
             )
         totals = total_stats(writer.unit_stats())
         writer.close(
@@ -225,6 +234,14 @@ def _add_prepare_options(parser: argparse.ArgumentParser) -> None:
     )
     parser.add_argument("--split", metavar="SPEC", help="split documents, e.g. train=0.9,val=0.05,test=0.05")
     parser.add_argument("--image-format", choices=["jpg", "png"], default="jpg")
+    parser.add_argument(
+        "--jpeg-quality",
+        type=int,
+        choices=range(1, 101),
+        default=95,
+        metavar="1-100",
+        help="quality of encoded JPEG crops (default 95); imported JPEG lines are stored as they are",
+    )
     parser.add_argument("--workers", type=int, default=0, help="parallel worker processes (0 = none)")
     parser.add_argument("--resume", action="store_true", help="continue an interrupted preparation")
     parser.add_argument("--keep-empty", action="store_true", help="keep lines with empty transcriptions")

@@ -140,6 +140,6 @@ pending.json      the unit being committed (only during writing or after a crash
 images/<xx>/<line ID, URL-encoded>.jpg     (xx: first two hex digits of the SHA-1 of the line ID)
 ```
 
-`read_directory_dataset(path)` returns the records as `LineRecord`s. Images are JPEG (quality 95) by
-default or PNG (`--image-format png`); PNG/JPEG line images imported from lists in the same format are
+`read_directory_dataset(path)` returns the records as `LineRecord`s. Images are JPEG (quality 95, set
+by `--jpeg-quality`) by default or PNG (`--image-format png`); PNG/JPEG line images imported from lists in the same format are
 copied byte for byte.
