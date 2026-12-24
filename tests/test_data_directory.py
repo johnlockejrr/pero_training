@@ -109,7 +109,7 @@ def test_corruption_of_committed_entries_is_an_error(tmp_path: Path, journal: st
     lines = path.read_text().splitlines(keepends=True)
     lines[0] = lines[0][:10] + "\n"
     path.write_text("".join(lines))
-    with pytest.raises(DatasetError, match="corrupted at line 1"):
+    with pytest.raises(DatasetError, match="corrupted"):
         DirectoryDatasetWriter(tmp_path / "out", "png", resume=True)
 
 
@@ -118,5 +118,77 @@ def test_committed_records_after_uncommitted_ones_are_an_error(tmp_path: Path) -
     path = tmp_path / "out" / "manifest.jsonl"
     lines = path.read_text().splitlines(keepends=True)
     path.write_text(lines[0] + json.dumps({"unit": "u9", "line_id": "x"}) + "\n" + "".join(lines[1:]))
-    with pytest.raises(DatasetError, match="follow uncommitted"):
+    with pytest.raises(DatasetError, match="corrupted"):
         DirectoryDatasetWriter(tmp_path / "out", "png", resume=True)
+
+
+class Crash(BaseException):
+    """Stands in for the process being killed."""
+
+
+def crash_after_pending(monkeypatch: pytest.MonkeyPatch) -> None:
+    import pero_training.data.directory as directory
+
+    write_atomic = directory._write_atomic
+
+    def write_then_crash(path: Path, data: str) -> None:
+        write_atomic(path, data)
+        if path.name == "pending.json":
+            raise Crash
+
+    monkeypatch.setattr(directory, "_write_atomic", write_then_crash)
+
+
+def test_duplicate_is_rejected_before_pending_journal(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    out = tmp_path / "out"
+    written_dataset(out)
+    original = (out / image_path("p1/l1", "png")).read_bytes()
+    writer = DirectoryDatasetWriter(out, "png", resume=True)
+    crash_after_pending(monkeypatch)
+    with pytest.raises(DatasetError, match="duplicate line ID 'p1/l1'"):
+        writer.write_unit("u3", [prepared("p3/l1"), prepared("p1/l1", 99)], {})
+    assert not (out / "pending.json").exists()
+    monkeypatch.undo()
+    DirectoryDatasetWriter(out, "png", resume=True)
+    assert (out / image_path("p1/l1", "png")).read_bytes() == original
+
+
+def test_crash_after_pending_journal_removes_only_the_pending_unit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    out = tmp_path / "out"
+    written_dataset(out)
+    writer = DirectoryDatasetWriter(out, "png", resume=True)
+    crash_after_pending(monkeypatch)
+    with pytest.raises(Crash):
+        writer.write_unit("u3", [prepared("p3/l1")], {})
+    monkeypatch.undo()
+    (out / image_path("p3/l1", "png")).parent.mkdir(parents=True, exist_ok=True)
+    (out / image_path("p3/l1", "png")).write_bytes(b"partial")
+    resumed = DirectoryDatasetWriter(out, "png", resume=True)
+    assert not (out / image_path("p3/l1", "png")).exists()
+    assert all((out / image_path(i, "png")).exists() for i in ["p1/l1", "p1/l2", "p2/l1"])
+    resumed.write_unit("u3", [prepared("p3/l1")], {})
+
+
+@pytest.mark.parametrize("cut", [5, "line"])
+def test_damaged_final_committed_manifest_entry_is_an_error(tmp_path: Path, cut: object) -> None:
+    out = tmp_path / "out"
+    written_dataset(out)
+    path = out / "manifest.jsonl"
+    data = path.read_bytes()
+    last = data.rstrip(b"\n").rfind(b"\n") + 1
+    path.write_bytes(data[:last] if cut == "line" else data[:-5])
+    assert not (out / "pending.json").exists()
+    with pytest.raises(DatasetError, match="corrupted"):
+        DirectoryDatasetWriter(out, "png", resume=True)
+
+
+def test_completion_entries_record_manifest_size(tmp_path: Path) -> None:
+    out = tmp_path / "out"
+    writer = written_dataset(out)
+    entries = list(writer.unit_stats())
+    assert [e["records"] for e in entries] == [2, 1]
+    assert entries[-1]["manifest_end"] == (out / "manifest.jsonl").stat().st_size

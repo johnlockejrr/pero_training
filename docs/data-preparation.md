@@ -98,11 +98,14 @@ without keeping all IDs in memory: image paths are an injective function of the 
 are created exclusively, so an existing file means a duplicate. Nothing is overwritten.
 
 An interrupted preparation continues with `--resume`: committed pages (or list chunks) are skipped and an
-interrupted one is undone and redone. Each unit is committed in this order: `pending.json` (the unit and
-its image paths), the image files, its manifest entries, its entry in `completed.jsonl`, removal of
-`pending.json`; journal writes are synced. On resume a torn last line of either journal and the manifest
-entries and images of the uncommitted unit are removed; damage to committed entries is reported as
-corruption instead of being repaired. Recovery streams the journals, so it needs little memory.
+interrupted one is undone and redone. One writer per dataset is assumed. Each unit is committed in this
+order: check that none of its image paths exists (a duplicate), write `pending.json` (the unit and its
+image paths), create the image files, append its manifest entries, append its entry to `completed.jsonl`
+with its record count and the new manifest size, remove `pending.json`; journal writes are synced.
+`completed.jsonl` is the commit log. On resume its torn last line is dropped; the manifest must be intact
+up to the last committed size and list exactly the committed records, and everything after that size is
+removed together with the images listed in `pending.json`. Damage to committed data, including the last
+committed manifest entry, is reported as corruption rather than repaired. Recovery streams the journals.
 
 A resumed run must use the same settings (inputs, grouping, crop config, image format); otherwise it is
 refused. The input files themselves must not change between the runs: their contents are not checked.
