@@ -7,6 +7,12 @@ length ``u / x_scale`` and crop row ``v`` lies on the local baseline normal at s
 directions, for curved lines too, so positions in crops can be mapped to pages and back.
 
 Coordinates follow the image convention: ``x`` to the right, ``y`` down; pixel centres at integers.
+
+A crop may carry margins: ``margin_rows`` extra rows above and below and ``margin_columns`` extra columns
+at both ends, sampled at the same scale (the columns continue straight along the end tangents). The line
+crop itself (the *plain* crop) is then the centre of the image, pixel-identical to a crop without
+margins. Crop coordinates always refer to the plain crop: margin pixels have ``u < 0`` or ``u > width - 1``
+and ``v < 0`` or ``v > height - 1``.
 """
 
 from __future__ import annotations
@@ -45,6 +51,9 @@ class CurvedLineTransform:
     smoothing_sigma:
         0 interpolates the baseline exactly (PCHIP); a positive value fits smoothing splines with about
         this many pixels of deviation, to suppress annotation jitter.
+    margin_rows, margin_columns:
+        Extra rows above and below and extra columns at both ends of the cropped image (see the module
+        docstring); ``height`` and ``width`` stay the size of the plain crop.
     """
 
     def __init__(
@@ -56,6 +65,8 @@ class CurvedLineTransform:
         x_scale: float | None = None,
         smoothing_sigma: float = 0.0,
         arc_sample_step: float = 1.0,
+        margin_rows: int = 0,
+        margin_columns: int = 0,
     ) -> None:
         points = np.asarray(baseline, dtype=np.float64)
         if points.ndim != 2 or points.shape[1] != 2:
@@ -69,6 +80,8 @@ class CurvedLineTransform:
             raise TransformError(f"top must be positive, got {top}")
         if height < 2:
             raise TransformError("height must be at least 2")
+        if margin_rows < 0 or margin_columns < 0:
+            raise TransformError("margins must not be negative")
         if not 0 < baseline_row < height - 1:
             raise TransformError(f"baseline_row {baseline_row} must lie inside the crop height {height}")
 
@@ -109,8 +122,20 @@ class CurvedLineTransform:
         center = np.column_stack([np.interp(arc, dense_arc, dense_x), np.interp(arc, dense_arc, dense_y)])
         tangent = np.gradient(center, axis=0, edge_order=2 if self.width >= 3 else 1)
         tangent /= np.maximum(np.linalg.norm(tangent, axis=1, keepdims=True), 1e-12)
-        self.center = center  # [W, 2] baseline point of every crop column
-        self.normal = np.column_stack([-tangent[:, 1], tangent[:, 0]])  # [W, 2], points below the line
+        normal = np.column_stack([-tangent[:, 1], tangent[:, 0]])  # points below the line
+        self.margin_rows = int(margin_rows)
+        self.margin_columns = int(margin_columns)
+        m = self.margin_columns
+        if m:  # margin columns continue straight along the end tangents, one column step apart
+            step = self.length / (self.width - 1) * np.arange(1, m + 1, dtype=np.float64)[:, None]
+            before = center[0] - step[::-1] * tangent[0]
+            after = center[-1] + step * tangent[-1]
+            center = np.vstack([before, center, after])
+            normal = np.vstack([np.repeat(normal[:1], m, 0), normal, np.repeat(normal[-1:], m, 0)])
+        self.center = center  # [crop_width, 2] baseline point of every image column (margins included)
+        self.normal = normal  # [crop_width, 2] unit normal of every image column
+        self.crop_width = self.width + 2 * m
+        self.crop_height = self.height + 2 * self.margin_rows
 
     # Parameters -----------------------------------------------------------------------------------------
 
@@ -126,6 +151,8 @@ class CurvedLineTransform:
             "x_scale": self.x_scale,
             "smoothing_sigma": self.smoothing_sigma,
             "arc_sample_step": self.arc_sample_step,
+            "margin_rows": self.margin_rows,
+            "margin_columns": self.margin_columns,
         }
 
     @classmethod
@@ -140,19 +167,23 @@ class CurvedLineTransform:
             x_scale=params["x_scale"],
             smoothing_sigma=params["smoothing_sigma"],
             arc_sample_step=params["arc_sample_step"],
+            margin_rows=params.get("margin_rows", 0),
+            margin_columns=params.get("margin_columns", 0),
         )
 
     # Images ---------------------------------------------------------------------------------------------
 
     def maps(self) -> tuple[np.ndarray, np.ndarray]:
-        """Page coordinates of every crop pixel: ``map_x``, ``map_y`` of shape ``[height, width]``."""
-        distance = (np.arange(self.height, dtype=np.float64) - self.baseline_row) / self.scale
+        """Page coordinates of every image pixel, margins included: ``map_x``, ``map_y`` of shape
+        ``[crop_height, crop_width]``."""
+        rows = np.arange(self.crop_height, dtype=np.float64) - self.margin_rows
+        distance = (rows - self.baseline_row) / self.scale
         page = self.center[None, :, :] + distance[:, None, None] * self.normal[None, :, :]
         return page[..., 0].astype(np.float32), page[..., 1].astype(np.float32)
 
     def crop(self, image: np.ndarray) -> np.ndarray:
-        """Rectified crop ``[height, width, ...]``. Areas outside the page replicate the nearest edge
-        pixel (a constant black border would look like ink)."""
+        """Rectified crop ``[crop_height, crop_width, ...]``, margins included. Areas outside the page
+        replicate the nearest edge pixel (a constant black border would look like ink)."""
         map_x, map_y = self.maps()
         x0 = max(0, int(np.floor(map_x.min())) - 1)
         y0 = max(0, int(np.floor(map_y.min())) - 1)
@@ -170,7 +201,7 @@ class CurvedLineTransform:
     def crop_to_page(self, points: np.ndarray) -> np.ndarray:
         """Map ``[N, 2]`` crop points ``(u, v)`` to page points ``(x, y)``."""
         points = np.asarray(points, dtype=np.float64).reshape(-1, 2)
-        columns = np.arange(self.width, dtype=np.float64)
+        columns = np.arange(self.crop_width, dtype=np.float64) - self.margin_columns
         u = points[:, 0]
         center = np.column_stack([np.interp(u, columns, self.center[:, i]) for i in range(2)])
         normal = np.column_stack([np.interp(u, columns, self.normal[:, i]) for i in range(2)])
@@ -202,6 +233,6 @@ class CurvedLineTransform:
             normal = (1 - a)[:, None] * self.normal[nearest] + a[:, None] * self.normal[nearest + 1]
             normal /= np.maximum(np.linalg.norm(normal, axis=1, keepdims=True), 1e-12)
             distance = ((block - projected[rows, nearest]) * normal).sum(axis=1)
-            result[begin : begin + chunk, 0] = nearest + a
+            result[begin : begin + chunk, 0] = nearest + a - self.margin_columns
             result[begin : begin + chunk, 1] = self.baseline_row + distance * self.scale
         return result

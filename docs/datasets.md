@@ -30,7 +30,8 @@ image (JPEG or PNG, as prepared). The metadata contains:
 
 - the raw transcription;
 - the line, page, region and document IDs, the page number, the reading order, the source and the split;
-- the crop geometry;
+- the crop geometry and the margins around the plain crop (see
+  [data preparation](data-preparation.md#line-geometry-and-crops));
 - the optional alignment (spans, status, source and provenance).
 
 Records are read one at a time when a batch is loaded. Nothing is decoded at startup.
@@ -38,7 +39,7 @@ Records are read one at a time when a batch is loaded. Nothing is decoded at sta
 **Index.** The columns are listed in `pero_training/data/index.py`:
 
 - shard and record key;
-- width and height;
+- width and height of the plain crop, and the stored margins (rows above and below, columns at both ends);
 - text length, raw and after NFC normalization (NFC can lengthen a text: U+0344 becomes two code points);
 - source and split (IDs into the small `sources`/`splits` tables of `dataset.json`);
 - 64-bit hashes of the document and page IDs, and of the (page, region) pair;

@@ -42,8 +42,13 @@ def test_records_and_index_round_trip(tmp_path: Path) -> None:
 
     index = dataset.index
     metadata = [m for m, _ in expected]
-    assert index["width"].tolist() == [m["width"] for m in metadata]
-    assert index["height"].tolist() == [m["height"] for m in metadata]
+    # The index holds plain crop sizes; the stored images include the margins.
+    assert index["width"].tolist() == [m["width"] - 2 * m["margins"][1] for m in metadata]
+    assert index["height"].tolist() == [m["height"] - 2 * m["margins"][0] for m in metadata]
+    assert index["margin_rows"].tolist() == [m["margins"][0] for m in metadata]
+    assert index["margin_columns"].tolist() == [m["margins"][1] for m in metadata]
+    assert index["margin_rows"][10] == 2 and dataset[10].margins == (2, 3)
+    assert dataset[10].plain_image().shape[:2] == (index["height"][10], index["width"][10])
     assert index["text_length"].tolist() == [len(m["text"]) for m in metadata]
     assert index["reading_order"].tolist() == [m["reading_order"] for m in metadata]
     assert index["page_number"].tolist() == [m["page_number"] for m in metadata]

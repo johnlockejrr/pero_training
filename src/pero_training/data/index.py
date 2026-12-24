@@ -7,24 +7,26 @@ when a batch is loaded. Strings appear only as small tables (sources, splits) or
 
 Columns (all little-endian):
 
-=================  ========  ==========================================================================
-``shard``          uint16    shard holding the record
-``key``            uint32    record number within the shard
-``width``          uint32    crop width in pixels
-``height``         uint16    crop height in pixels
-``text_length``    uint32    length of the raw transcription in code points
-``nfc_length``     uint32    length of the NFC-normalized transcription in code points
-``source``         uint16    index into the dataset's ``sources`` table (which may contain null)
-``split``          uint8     index into the dataset's ``splits`` table (which may contain null)
-``document``       uint64    hash of the document ID (0 = none)
-``page``           uint64    hash of the page ID (0 = none)
-``page_number``    int32     position of the page in its document (-1 = none)
-``region``         uint64    hash of the (page ID, region ID) pair (0 = none)
-``reading_order``  int32     index of the line in its page's reading order (-1 = none)
-``flags``          uint8     :class:`IndexFlags`
-``alignment``      uint8     alignment source: 0 = none, else 1 + position in ``ALIGNMENT_SOURCES``
-``line_hash``      uint64    hash of the line ID (lookup and duplicate detection)
-=================  ========  ==========================================================================
+==================  ========  ==========================================================================
+``shard``           uint16    shard holding the record
+``key``             uint32    record number within the shard
+``width``           uint32    plain crop width in pixels (without margins)
+``height``          uint16    plain crop height in pixels (without margins)
+``margin_rows``     uint16    stored rows above and below the plain crop
+``margin_columns``  uint16    stored columns at both ends of the plain crop
+``text_length``     uint32    length of the raw transcription in code points
+``nfc_length``      uint32    length of the NFC-normalized transcription in code points
+``source``          uint16    index into the dataset's ``sources`` table (which may contain null)
+``split``           uint8     index into the dataset's ``splits`` table (which may contain null)
+``document``        uint64    hash of the document ID (0 = none)
+``page``            uint64    hash of the page ID (0 = none)
+``page_number``     int32     position of the page in its document (-1 = none)
+``region``          uint64    hash of the (page ID, region ID) pair (0 = none)
+``reading_order``   int32     index of the line in its page's reading order (-1 = none)
+``flags``           uint8     :class:`IndexFlags`
+``alignment``       uint8     alignment source: 0 = none, else 1 + position in ``ALIGNMENT_SOURCES``
+``line_hash``       uint64    hash of the line ID (lookup and duplicate detection)
+==================  ========  ==========================================================================
 
 Records of a page are stored consecutively in reading order, so runs of equal ``page`` give the
 contiguous lines of a page and runs of equal ``region`` the contiguous lines of a text region (see
@@ -50,6 +52,8 @@ INDEX_DTYPE = np.dtype(
         ("key", "<u4"),
         ("width", "<u4"),
         ("height", "<u2"),
+        ("margin_rows", "<u2"),
+        ("margin_columns", "<u2"),
         ("text_length", "<u4"),
         ("nfc_length", "<u4"),
         ("source", "<u2"),
@@ -126,11 +130,14 @@ def index_row(
     reading_order = metadata.get("reading_order")
     page_number = metadata.get("page_number")
     region = metadata.get("region_id")
+    margin_rows, margin_columns = metadata.get("margins", (0, 0))
     return (
         shard,
         key,
-        metadata["width"],
-        metadata["height"],
+        metadata["width"] - 2 * margin_columns,
+        metadata["height"] - 2 * margin_rows,
+        margin_rows,
+        margin_columns,
         len(metadata["text"]),
         len(unicodedata.normalize("NFC", metadata["text"])),  # NFC may lengthen text (U+0344 → 2)
         sources.id(metadata.get("source")),

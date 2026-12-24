@@ -185,6 +185,7 @@ class LineCollator:
     aspect ratio (width per :func:`input_widths`), padded on the right with zeros and scaled to [0, 1].
     Slices use the actual horizontal scale ``resized width / crop width``, so crop x maps exactly onto
     the resized columns (it differs from ``line_height / crop height`` by under one column overall).
+    Stored margins are dropped: only the plain crop is used.
 
     This is the minimal deterministic preprocessing; configurable preprocessing and augmentation are #18.
     """
@@ -194,21 +195,21 @@ class LineCollator:
         self.channel_order = channel_order
 
     def __call__(self, records: Sequence[LineRecord]) -> LineBatch:
-        heights = np.array([r.height for r in records])
-        widths = input_widths(np.array([r.width for r in records]), heights, self.line_height)
+        heights = np.array([r.plain_height for r in records])
+        widths = input_widths(np.array([r.plain_width for r in records]), heights, self.line_height)
         images = np.zeros((len(records), self.line_height, int(widths.max()), 3), dtype=np.uint8)
         placements = []
         for row, (record, width) in enumerate(zip(records, widths.tolist(), strict=True)):
-            image = record.image
+            image = record.plain_image()
             if image.shape[:2] != (self.line_height, width):
-                shrink = width < record.width
+                shrink = width < record.plain_width
                 interpolation = cv2.INTER_AREA if shrink else cv2.INTER_LINEAR
                 image = cv2.resize(image, (width, self.line_height), interpolation=interpolation)
             images[row, :, :width] = image
             # The actual horizontal scale: the crop's columns fill all `width` resized columns exactly.
-            scale = width / record.width
+            scale = width / record.plain_width
             placements.append(
-                SamplePlacement.whole_line(record.line_id, record.width, len(record.text), scale)
+                SamplePlacement.whole_line(record.line_id, record.plain_width, len(record.text), scale)
             )
         if self.channel_order == "rgb":
             images = images[..., ::-1]

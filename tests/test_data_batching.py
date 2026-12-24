@@ -131,6 +131,17 @@ def test_collator_resizes_pads_and_places_lines() -> None:
     assert torch.all(rgb.images[0, 0] == 1.0)
 
 
+def test_collator_uses_the_plain_crop_of_records_with_margins() -> None:
+    plain = np.random.default_rng(0).integers(0, 256, (20, 30, 3), dtype=np.uint8)
+    wide = np.zeros((30, 36, 3), dtype=np.uint8)
+    wide[5:25, 3:33] = plain
+    collate = LineCollator(line_height=10)
+    expected = collate([LineRecord("a", plain, "abc")])
+    batch = collate([LineRecord("a", wide, "abc", margins=(5, 3))])
+    assert torch.equal(batch.images, expected.images)
+    assert batch.placements == expected.placements
+
+
 def loaded(dataset: LineDataset, workers: int, count: int = 12) -> list[tuple[tuple[str, ...], torch.Tensor]]:
     stream = TrainingSampler(np.arange(len(dataset)), seed=7)
     sampler = DynamicBatchSampler(dataset.index, stream, LIMITS, pool_size=24, seed=7)

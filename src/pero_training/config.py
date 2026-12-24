@@ -66,6 +66,19 @@ class CropConfig(Section):
         0.0, ge=0, description="Extension of both baseline ends, as a fraction of the line height."
     )
     smoothing_sigma: float = Field(0.0, ge=0, description="Baseline smoothing in page pixels (0 = exact).")
+    margin_vertical: float = Field(
+        0.0,
+        ge=0,
+        le=1,
+        description="Extra rows stored above and below each crop for training-time geometric augmentation, "
+        "as a fraction of height (rounded to whole rows).",
+    )
+    margin_horizontal: float = Field(
+        0.0,
+        ge=0,
+        le=1,
+        description="Extra columns stored at both ends of each crop, as a fraction of height (rounded).",
+    )
     min_width: int = Field(4, ge=1, description="Crops narrower than this are rejected.")
 
 
