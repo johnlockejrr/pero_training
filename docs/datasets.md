@@ -157,11 +157,16 @@ crop inside lines need reliable alignments and are built by #10 on top of this A
 **Loading.** `line_loader(dataset, batch_sampler, LineCollator(line_height), workers)` returns a
 DataLoader. The batch sampler runs in each rank's main process. Workers only read and collate the samples
 of the batches they receive, so the batches do not depend on the number of workers. `LineCollator`
-resizes each crop to the line height, keeping its aspect ratio. It pads on the right with zeros, scales to
-[0, 1] and returns a `LineBatch`, with whole-line placements, true context widths and raw texts. A
-placement uses the actual horizontal scale `resized width / crop width`, so the crop maps exactly onto
-its resized columns even though the width is rounded to whole columns.
-Configurable preprocessing and augmentation are #18.
+resizes each plain crop to the line height, keeping its aspect ratio. It pads on the right with zeros and
+returns a `LineBatch` of `uint8` images, with whole-line placements, true context widths and raw texts.
+`line_loader(..., pin_memory=True)` pins the batches; `pero_training.augment.model_input(batch, device)`
+copies them to the device and converts them to float in [0, 1] there (a quarter of the bytes of float
+images cross the bus). A placement uses the actual horizontal scale `resized width / crop width`, so the
+crop maps exactly onto its resized columns even though the width is rounded to whole columns.
+
+For training, `LineCollator(..., augment=RecordAugmenter(...), seed=...)` augments records before
+resizing, and `BatchLimits(width_factor=...)` reserves room for lines that augmentation widens; see
+[augmentation](augmentation.md).
 
 **Checkpoints and restart.** The batch stream of a rank is determined by the seed, the rank, the world
 size, the selection and the limits. A training run records the number of batches it has consumed (not

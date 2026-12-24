@@ -18,7 +18,7 @@ from __future__ import annotations
 import enum
 import math
 from collections.abc import Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
 import numpy as np
 import torch
@@ -345,7 +345,9 @@ class SamplePlacement:
 class LineBatch:
     """A padded batch of preprocessed samples (single lines or serialized windows).
 
-    * ``images``: float tensor ``[B, 3, H, W]`` (channel order and value range per preprocessing config).
+    * ``images``: tensor ``[B, 3, H, W]`` in the preprocessing channel order: ``uint8`` as loaded (it is
+      converted to float on the training device, `pero_training.augment.model_input`), float in [0, 1] as
+      model input.
     * ``placements``: per-sample :class:`SamplePlacement`.
     * ``sample_ids``: per-sample identifiers (the line ID for single-line samples).
     * ``texts``: per-sample target text before tokenization (empty at inference).
@@ -358,6 +360,10 @@ class LineBatch:
 
     def __post_init__(self) -> None:
         _require(self.images.ndim == 4 and self.images.shape[1] == 3, "images must be [B, 3, H, W]")
+        _require(
+            self.images.dtype == torch.uint8 or self.images.is_floating_point(),
+            "images must be uint8 or float",
+        )
         batch, width = self.images.shape[0], self.images.shape[3]
         _require(
             len(self.placements) == batch and len(self.sample_ids) == batch,
@@ -370,6 +376,10 @@ class LineBatch:
     @property
     def batch_size(self) -> int:
         return int(self.images.shape[0])
+
+    def pin_memory(self) -> LineBatch:
+        """A copy with pinned images (called by DataLoader with ``pin_memory=True``)."""
+        return replace(self, images=self.images.pin_memory())
 
     def context_widths(self) -> torch.Tensor:
         """``[B]`` int64 context widths (on the CPU)."""

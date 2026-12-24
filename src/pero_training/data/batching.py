@@ -17,7 +17,7 @@ from __future__ import annotations
 
 import itertools
 import math
-from collections.abc import Iterable, Iterator, Sequence
+from collections.abc import Callable, Iterable, Iterator, Sequence
 from dataclasses import dataclass
 from typing import Any, Literal
 
@@ -26,7 +26,15 @@ import numpy as np
 import torch
 
 from pero_training.contracts import LineBatch, LineRecord, SamplePlacement
-from pero_training.data.index import LineIndex
+from pero_training.data.index import LineIndex, string_hash
+
+
+def batch_seed(seed: int, sample_ids: Sequence[str], stream: int = 0) -> int:
+    """A 63-bit seed from the run ``seed``, the batch's sample IDs and a ``stream`` number (separating the
+    random streams of augmentation stages). Batches are deterministic given the sampler, so seeds do not
+    depend on loader workers; a sample repeated in another batch gets a new draw."""
+    sequence = np.random.SeedSequence([seed, string_hash("\n".join(sample_ids)), stream])
+    return int(sequence.generate_state(1, np.uint64)[0] >> np.uint64(1))
 
 
 def input_widths(widths: np.ndarray, heights: np.ndarray, line_height: int) -> np.ndarray:
@@ -48,6 +56,9 @@ class BatchLimits:
       sample is the length of its text after ``normalization`` (the number of character tokens; NFC can
       make a text longer than its raw form) plus ``target_overhead`` special tokens per sample (e.g. 1
       for an EOS appended to decoder targets; 0 for CTC).
+
+    ``width_factor`` multiplies input widths before they are checked against the limits: set it to the
+    largest widening of geometric augmentation (`GeometryAugmentation.width_factor`).
     """
 
     line_height: int = 48
@@ -58,6 +69,7 @@ class BatchLimits:
     max_target_length: int | None = None
     normalization: Literal["nfc", "identity"] = "nfc"
     target_overhead: int = 0
+    width_factor: float = 1.0  # headroom for augmentation that widens lines (GeometryAugmentation)
 
     def __post_init__(self) -> None:
         if self.max_visual_tokens is not None and not self.visual_stride:
@@ -66,6 +78,16 @@ class BatchLimits:
             raise ValueError("max_samples must be at least 1")
         if self.target_overhead < 0:
             raise ValueError("target_overhead must not be negative")
+        if self.width_factor < 1:
+            raise ValueError("width_factor must be >= 1")
+
+    def packing_widths(self, widths: np.ndarray, heights: np.ndarray) -> np.ndarray:
+        """Input widths used against the limits: :func:`input_widths` times ``width_factor``, rounded up,
+        so that batches stay within the limits when augmentation widens their lines."""
+        result = input_widths(widths, heights, self.line_height)
+        if self.width_factor == 1:
+            return result
+        return np.asarray(np.ceil(result * self.width_factor), dtype=np.int64)
 
     def target_lengths(self, index: LineIndex, samples: np.ndarray | slice = slice(None)) -> np.ndarray:
         """Target lengths of ``samples`` (default: all) in character tokens, special tokens included."""
@@ -86,7 +108,7 @@ class BatchLimits:
     def fits_alone(self, index: LineIndex, samples: np.ndarray) -> np.ndarray:
         """Bool mask of ``samples`` that fit these limits as a batch of one."""
         # Computed over whole columns (sequential reads) and then indexed: faster than gathering columns.
-        widths = input_widths(index["width"], index["height"], self.line_height)
+        widths = self.packing_widths(index["width"], index["height"])
         ok = np.ones(len(index), dtype=bool)
         if self.max_pixels is not None:
             ok &= widths * self.line_height <= self.max_pixels
@@ -157,9 +179,7 @@ class DynamicBatchSampler:
             pool = np.fromiter(itertools.islice(stream, self.pool_size), dtype=np.int64)
             if len(pool) == 0:
                 return
-            widths = input_widths(
-                self.index["width"][pool], self.index["height"][pool], self.limits.line_height
-            )
+            widths = self.limits.packing_widths(self.index["width"][pool], self.index["height"][pool])
             texts = self.limits.target_lengths(self.index, pool)
             order = np.lexsort((texts, widths))  # by width, then target length; stable
             batches = pack(widths[order], texts[order], self.limits)
@@ -181,20 +201,34 @@ class DynamicBatchSampler:
 
 
 class LineCollator:
-    """Collates records into a :class:`LineBatch`: each crop is resized to ``line_height`` keeping its
-    aspect ratio (width per :func:`input_widths`), padded on the right with zeros and scaled to [0, 1].
+    """Collates records into a :class:`LineBatch` of ``uint8`` images: each crop is resized to
+    ``line_height`` keeping its aspect ratio (width per :func:`input_widths`) and padded on the right with
+    zeros. Conversion to float happens on the training device (`pero_training.augment.model_input`).
     Slices use the actual horizontal scale ``resized width / crop width``, so crop x maps exactly onto
     the resized columns (it differs from ``line_height / crop height`` by under one column overall).
-    Stored margins are dropped: only the plain crop is used.
 
-    This is the minimal deterministic preprocessing; configurable preprocessing and augmentation are #18.
+    Stored margins are dropped: only the plain crop is used, unless ``augment`` (training-time
+    augmentation, `pero_training.augment.RecordAugmenter`) transforms a record first; it may use the
+    margins. Its random draws are seeded from ``seed`` and the batch's line IDs (`batch_seed`).
     """
 
-    def __init__(self, line_height: int = 48, channel_order: Literal["bgr", "rgb"] = "bgr") -> None:
+    def __init__(
+        self,
+        line_height: int = 48,
+        channel_order: Literal["bgr", "rgb"] = "bgr",
+        augment: Callable[[LineRecord, np.random.Generator], LineRecord] | None = None,
+        seed: int = 0,
+    ) -> None:
         self.line_height = line_height
         self.channel_order = channel_order
+        self.augment = augment
+        self.seed = seed
 
     def __call__(self, records: Sequence[LineRecord]) -> LineBatch:
+        if self.augment is not None:
+            ids = tuple(r.line_id for r in records)
+            rng = np.random.default_rng(batch_seed(self.seed, ids, stream=0))
+            records = [self.augment(record, rng) for record in records]
         heights = np.array([r.plain_height for r in records])
         widths = input_widths(np.array([r.plain_width for r in records]), heights, self.line_height)
         images = np.zeros((len(records), self.line_height, int(widths.max()), 3), dtype=np.uint8)
@@ -213,7 +247,7 @@ class LineCollator:
             )
         if self.channel_order == "rgb":
             images = images[..., ::-1]
-        tensor = torch.from_numpy(np.ascontiguousarray(images)).permute(0, 3, 1, 2).float().div_(255.0)
+        tensor = torch.from_numpy(np.ascontiguousarray(images.transpose(0, 3, 1, 2)))
         return LineBatch(
             images=tensor,
             placements=tuple(placements),
@@ -228,9 +262,11 @@ def line_loader(
     collate: LineCollator,
     workers: int = 0,
     prefetch_factor: int = 2,
+    pin_memory: bool = False,
 ) -> torch.utils.data.DataLoader[Any]:
     """A DataLoader reading the batches of ``batch_sampler`` from ``dataset`` (e.g. a
-    `pero_training.data.lmdb.LineDataset`). Each worker opens its own shard handles."""
+    `pero_training.data.lmdb.LineDataset`). Each worker opens its own shard handles. ``pin_memory`` pins
+    the ``uint8`` batches for asynchronous copies to a GPU."""
     return torch.utils.data.DataLoader(
         dataset,
         batch_sampler=batch_sampler,
@@ -238,4 +274,5 @@ def line_loader(
         num_workers=workers,
         prefetch_factor=prefetch_factor if workers else None,
         persistent_workers=workers > 0,
+        pin_memory=pin_memory,
     )
