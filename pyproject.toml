@@ -12,9 +12,11 @@ classifiers = [
 ]
 dependencies = [
     "numpy>=1.26",
+    "opencv-python-headless>=4.9",
     "pillow>=10.1",
     "pydantic>=2.7",
     "pyyaml>=6.0",
+    "scipy>=1.12",
     "torch>=2.5",
 ]
 
@@ -76,6 +78,10 @@ packages = ["pero_training"]
 mypy_path = "src"
 strict = true
 plugins = ["pydantic.mypy"]
+
+[[tool.mypy.overrides]]
+module = ["scipy.*"]
+ignore_missing_imports = true
 
 [[tool.mypy.overrides]]
 module = ["torch.*"]

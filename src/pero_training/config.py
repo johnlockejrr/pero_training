@@ -52,11 +52,29 @@ class TextConfig(Section):
     unknown_symbol: str = Field("\ufffd", min_length=1, max_length=1)
 
 
+class CropConfig(Section):
+    """Line cropping from page images (see pero_training/prepare/cropper.py and docs/data-preparation.md)."""
+
+    height: int = Field(48, ge=8, description="Height of stored line crops in pixels.")
+    mode: Literal["line_height", "ascender"] = "line_height"
+    vertical_scale: float = Field(
+        1.15, gt=0, description="line_height mode: multiple of the annotated heights."
+    )
+    baseline_position: float = Field(0.7, gt=0, lt=1, description="ascender mode: baseline row / height.")
+    top_padding: float = Field(0.4, ge=0, description="ascender mode: extra space above the ascender height.")
+    horizontal_padding: float = Field(
+        0.0, ge=0, description="Extension of both baseline ends, as a fraction of the line height."
+    )
+    smoothing_sigma: float = Field(0.0, ge=0, description="Baseline smoothing in page pixels (0 = exact).")
+    min_width: int = Field(4, ge=1, description="Crops narrower than this are rejected.")
+
+
 class Config(Section):
     format_version: Literal[1] = CONFIG_FORMAT_VERSION
     run: RunConfig = RunConfig()
     preprocessing: PreprocessingConfig = PreprocessingConfig()
     text: TextConfig = TextConfig()
+    crop: CropConfig = CropConfig()
 
 
 def _format_validation_error(error: ValidationError, origin: str) -> str:

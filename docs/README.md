@@ -2,6 +2,8 @@
 
 - [Contributing](CONTRIBUTING.md): development setup, checks, and the rules every change follows.
 - [Configuration](configuration.md): config files, versioning, overrides and resolved configs.
+- [Data preparation](data-preparation.md): cropping lines from PAGE XML pages, importing line lists,
+  splits, problem reports, restart and the directory dataset format.
 - [Data contracts](design/contracts.md): line records, alignments, batches, visual sequences, coordinate
   frames and text offsets shared by all components.
 - [Text](design/text.md): normalization with offset maps, vocabularies, tokenization and special tokens.
