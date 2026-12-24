@@ -59,6 +59,18 @@ class TestLineRecord:
         with pytest.raises(ContractError, match="crop width"):
             LineRecord("l1", image(width=4), "abc", alignment=aligned("abc"))
 
+    def test_margins_surround_the_plain_crop(self) -> None:
+        wide = np.zeros((12, 26, 3), dtype=np.uint8)
+        wide[2:10, 3:23] = 7
+        record = LineRecord("l1", wide, "abc", margins=(2, 3))
+        assert (record.plain_height, record.plain_width) == (8, 20)
+        assert record.plain_image().shape == (8, 20, 3) and np.all(record.plain_image() == 7)
+        with pytest.raises(ContractError, match="crop width"):  # alignments refer to the plain crop
+            LineRecord("l1", wide, "abc", alignment=aligned("abc", width=8.0), margins=(2, 3))
+        for bad in [(-1, 0), (6, 0), (0, 13)]:
+            with pytest.raises(ContractError, match="margins"):
+                LineRecord("l1", wide, "abc", margins=bad)
+
 
 class TestAlignment:
     def test_aligned_status_requires_full_coverage(self) -> None:

@@ -26,10 +26,13 @@ def synthetic_record(
     split: str | None = None,
     aligned: bool = False,
     image_format: str = "png",
+    margins: tuple[int, int] = (0, 0),
 ) -> PreparedRecord:
-    """A prepared record with a deterministic image (derived from the line ID)."""
+    """A prepared record with a deterministic image (derived from the line ID); ``width`` and ``height``
+    are the plain crop size, ``margins`` are added around it."""
     seed = sum(line_id.encode("utf-8"))
-    image = np.random.default_rng(seed).integers(0, 256, (height, width, 3), dtype=np.uint8)
+    shape = (height + 2 * margins[0], width + 2 * margins[1], 3)
+    image = np.random.default_rng(seed).integers(0, 256, shape, dtype=np.uint8)
     alignment = None
     if aligned and text:
         alignment = Alignment(
@@ -49,6 +52,7 @@ def synthetic_record(
         source=source,
         split=split,
         alignment=alignment,
+        margins=margins,
     )
     return record_metadata(record), encode_image(image, image_format)
 
@@ -60,7 +64,7 @@ def synthetic_units(
     splits: tuple[str, ...] = ("train", "train", "val"),
 ) -> list[tuple[str, list[PreparedRecord], dict[str, Any]]]:
     """Units (one per page) of records with varied widths, text lengths, sources and splits. Documents
-    have two pages; pages have regions of three lines."""
+    have two pages; pages have regions of three lines. Every third page has crop margins."""
     units = []
     for page in range(pages):
         page_id = f"doc{page // 2}-p{page}"
@@ -77,6 +81,7 @@ def synthetic_units(
                 source=sources[page % len(sources)],
                 split=splits[page % len(splits)],
                 aligned=line % 2 == 0,
+                margins=(2, 3) if page % 3 == 2 else (0, 0),
             )
             for line in range(lines_per_page)
         ]

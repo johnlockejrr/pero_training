@@ -216,6 +216,7 @@ def process_page(task: PageTask) -> UnitResult:
                 split=split,
                 geometry=CropGeometry(CROPPER_NAME, image.shape[1], image.shape[0], transform),
                 alignment=cropped.alignment,
+                margins=(cropped.transform.margin_rows, cropped.transform.margin_columns),
             )
         except ContractError as error:
             result.skip("invalid_record", f"line {line.line_id}: {error}")

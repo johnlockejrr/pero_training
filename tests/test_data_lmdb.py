@@ -42,8 +42,13 @@ def test_records_and_index_round_trip(tmp_path: Path) -> None:
 
     index = dataset.index
     metadata = [m for m, _ in expected]
-    assert index["width"].tolist() == [m["width"] for m in metadata]
-    assert index["height"].tolist() == [m["height"] for m in metadata]
+    # The index holds plain crop sizes; the stored images include the margins.
+    assert index["width"].tolist() == [m["width"] - 2 * m["margins"][1] for m in metadata]
+    assert index["height"].tolist() == [m["height"] - 2 * m["margins"][0] for m in metadata]
+    assert index["margin_rows"].tolist() == [m["margins"][0] for m in metadata]
+    assert index["margin_columns"].tolist() == [m["margins"][1] for m in metadata]
+    assert index["margin_rows"][10] == 2 and dataset[10].margins == (2, 3)
+    assert dataset[10].plain_image().shape[:2] == (index["height"][10], index["width"][10])
     assert index["text_length"].tolist() == [len(m["text"]) for m in metadata]
     assert index["reading_order"].tolist() == [m["reading_order"] for m in metadata]
     assert index["page_number"].tolist() == [m["page_number"] for m in metadata]
@@ -133,6 +138,22 @@ def test_resume_refuses_changed_settings(tmp_path: Path) -> None:
     ShardedLmdbWriter(tmp_path / "ds", "png", settings={"crop": 48})
     with pytest.raises(FileExistsError, match="settings differ"):
         ShardedLmdbWriter(tmp_path / "ds", "png", resume=True, settings={"crop": 64})
+
+
+def test_other_format_versions_are_rejected(tmp_path: Path) -> None:
+    write_dataset(tmp_path / "ds")
+    meta_path = tmp_path / "ds" / "dataset.json"
+    meta = json.loads(meta_path.read_text())
+    for key in ("format_version", "record_format_version"):
+        meta_path.write_text(json.dumps({**meta, key: 1}))
+        with pytest.raises(ValueError, match="prepare it again"):
+            LineDataset(tmp_path / "ds")
+    # An interrupted run of an older version cannot be resumed, whatever its other settings.
+    ShardedLmdbWriter(tmp_path / "partial", "png")
+    settings_path = tmp_path / "partial" / "settings.json"
+    settings_path.write_text(json.dumps({**json.loads(settings_path.read_text()), "format_version": 1}))
+    with pytest.raises(FileExistsError, match="format_version"):
+        ShardedLmdbWriter(tmp_path / "partial", "png", resume=True)
 
 
 def test_duplicate_line_ids_are_rejected(tmp_path: Path) -> None:

@@ -228,6 +228,22 @@ def test_cli_prepare_page_xml(pages: Path, tmp_path: Path, capsys: pytest.Captur
     low_bytes = sum(len(LineDataset(low).raw(i)[1]) for i in range(6))
     assert low_bytes < sum(len(dataset.raw(i)[1]) for i in range(6))
 
+    wide = tmp_path / "wide"
+    margins = ["-o", "crop.margin_vertical=0.25", "-o", "crop.margin_horizontal=0.125"]
+    assert main([*arguments[:4], str(wide), *arguments[5:], *margins]) == 0
+    capsys.readouterr()
+    wide_dataset = LineDataset(wide)
+    for i in range(6):
+        plain, record = dataset[i], wide_dataset[i]
+        assert record.margins == (10, 5) and record.height == 60
+        assert record.geometry is not None and record.geometry.transform["margin_rows"] == 10
+        assert record.plain_image().shape == plain.image.shape
+        assert np.abs(record.plain_image().astype(int) - plain.image.astype(int)).mean() < 2  # JPEG
+    assert set(wide_dataset.index["height"]) == {40} and set(wide_dataset.index["margin_rows"]) == {10}
+    assert wide_dataset.index["width"].tolist() == dataset.index["width"].tolist()
+    assert main(["data", "stats", str(wide), "--validate"]) == 0
+    assert json.loads(capsys.readouterr().out)["validation"]["problems"] == 0
+
 
 def test_parallel_execution_is_bounded(tmp_path: Path) -> None:
     from pero_training.prepare.pipeline import LineChunkTask, _run, process_line_chunk

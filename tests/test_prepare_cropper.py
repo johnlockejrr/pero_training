@@ -57,6 +57,21 @@ def test_horizontal_padding_extends_the_baseline() -> None:
     assert padded.length == pytest.approx(plain.length + 2 * 20)
 
 
+def test_margins_are_relative_to_the_crop_height(tmp_path: Path) -> None:
+    write_page(tmp_path, "p", ["Brno river 1848 town"])
+    annotation = parse_page_xml(tmp_path / "p.xml").lines[0]
+    image = cv2.imread(str(tmp_path / "p.png"))
+    for height in (48, 64):
+        plain = LineCropper(CropConfig(height=height)).crop(image, annotation)
+        config = CropConfig(height=height, margin_vertical=0.25, margin_horizontal=0.125)
+        wide = LineCropper(config).crop(image, annotation)
+        rows, columns = round(0.25 * height), round(0.125 * height)
+        assert (wide.transform.margin_rows, wide.transform.margin_columns) == (rows, columns)
+        assert wide.image.shape[:2] == (height + 2 * rows, plain.image.shape[1] + 2 * columns)
+        inner = wide.image[rows:-rows, columns:-columns].astype(int)
+        assert np.abs(inner - plain.image.astype(int)).max() <= 1
+
+
 def test_crop_errors_have_reasons() -> None:
     image = np.full((100, 200, 3), 255, dtype=np.uint8)
     cropper = LineCropper(CropConfig())

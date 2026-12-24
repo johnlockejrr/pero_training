@@ -17,7 +17,7 @@ from pero_training.contracts import (
 )
 
 #: Version of the per-record metadata layout below.
-RECORD_FORMAT_VERSION = 1
+RECORD_FORMAT_VERSION = 2  # 2: crop margins
 
 
 def alignment_to_dict(alignment: Alignment) -> dict[str, Any]:
@@ -50,6 +50,7 @@ def record_metadata(record: LineRecord) -> dict[str, Any]:
         "text": record.text,
         "height": record.height,
         "width": record.width,
+        "margins": list(record.margins),
         "document_id": record.document_id,
         "page_id": record.page_id,
         "page_number": record.page_number,
@@ -86,6 +87,7 @@ def record_from_metadata(data: dict[str, Any], image: np.ndarray) -> LineRecord:
         split=data.get("split"),
         geometry=CropGeometry(**geometry) if geometry else None,
         alignment=alignment_from_dict(alignment) if alignment else None,
+        margins=tuple(data.get("margins", (0, 0))),
     )
     if (record.height, record.width) != (data["height"], data["width"]):
         raise ValueError(f"record {record.line_id}: image size differs from the stored metadata")

@@ -8,6 +8,9 @@ Two ways to choose the vertical extent of a crop (``crop.mode``):
   pixel-exact parity with PERO's own cropper is verified separately (#9).
 * ``ascender``: the baseline is at a fixed row (``baseline_position`` of the height) and the scale is set
   by the height above the baseline, padded by ``top_padding``; robust to unreliable descender heights.
+
+``margin_vertical`` and ``margin_horizontal`` (fractions of ``height``) add margins around the crop for
+training-time geometric augmentation; the plain crop in their centre is unchanged.
 """
 
 from __future__ import annotations
@@ -34,7 +37,7 @@ class CropError(ValueError):
 
 @dataclass(frozen=True, slots=True)
 class CroppedLine:
-    image: np.ndarray  # [height, width, 3] uint8 BGR
+    image: np.ndarray  # [crop_height, crop_width, 3] uint8 BGR, margins included
     transform: CurvedLineTransform
     heights: tuple[float, float]
     heights_estimated: bool
@@ -114,6 +117,8 @@ class LineCropper:
             height=height,
             baseline_row=baseline_row,
             smoothing_sigma=config.smoothing_sigma,
+            margin_rows=round(config.margin_vertical * height),
+            margin_columns=round(config.margin_horizontal * height),
         )
 
     def crop(self, image: np.ndarray, line: LineAnnotation, text: str | None = None) -> CroppedLine:
@@ -134,8 +139,8 @@ class LineCropper:
             crop = transform.crop(image)
         except ValueError as error:
             raise CropError("bad_geometry", str(error)) from None
-        if crop.shape[1] < self.config.min_width:
-            raise CropError("too_narrow", f"crop width {crop.shape[1]} < {self.config.min_width}")
+        if transform.width < self.config.min_width:
+            raise CropError("too_narrow", f"crop width {transform.width} < {self.config.min_width}")
         alignment = word_alignment(line, text, transform) if text else None
         return CroppedLine(np.ascontiguousarray(crop), transform, heights, estimated, alignment)
 

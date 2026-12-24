@@ -20,4 +20,6 @@ crop:                  # line cropping from page images (data preparation)
   top_padding: 0.4
   horizontal_padding: 0.0
   smoothing_sigma: 0.0
+  margin_vertical: 0.0     # extra rows above/below for geometric augmentation (fraction of height)
+  margin_horizontal: 0.0   # extra columns at both ends (fraction of height); keep small
   min_width: 4

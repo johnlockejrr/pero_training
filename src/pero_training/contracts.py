@@ -144,6 +144,11 @@ class LineRecord:
 
     ``text`` is the original transcription, kept losslessly (no normalization). Normalization for training
     or evaluation is applied later and must keep an offset mapping back to this text.
+
+    ``margins`` ``(rows, columns)``: the image may extend the line crop by this many rows above and below
+    and columns at both ends (context for training-time geometric augmentation). The line crop itself, the
+    *plain* crop, is the centre of the image (:meth:`plain_image`); crop x positions (alignments, slices)
+    refer to the plain crop.
     """
 
     line_id: str
@@ -158,6 +163,7 @@ class LineRecord:
     split: str | None = None  # e.g. "train"/"val"/"test", assigned per document before lines are sampled
     geometry: CropGeometry | None = None
     alignment: Alignment | None = None
+    margins: tuple[int, int] = (0, 0)  # (rows above/below, columns at both ends) around the plain crop
 
     def __post_init__(self) -> None:
         _require(bool(self.line_id), "line_id must not be empty")
@@ -172,16 +178,38 @@ class LineRecord:
             _require(self.reading_order >= 0, f"line {self.line_id}: reading_order must be >= 0")
         if self.page_number is not None:
             _require(self.page_number >= 0, f"line {self.line_id}: page_number must be >= 0")
+        rows, columns = self.margins
+        _require(rows >= 0 and columns >= 0, f"line {self.line_id}: margins must not be negative")
+        _require(
+            2 * rows < self.height and 2 * columns < self.width,
+            f"line {self.line_id}: margins {self.margins} leave no plain crop in a "
+            f"{self.height}x{self.width} image",
+        )
         if self.alignment is not None:
-            self.alignment.validate_for(self.text, self.width)
+            self.alignment.validate_for(self.text, self.plain_width)
 
     @property
     def height(self) -> int:
+        """Image height, margins included."""
         return int(self.image.shape[0])
 
     @property
     def width(self) -> int:
+        """Image width, margins included."""
         return int(self.image.shape[1])
+
+    @property
+    def plain_height(self) -> int:
+        return self.height - 2 * self.margins[0]
+
+    @property
+    def plain_width(self) -> int:
+        return self.width - 2 * self.margins[1]
+
+    def plain_image(self) -> np.ndarray:
+        """The line crop without margins (a view of :attr:`image`)."""
+        rows, columns = self.margins
+        return self.image[rows : self.height - rows, columns : self.width - columns]
 
 
 # ---------------------------------------------------------------------------------------------------------

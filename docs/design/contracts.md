@@ -57,6 +57,10 @@ BGR to its networks). The channel order and value range of *network input* are p
   `reading_order` (index of the line in its page), `source` (dataset name used for sampling weights and
   per-source metrics), `split` (assigned per document, see below);
 - `geometry`: `CropGeometry` or `None` for imported pre-cropped lines;
+- `margins` `(rows, columns)`: the image may extend the line crop by this many rows above and below and
+  columns at both ends, as context for geometric augmentation. The line crop itself (the *plain* crop) is
+  the centre of the image, `plain_image()`; `plain_width`/`plain_height` give its size. Crop x positions
+  (alignments, slices) refer to the plain crop;
 - `alignment`: `Alignment` or `None` (never attempted).
 
 Splits are assigned per document/page before lines are sampled, so that lines of one page never end up in

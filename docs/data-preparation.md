@@ -62,11 +62,31 @@ The vertical extent is set by the `crop` config section:
 | `baseline_position`, `top_padding` | 0.7, 0.4 | `ascender` mode |
 | `horizontal_padding` | 0.0 | extends both baseline ends by this fraction of the line height (context beyond the baseline) |
 | `smoothing_sigma` | 0.0 | baseline smoothing in page pixels; 0 interpolates the annotation exactly |
+| `margin_vertical` | 0.0 | extra rows stored above and below the crop, as a fraction of `height` (rounded to whole rows) |
+| `margin_horizontal` | 0.0 | extra columns stored at both ends, as a fraction of `height` (rounded) |
 | `min_width` | 4 | narrower crops are rejected |
 
 The crop scale is the same horizontally and vertically, so crop width follows the line length. Areas
 outside the page replicate the nearest page pixel. The geometry matches PERO's cropper; pixel-exact parity
 with PERO's own implementation is not claimed here (see #9).
+
+**Margins.** Training-time geometric augmentation (#18) resamples a line as if the cropper had been given
+slightly different geometry (shifted or scaled vertically, slanted, wavy). It needs image content beyond
+the crop, so the crop can be stored with margins: `margin_vertical` × `height` rows above and below and
+`margin_horizontal` × `height` columns at both ends, at the crop's own scale. Margin columns continue
+straight along the end tangents of the baseline. The line crop itself, the *plain* crop, is the centre of
+the stored image and samples exactly the same page positions as a crop without margins. Uncompressed,
+the pixels are the same up to rare rounding differences of one grey level in OpenCV's remap. Stored as
+JPEG they differ by compression noise, because the margins shift the 8×8 JPEG blocks (about 1.3 grey
+levels on average on Brno_HWR at quality 95).
+Keep the horizontal margin small: beyond the baseline ends there may be another line (table cells,
+columns), and geometric augmentation needs columns only for slant. For example, at height 48,
+`margin_vertical=0.25` and `margin_horizontal=0.125` store 12 extra rows above and below and 6 columns at
+each end, about 55% more pixels. Lines of neighbouring rows above and below show up in the vertical
+margins, as they do in real cropper errors.
+
+Each record stores its margins (`margins`, also in the crop transform), and crop coordinates (alignments,
+slices) refer to the plain crop. Imported line lists have no margins.
 
 ## Transcriptions and words
 
