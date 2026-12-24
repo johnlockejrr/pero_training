@@ -9,13 +9,14 @@ Conventions used throughout:
   (the order OpenCV reads and PERO OCR feeds its networks).
 * Text offsets are Python ``str`` indices, i.e. Unicode code point offsets into the *raw* transcription,
   half-open ``[start, end)``.
-* Horizontal positions are floats in pixels of a named coordinate frame (see :class:`LinePlacement` and
+* Horizontal positions are floats in pixels of a named coordinate frame (see :class:`SourceSlice` and
   :class:`VisualSequence`); ``x`` grows to the right.
 """
 
 from __future__ import annotations
 
 import enum
+import math
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 
@@ -179,69 +180,182 @@ class LineRecord:
 
 
 # ---------------------------------------------------------------------------------------------------------
-# Model input: batches of lines and the coordinate mapping from crops to the padded input.
+# Model input: placement of source line slices in a sample, and padded batches of samples.
 # ---------------------------------------------------------------------------------------------------------
+
+_EPSILON = 1e-6
+
+
+def check_lengths(lengths: torch.Tensor, size: int, name: str) -> None:
+    """Check a ``[B]`` int64 length tensor. Values are range-checked (``0 <= length <= size``) only for CPU
+    tensors, so that the check never synchronizes with an accelerator inside a forward pass."""
+    _require(lengths.ndim == 1 and lengths.dtype == torch.int64, f"{name} must be an int64 tensor [B]")
+    if lengths.device.type == "cpu":
+        _require(bool(((lengths >= 0) & (lengths <= size)).all()), f"{name} must lie in [0, {size}]")
 
 
 @dataclass(frozen=True, slots=True)
-class LinePlacement:
-    """Where a crop lies in the model-input frame: ``x_input = left_pad + scale * x_crop``.
+class SourceSlice:
+    """A horizontal piece of one source line crop, placed in the input frame of a sample.
 
-    ``valid_width`` is the width of the resized crop in input pixels; everything outside
-    ``[left_pad, left_pad + valid_width)`` is padding.
+    The crop interval ``[crop_start, crop_end)`` (crop frame of line ``line_id``) is resized by ``scale``
+    and placed so that ``crop_start`` lands at input x ``input_start``. ``[text_start, text_end)`` is the
+    range of the line's raw text that the slice shows. For a whole line both intervals are complete; for a
+    partial slice the text range must come from a reliable alignment (#19); choosing it is the job of the
+    window builder (#10), not of this contract.
     """
 
+    line_id: str
+    crop_start: float
+    crop_end: float
+    text_start: int
+    text_end: int
+    input_start: float
     scale: float
-    left_pad: int
-    valid_width: int
+    line_width: int  # width of the whole source crop
+    line_text_length: int  # length of the whole raw text of the source line
 
     def __post_init__(self) -> None:
-        _require(self.scale > 0, "scale must be positive")
-        _require(self.left_pad >= 0 and self.valid_width > 0, "invalid placement")
+        _require(bool(self.line_id), "slice line_id must not be empty")
+        _require(self.scale > 0, "slice scale must be positive")
+        _require(
+            0 <= self.crop_start < self.crop_end <= self.line_width,
+            f"slice crop range [{self.crop_start}, {self.crop_end}) outside line width {self.line_width}",
+        )
+        _require(
+            0 <= self.text_start <= self.text_end <= self.line_text_length,
+            f"slice text range [{self.text_start}, {self.text_end}) outside text length "
+            f"{self.line_text_length}",
+        )
+        _require(self.input_start >= 0, "slice input_start must be >= 0")
+
+    @classmethod
+    def whole_line(
+        cls, line_id: str, line_width: int, text_length: int, scale: float, input_start: float = 0.0
+    ) -> SourceSlice:
+        return cls(
+            line_id, 0.0, float(line_width), 0, text_length, input_start, scale, line_width, text_length
+        )
+
+    @property
+    def input_end(self) -> float:
+        return self.input_start + self.scale * (self.crop_end - self.crop_start)
+
+    @property
+    def starts_line(self) -> bool:
+        """The slice begins at the start of its source line (no cut-off beginning)."""
+        return self.crop_start == 0 and self.text_start == 0
+
+    @property
+    def ends_line(self) -> bool:
+        """The slice ends at the end of its source line (no cut-off end)."""
+        return self.crop_end == self.line_width and self.text_end == self.line_text_length
 
     def crop_to_input(self, x_crop: float) -> float:
-        return self.left_pad + self.scale * x_crop
+        return self.input_start + self.scale * (x_crop - self.crop_start)
 
     def input_to_crop(self, x_input: float) -> float:
-        return (x_input - self.left_pad) / self.scale
+        return self.crop_start + (x_input - self.input_start) / self.scale
+
+
+@dataclass(frozen=True, slots=True)
+class SamplePlacement:
+    """Layout of one sample in the model-input frame.
+
+    * ``slices``: the source line slices shown, ordered left to right, not overlapping. An ordinary sample
+      has one whole-line slice; a serialized window (#10) has several, possibly partial at its edges.
+    * ``context_width``: columns ``[0, context_width)`` are **model input**: slices plus the margins and
+      gaps around them, which the model sees as context (CTC predicts blanks there). Columns at or beyond
+      ``context_width`` are **batch padding**, always on the right, and are masked.
+
+    The line *content* (where text is) is given by the slices; the *context* (what the model may attend to
+    and what CTC lengths count) by ``context_width``.
+    """
+
+    slices: tuple[SourceSlice, ...]
+    context_width: int
+
+    def __post_init__(self) -> None:
+        _require(bool(self.slices), "a sample needs at least one slice")
+        for previous, current in zip(self.slices, self.slices[1:], strict=False):
+            _require(
+                previous.input_end <= current.input_start + _EPSILON, "slices must be ordered and not overlap"
+            )
+        _require(
+            self.slices[-1].input_end <= self.context_width + _EPSILON,
+            f"slices end at {self.slices[-1].input_end} beyond context width {self.context_width}",
+        )
+
+    @classmethod
+    def whole_line(
+        cls,
+        line_id: str,
+        line_width: int,
+        text_length: int,
+        scale: float = 1.0,
+        left_margin: int = 0,
+        right_margin: int = 0,
+    ) -> SamplePlacement:
+        """A single whole line with optional context margins (e.g. PERO's 32 px on each side)."""
+        line_slice = SourceSlice.whole_line(line_id, line_width, text_length, scale, float(left_margin))
+        return cls((line_slice,), math.ceil(line_slice.input_end - _EPSILON) + right_margin)
+
+    def slice_at(self, x_input: float) -> SourceSlice | None:
+        """The slice covering input x, or None in margins, gaps and padding."""
+        for line_slice in self.slices:
+            if line_slice.input_start <= x_input < line_slice.input_end:
+                return line_slice
+        return None
 
 
 @dataclass(frozen=True, slots=True)
 class LineBatch:
-    """A padded batch of preprocessed lines.
+    """A padded batch of preprocessed samples (single lines or serialized windows).
 
     * ``images``: float tensor ``[B, 3, H, W]`` (channel order and value range per preprocessing config).
-    * ``placements``: per-line mapping from crop to input coordinates; the valid region of line ``i`` is
-      ``[left_pad, left_pad + valid_width)``.
-    * ``line_ids``/``texts``: per-line identifiers and raw transcriptions (``texts`` may be empty at
-      inference).
+    * ``placements``: per-sample :class:`SamplePlacement`.
+    * ``sample_ids``: per-sample identifiers (the line ID for single-line samples).
+    * ``texts``: per-sample target text before tokenization (empty at inference).
     """
 
     images: torch.Tensor
-    placements: tuple[LinePlacement, ...]
-    line_ids: tuple[str, ...]
+    placements: tuple[SamplePlacement, ...]
+    sample_ids: tuple[str, ...]
     texts: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         _require(self.images.ndim == 4 and self.images.shape[1] == 3, "images must be [B, 3, H, W]")
         batch, width = self.images.shape[0], self.images.shape[3]
         _require(
-            len(self.placements) == batch and len(self.line_ids) == batch, "per-line fields must have B items"
+            len(self.placements) == batch and len(self.sample_ids) == batch,
+            "per-sample fields must have B items",
         )
         _require(not self.texts or len(self.texts) == batch, "texts must be empty or have B items")
         for placement in self.placements:
-            _require(placement.left_pad + placement.valid_width <= width, "placement exceeds padded width")
+            _require(placement.context_width <= width, "context width exceeds padded batch width")
 
     @property
     def batch_size(self) -> int:
         return int(self.images.shape[0])
 
-    def valid_mask(self) -> torch.Tensor:
-        """Bool tensor ``[B, W]``, True on columns that belong to the line (not padding)."""
-        columns = torch.arange(self.images.shape[3], device=self.images.device)
-        starts = torch.tensor([p.left_pad for p in self.placements], device=self.images.device)
-        ends = starts + torch.tensor([p.valid_width for p in self.placements], device=self.images.device)
-        return (columns[None, :] >= starts[:, None]) & (columns[None, :] < ends[:, None])
+    def context_widths(self) -> torch.Tensor:
+        """``[B]`` int64 context widths (on the CPU)."""
+        return torch.tensor([p.context_width for p in self.placements], dtype=torch.int64)
+
+    def context_mask(self) -> torch.Tensor:
+        """Bool ``[B, W]``, True on model-input columns (False on batch padding)."""
+        columns = torch.arange(self.images.shape[3])
+        return (columns[None, :] < self.context_widths()[:, None]).to(self.images.device)
+
+    def content_mask(self) -> torch.Tensor:
+        """Bool ``[B, W]``, True on columns whose centre lies inside a slice (False on margins, gaps and
+        padding)."""
+        centres = torch.arange(self.images.shape[3], dtype=torch.float64) + 0.5
+        mask = torch.zeros(self.batch_size, self.images.shape[3], dtype=torch.bool)
+        for row, placement in enumerate(self.placements):
+            for line_slice in placement.slices:
+                mask[row] |= (centres >= line_slice.input_start) & (centres < line_slice.input_end)
+        return mask.to(self.images.device)
 
 
 @dataclass(frozen=True, slots=True)
@@ -258,13 +372,8 @@ class TargetBatch:
 
     def __post_init__(self) -> None:
         _require(self.ids.ndim == 2 and self.ids.dtype == torch.int64, "ids must be int64 [B, L]")
-        _require(
-            self.lengths.ndim == 1
-            and self.lengths.shape[0] == self.ids.shape[0]
-            and self.lengths.dtype == torch.int64,
-            "lengths must be int64 [B]",
-        )
-        _require(bool((self.lengths <= self.ids.shape[1]).all()), "a length exceeds the padded target length")
+        _require(self.lengths.shape[0:1] == self.ids.shape[0:1], "lengths must have B items")
+        check_lengths(self.lengths, self.ids.shape[1], "target lengths")
 
 
 # ---------------------------------------------------------------------------------------------------------
@@ -272,14 +381,28 @@ class TargetBatch:
 # ---------------------------------------------------------------------------------------------------------
 
 
+def tokens_within(width: torch.Tensor | int, stride: float, offset: float) -> torch.Tensor:
+    """Number of tokens ``t >= 0`` whose centre ``offset + t * stride`` lies before ``width``.
+
+    This is the reference definition of :attr:`VisualSequence.lengths` given context widths.
+    """
+    widths = torch.as_tensor(width, dtype=torch.float64)
+    return torch.clamp(torch.ceil((widths - offset) / stride), min=0).to(torch.int64)
+
+
 @dataclass(frozen=True, slots=True)
 class VisualSequence:
     """Output of a backbone or sequence encoder: one feature vector per horizontal position.
 
     * ``features``: ``[B, T, D]``.
-    * ``lengths``: ``[B]`` int64, number of valid tokens per line; tokens ``>= lengths[i]`` are padding.
-    * Token ``t`` is centred at input-frame x ``offset + t * stride`` (pixels of the padded model input).
-      ``stride`` is the horizontal subsampling factor of the network.
+    * Token ``t`` is centred at input-frame x ``offset + t * stride`` (pixels of the padded model input);
+      ``stride`` is the horizontal subsampling factor of the network. The mapping is the same for every
+      sample of the batch.
+    * ``lengths``: ``[B]`` int64, the number of **context** tokens: tokens whose centre lies inside
+      ``[0, context_width)`` (see :func:`tokens_within`). Valid tokens therefore always form a prefix and
+      padding a suffix. Context tokens include margins and gaps: attention may use them and CTC lengths
+      count them. Where text is within the sequence follows from the sample's slices through
+      :meth:`token_range`.
     """
 
     features: torch.Tensor
@@ -289,9 +412,8 @@ class VisualSequence:
 
     def __post_init__(self) -> None:
         _require(self.features.ndim == 3, "features must be [B, T, D]")
-        _require(
-            self.lengths.ndim == 1 and self.lengths.shape[0] == self.features.shape[0], "lengths must be [B]"
-        )
+        _require(self.lengths.shape[0:1] == self.features.shape[0:1], "lengths must have B items")
+        check_lengths(self.lengths, self.features.shape[1], "visual lengths")
         _require(self.stride > 0, "stride must be positive")
 
     def padding_mask(self) -> torch.Tensor:
@@ -301,6 +423,12 @@ class VisualSequence:
 
     def token_to_input_x(self, token: float) -> float:
         return self.offset + token * self.stride
+
+    def token_range(self, x_start: float, x_end: float) -> tuple[int, int]:
+        """Tokens ``[first, end)`` whose centres lie inside the input interval ``[x_start, x_end)``."""
+        first = max(0, math.ceil((x_start - self.offset) / self.stride - _EPSILON))
+        end = max(first, math.ceil((x_end - self.offset) / self.stride - _EPSILON))
+        return first, end
 
 
 # ---------------------------------------------------------------------------------------------------------

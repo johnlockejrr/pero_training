@@ -57,6 +57,12 @@ def test_bad_override() -> None:
         load_config(overrides=["seed"])
 
 
+@pytest.mark.parametrize("override", ["run.seed=[", "run.name={a: b", "run.name='x"])
+def test_override_with_malformed_yaml(override: str) -> None:
+    with pytest.raises(ConfigError, match="not valid YAML"):
+        load_config(overrides=[override])
+
+
 def test_example_configs_are_valid() -> None:
     examples = sorted((Path(__file__).parents[1] / "configs").glob("**/*.yaml"))
     assert examples

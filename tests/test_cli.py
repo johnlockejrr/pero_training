@@ -24,3 +24,8 @@ def test_config_check_reports_errors(tmp_path: Path, capsys: pytest.CaptureFixtu
     path.write_text("runn: {}\n", encoding="utf-8")
     assert main(["config", "check", str(path)]) == 2
     assert "runn: unknown key" in capsys.readouterr().err
+
+
+def test_config_check_reports_malformed_override(capsys: pytest.CaptureFixture[str]) -> None:
+    assert main(["config", "check", "-o", "run.seed=["]) == 2
+    assert "not valid YAML" in capsys.readouterr().err

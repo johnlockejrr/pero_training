@@ -3,7 +3,7 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-from pero_training.contracts import AlignmentStatus
+from pero_training.contracts import AlignmentStatus, LineRecord
 from pero_training.testing import render_line, synthetic_lines
 from pero_training.testing.synthetic import CZECH_WORDS, _units, load_font, missing_glyphs
 
@@ -23,13 +23,48 @@ def test_documents_and_order() -> None:
     assert len({r.document_id for r in records}) == 2
 
 
-def test_alignment_covers_text_and_ink() -> None:
-    record = render_line("Brno river", "x")
+def ink_columns(record: LineRecord) -> np.ndarray:
+    return np.asarray((record.image < 255).any(axis=(0, 2)))
+
+
+def assert_exact_spans(record: LineRecord) -> None:
+    """Declared semantics: visible units are tight around their ink, spaces are blank, no ink elsewhere."""
     assert record.alignment is not None and record.alignment.status is AlignmentStatus.ALIGNED
-    ink_columns = np.flatnonzero((record.image < 128).any(axis=(0, 2)))
-    spans = record.alignment.spans
-    assert spans[0].x_start <= ink_columns[0] + 1
-    assert spans[-1].x_end >= ink_columns[-1]
+    ink = ink_columns(record)
+    covered = np.zeros_like(ink)
+    for span in record.alignment.spans:
+        start, end = int(span.x_start), int(span.x_end)
+        assert (start, end) == (span.x_start, span.x_end)
+        unit = record.text[span.text_start : span.text_end]
+        if unit.isspace():
+            assert not ink[start:end].any(), f"ink inside space span {span}"
+        else:
+            assert ink[start] and ink[end - 1], f"span of {unit!r} is not tight: {span}"
+            covered[start:end] = True
+    assert not (ink & ~covered).any(), "ink outside visible unit spans"
+
+
+@pytest.mark.parametrize("text", ["Brno river 1848", "AV", "j", "fi ff, Ty."])
+def test_spans_are_exact_ink_extents(text: str) -> None:
+    assert_exact_spans(render_line(text, "x"))
+
+
+@pytest.mark.skipif(not DEJAVU.exists(), reason="DejaVu Sans not installed")
+@pytest.mark.parametrize("text", ["j", "AV", "fjord", "Šťastný účet", "e\u0301j"])
+def test_spans_are_exact_with_overhanging_glyphs(text: str) -> None:
+    assert_exact_spans(render_line(text, "x", font_path=str(DEJAVU)))
+
+
+def test_unit_matches_isolated_rendering() -> None:
+    record = render_line("AV", "x")
+    alone = render_line("V", "y")
+    assert record.alignment is not None and alone.alignment is not None
+    second, single = record.alignment.spans[1], alone.alignment.spans[0]
+    assert second.x_end - second.x_start == single.x_end - single.x_start
+    assert np.array_equal(
+        record.image[:, int(second.x_start) : int(second.x_end)],
+        alone.image[:, int(single.x_start) : int(single.x_end)],
+    )
 
 
 def test_rejects_text_the_font_cannot_draw() -> None:

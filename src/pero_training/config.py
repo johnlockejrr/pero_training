@@ -71,7 +71,11 @@ def apply_override(data: dict[str, Any], override: str) -> None:
         if not isinstance(child, dict):
             raise ConfigError(f"override {override!r}: {part!r} is not a section")
         node = child
-    node[parts[-1]] = yaml.safe_load(raw_value)
+    try:
+        node[parts[-1]] = yaml.safe_load(raw_value)
+    except yaml.YAMLError as error:
+        problem = getattr(error, "problem", None) or "invalid YAML"
+        raise ConfigError(f"override {override!r}: the value is not valid YAML ({problem})") from None
 
 
 def config_from_dict(data: dict[str, Any], origin: str = "<dict>") -> Config:

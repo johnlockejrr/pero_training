@@ -1,12 +1,22 @@
-"""Deterministic synthetic text lines with exact character positions.
+"""Deterministic synthetic text lines with exactly known character extents.
 
 By default lines are rendered with the font bundled in Pillow, so no font files or private data are
 needed; that font covers ASCII only (no Czech diacritics), so pass ``font_path`` for other scripts. Text
-with characters the font cannot draw is rejected instead of being rendered as empty boxes. Each
-record carries a :data:`~pero_training.contracts.AlignmentSource.SYNTHETIC` alignment: one span per
-grapheme-like unit (a base character with its following combining marks), positioned by the font's
-advance widths. These positions are exact for the renderer and serve as ground truth in tests of
-alignment, window cropping and grounding.
+with characters the font cannot draw is rejected instead of being rendered as empty boxes.
+
+Each grapheme-like unit (a base character with its following combining marks) is rendered **separately**
+and placed explicitly, so its spatial extent is known independently of font metrics:
+
+* a visible unit's span is exactly the range of image columns containing its ink (tight: its first and
+  last columns contain ink); overhangs such as the descender of ``j`` are inside the span;
+* a whitespace unit's span is a blank interval of ``space_width`` columns;
+* units are separated by ``letter_gap`` blank columns that belong to no span, so spans of neighbours never
+  overlap and no ink lies outside the spans.
+
+Because units are not kerned against each other, text looks slightly loosely spaced. The alignments carry
+:data:`~pero_training.contracts.AlignmentSource.SYNTHETIC` and serve as exact ground truth in tests of
+alignment, window cropping and grounding. Real CTC alignments are approximate and must not be judged by
+the tightness these fixtures guarantee.
 """
 
 from __future__ import annotations
@@ -56,48 +66,71 @@ def missing_glyphs(text: str, font: ImageFont.FreeTypeFont) -> str:
     return "".join(c for c in seen if bytes(font.getmask(c)) == notdef)
 
 
+def _render_unit(unit: str, font: ImageFont.FreeTypeFont, height: int, top: int) -> np.ndarray:
+    """Ink coverage (uint8, 255 = full ink) of ``unit`` alone, cropped to its ink columns."""
+    pad = int(font.size) * 2
+    canvas = Image.new("L", (int(np.ceil(font.getlength(unit))) + 2 * pad, height), 0)
+    ImageDraw.Draw(canvas).text((pad, top), unit, fill=255, font=font)
+    coverage = np.asarray(canvas)
+    columns = np.flatnonzero(coverage.any(axis=0))
+    if columns.size == 0:
+        raise ValueError(f"unit {unit!r} renders no ink within the line height")
+    return coverage[:, columns[0] : columns[-1] + 1]
+
+
 def render_line(
     text: str,
     line_id: str,
     height: int = 40,
     font_size: int = 28,
     margin: int = 6,
+    letter_gap: int = 2,
+    space_width: int | None = None,
     document_id: str | None = None,
     reading_order: int | None = None,
     font_path: str | None = None,
 ) -> LineRecord:
-    """Render ``text`` as a black-on-white line crop with a synthetic alignment of every unit."""
+    """Render ``text`` as a black-on-white line crop with an exact alignment of every unit (see module
+    docstring for the semantics of the spans)."""
     if not text:
         raise ValueError("cannot render an empty line")
+    if letter_gap < 1:
+        raise ValueError("letter_gap must be at least 1 so that neighbouring units stay separable")
     font = load_font(font_size, font_path)
     missing = missing_glyphs(text, font)
     if missing:
         raise ValueError(f"the font cannot draw {missing!r}; pass font_path with a font that covers them")
-    width = int(np.ceil(font.getlength(text))) + 2 * margin
-    image = Image.new("RGB", (width, height), "white")
+    if space_width is None:
+        space_width = max(1, round(font_size * 0.3))
     ascent, descent = font.getmetrics()
     top = (height - (ascent + descent)) // 2
-    ImageDraw.Draw(image).text((margin, top), text, fill="black", font=font)
 
-    spans = tuple(
-        AlignedSpan(
-            text_start=start,
-            text_end=end,
-            x_start=margin + font.getlength(text[:start]),
-            x_end=margin + font.getlength(text[:end]),
-        )
-        for start, end in _units(text)
-    )
+    pieces: list[np.ndarray | None] = []
+    spans = []
+    cursor = margin
+    for start, end in _units(text):
+        unit = text[start:end]
+        piece = None if unit.isspace() else _render_unit(unit, font, height, top)
+        width = space_width if piece is None else piece.shape[1]
+        spans.append(AlignedSpan(start, end, float(cursor), float(cursor + width)))
+        pieces.append(piece)
+        cursor += width + letter_gap
+    total_width = cursor - letter_gap + margin
+
+    ink = np.zeros((height, total_width), dtype=np.uint8)
+    for span, piece in zip(spans, pieces, strict=True):
+        if piece is not None:
+            ink[:, int(span.x_start) : int(span.x_end)] = piece
+    gray = 255 - ink
     alignment = Alignment(
         source=AlignmentSource.SYNTHETIC,
         status=AlignmentStatus.ALIGNED,
-        spans=spans,
-        provenance="pillow-default",
+        spans=tuple(spans),
+        provenance=f"synthetic-units:{font_path or 'pillow-default'}",
     )
-    bgr = np.ascontiguousarray(np.asarray(image)[:, :, ::-1])
     return LineRecord(
         line_id=line_id,
-        image=bgr,
+        image=np.ascontiguousarray(np.repeat(gray[:, :, None], 3, axis=2)),
         text=text,
         document_id=document_id,
         reading_order=reading_order,
