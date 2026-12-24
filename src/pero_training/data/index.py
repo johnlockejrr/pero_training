@@ -3,7 +3,7 @@
 The index lets samplers select and batch lines without reading records or keeping strings in memory.
 Row ``i`` describes sample ``i`` (the dataset's stable sample ID); records are read from the shards only
 when a batch is loaded. Strings appear only as small tables (sources, splits) or as 64-bit hashes
-(documents, pages, line IDs), which is enough for grouping and lookup.
+(documents, pages, regions, line IDs), which is enough for grouping and lookup.
 
 Columns (all little-endian):
 
@@ -18,6 +18,8 @@ Columns (all little-endian):
 ``split``          uint8     index into the dataset's ``splits`` table (which may contain null)
 ``document``       uint64    hash of the document ID (0 = none)
 ``page``           uint64    hash of the page ID (0 = none)
+``page_number``    int32     position of the page in its document (-1 = none)
+``region``         uint64    hash of the (page ID, region ID) pair (0 = none)
 ``reading_order``  int32     index of the line in its page's reading order (-1 = none)
 ``flags``          uint8     :class:`IndexFlags`
 ``alignment``      uint8     alignment source: 0 = none, else 1 + position in ``ALIGNMENT_SOURCES``
@@ -25,7 +27,8 @@ Columns (all little-endian):
 =================  ========  ==========================================================================
 
 Records of a page are stored consecutively in reading order, so runs of equal ``page`` give the
-contiguous lines of a page (see :func:`runs`).
+contiguous lines of a page and runs of equal ``region`` the contiguous lines of a text region (see
+:func:`runs`). Pages of a document are ordered by ``page_number``; they need not be stored consecutively.
 """
 
 from __future__ import annotations
@@ -53,6 +56,8 @@ INDEX_DTYPE = np.dtype(
         ("split", "u1"),
         ("document", "<u8"),
         ("page", "<u8"),
+        ("page_number", "<i4"),
+        ("region", "<u8"),
         ("reading_order", "<i4"),
         ("flags", "u1"),
         ("alignment", "u1"),
@@ -76,6 +81,11 @@ def string_hash(value: str | None) -> int:
         return 0
     digest = int.from_bytes(hashlib.blake2b(value.encode("utf-8"), digest_size=8).digest(), "little")
     return digest or 1
+
+
+def region_hash(page_id: str | None, region_id: str | None) -> int:
+    """Hash of a region; region IDs are unique only within a page, so the page ID is part of the key."""
+    return 0 if region_id is None else string_hash(f"{page_id or ''}\n{region_id}")
 
 
 class StringTable:
@@ -114,6 +124,8 @@ def index_row(
             flags |= IndexFlags.FULLY_ALIGNED
         alignment_code = 1 + ALIGNMENT_SOURCES.index(AlignmentSource(alignment["source"]))
     reading_order = metadata.get("reading_order")
+    page_number = metadata.get("page_number")
+    region = metadata.get("region_id")
     return (
         shard,
         key,
@@ -125,6 +137,8 @@ def index_row(
         splits.id(metadata.get("split")),
         string_hash(metadata.get("document_id")),
         string_hash(metadata.get("page_id")),
+        -1 if page_number is None else page_number,
+        region_hash(metadata.get("page_id"), region),
         -1 if reading_order is None else reading_order,
         int(flags),
         alignment_code,

@@ -29,7 +29,7 @@ looks it up through the index's line-ID hashes.
 image (JPEG or PNG, as prepared). The metadata contains:
 
 - the raw transcription;
-- the line, page and document IDs, the reading order, the source and the split;
+- the line, page, region and document IDs, the page number, the reading order, the source and the split;
 - the crop geometry;
 - the optional alignment (spans, status, source and provenance).
 
@@ -41,8 +41,8 @@ Records are read one at a time when a batch is loaded. Nothing is decoded at sta
 - width and height;
 - text length, raw and after NFC normalization (NFC can lengthen a text: U+0344 becomes two code points);
 - source and split (IDs into the small `sources`/`splits` tables of `dataset.json`);
-- 64-bit hashes of the document and page IDs;
-- reading order;
+- 64-bit hashes of the document and page IDs, and of the (page, region) pair;
+- page number within the document and reading order within the page;
 - flags for geometry and alignment (attempted / has spans / covers the whole text);
 - the alignment source;
 - the line-ID hash.
@@ -50,7 +50,9 @@ Records are read one at a time when a batch is loaded. Nothing is decoded at sta
 There are no strings, so a sampler over 10M lines holds a few numeric arrays.
 
 Lines of a page are stored consecutively in reading order. `runs(index["page"])` gives the contiguous
-lines of each page for serialized multi-line windows (#10). `select_samples(..., require=IndexFlags.ALIGNED_SPANS)`
+lines of each page, and `runs(index["region"])` those of each text region, for serialized multi-line
+windows (#10). Pages of a document are ordered by `page_number` (they need not be stored consecutively),
+so windows can also continue across pages. `select_samples(..., require=IndexFlags.ALIGNED_SPANS)`
 selects the lines with usable alignments.
 
 **Writing and restart.** Each unit (a page, or a chunk of a line list) is written in one LMDB transaction:
@@ -170,7 +172,7 @@ and order do not depend on sharding (tested).
 `pero-training data stats DATASET` prints the following, computed from the index only:
 
 - counts per source and split;
-- documents and pages;
+- documents, pages and regions;
 - distributions of width, height, input width and text length;
 - geometry and alignment coverage.
 

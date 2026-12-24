@@ -19,6 +19,8 @@ def synthetic_record(
     height: int = 16,
     text: str = "text",
     page_id: str | None = None,
+    page_number: int | None = None,
+    region_id: str | None = None,
     reading_order: int | None = None,
     source: str | None = None,
     split: str | None = None,
@@ -41,6 +43,8 @@ def synthetic_record(
         text,
         document_id=page_id.split("-")[0] if page_id else None,
         page_id=page_id,
+        page_number=page_number,
+        region_id=region_id,
         reading_order=reading_order,
         source=source,
         split=split,
@@ -55,7 +59,8 @@ def synthetic_units(
     sources: tuple[str, ...] = ("a", "b"),
     splits: tuple[str, ...] = ("train", "train", "val"),
 ) -> list[tuple[str, list[PreparedRecord], dict[str, Any]]]:
-    """Units (one per page) of records with varied widths, text lengths, sources and splits."""
+    """Units (one per page) of records with varied widths, text lengths, sources and splits. Documents
+    have two pages; pages have regions of three lines."""
     units = []
     for page in range(pages):
         page_id = f"doc{page // 2}-p{page}"
@@ -66,6 +71,8 @@ def synthetic_units(
                 height=12 + 2 * (line % 3),
                 text="x" * (1 + (page + 2 * line) % 9),
                 page_id=page_id,
+                page_number=page % 2,
+                region_id=f"r{line // 3}",
                 reading_order=line,
                 source=sources[page % len(sources)],
                 split=splits[page % len(splits)],
@@ -88,5 +95,7 @@ def synthetic_index(path: Path, length: int, seed: int = 0) -> None:
     rows["nfc_length"] = rows["text_length"]
     rows["source"] = rng.integers(0, 3, length)
     rows["page"] = np.arange(length) // 30 + 1
+    rows["page_number"] = rows["page"] % 10
+    rows["region"] = np.arange(length) // 10 + 1
     rows["line_hash"] = rng.integers(1, 2**63, length)
     write_columns(path, rows, length)

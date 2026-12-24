@@ -52,9 +52,10 @@ BGR to its networks). The channel order and value range of *network input* are p
 
 `LineRecord` is one line crop with:
 
-- `line_id` (required, stable across re-preparation), `document_id`, `page_id`, `reading_order` (index
-  of the line in its page), `source` (dataset name used for sampling weights and per-source metrics),
-  `split` (assigned per document, see below);
+- `line_id` (required, stable across re-preparation), `document_id`, `page_id`, `page_number` (position
+  of the page in its document), `region_id` (text region of the line, unique within its page),
+  `reading_order` (index of the line in its page), `source` (dataset name used for sampling weights and
+  per-source metrics), `split` (assigned per document, see below);
 - `geometry`: `CropGeometry` or `None` for imported pre-cropped lines;
 - `alignment`: `Alignment` or `None` (never attempted).
 

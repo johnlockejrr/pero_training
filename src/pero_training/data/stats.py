@@ -55,6 +55,7 @@ def dataset_stats(dataset: LineDataset, line_height: int = 48) -> dict[str, Any]
         "splits": {str(name): int(count) for name, count in zip(dataset.splits, splits, strict=True)},
         "documents": len(np.unique(index["document"])),
         "pages": len(np.unique(index["page"])),
+        "regions": len(np.unique(index["region"])),
         "height": _distribution(index["height"]),
         "width": _distribution(index["width"]),
         f"input_width_at_{line_height}px": _distribution(

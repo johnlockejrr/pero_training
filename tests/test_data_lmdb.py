@@ -11,7 +11,7 @@ from pero_training.cli import main
 from pero_training.data import index as index_module
 from pero_training.data import lmdb as lmdb_module
 from pero_training.data.directory import DirectoryDatasetWriter
-from pero_training.data.index import IndexFlags, runs, string_hash
+from pero_training.data.index import IndexFlags, region_hash, runs, string_hash
 from pero_training.data.lmdb import LineDataset, ShardedLmdbWriter, write_units
 from pero_training.data.records import decode_image
 from pero_training.data.writing import DatasetError
@@ -46,6 +46,11 @@ def test_records_and_index_round_trip(tmp_path: Path) -> None:
     assert index["height"].tolist() == [m["height"] for m in metadata]
     assert index["text_length"].tolist() == [len(m["text"]) for m in metadata]
     assert index["reading_order"].tolist() == [m["reading_order"] for m in metadata]
+    assert index["page_number"].tolist() == [m["page_number"] for m in metadata]
+    assert record.region_id == "r1" and record.page_number == 0
+    starts, ends = runs(index["region"])  # regions of three lines, cut at page ends
+    assert starts.tolist()[:4] == [0, 3, 5, 8] and len(starts) == 12
+    assert index["region"][0] == region_hash("doc0-p0", "r0") != index["region"][5]
     assert [dataset.sources[s] for s in index["source"]] == [m["source"] for m in metadata]
     assert [dataset.splits[s] for s in index["split"]] == [m["split"] for m in metadata]
     assert index.has_flags(IndexFlags.FULLY_ALIGNED).tolist() == ["alignment" in m for m in metadata]

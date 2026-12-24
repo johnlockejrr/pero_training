@@ -33,7 +33,11 @@ inspection and fixtures. A directory dataset can be converted later with `pero-t
   an ordered group are sorted by their (group-local) `index`, unordered groups keep document order, and a
   group that references a region itself (e.g. a table) puts that region before its members. Regions not
   listed follow in document order. Lines are in document order within a region. `reading_order` is the
-  line's index in the resulting order.
+  line's index in the resulting order, and `region_id` is the ID of the line's `TextRegion`.
+- `page_number` is the page's position in its document (see `--document-pattern` below): the pages of a
+  document are numbered from 0 in the natural order of their IDs, comparing digit runs as numbers
+  (`p2` before `p10`). The numbers are computed over all inputs, so a resumed run must be given the same
+  inputs. Imported line lists have no page number or region.
 
 ## Line geometry and crops
 

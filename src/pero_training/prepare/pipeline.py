@@ -141,6 +141,7 @@ def find_page_image(xml_path: Path, page: PageAnnotation, images_dir: Path | Non
 class PageTask:
     xml_path: Path
     page_id: str
+    page_number: int | None
     images_dir: Path | None
     crop: CropConfig
     grouping: Grouping
@@ -205,6 +206,8 @@ def process_page(task: PageTask) -> UnitResult:
                 text=line.text,
                 document_id=document_id,
                 page_id=task.page_id,
+                page_number=task.page_number,
+                region_id=line.region_id or None,
                 reading_order=line.reading_order,
                 source=task.grouping.source,
                 split=split,
@@ -329,6 +332,29 @@ def _write_all(writer: DatasetWriter, results: Iterable[UnitResult], total: int)
     return {"written": written, "skipped": dict(skipped), "notes": dict(notes), "messages": messages}
 
 
+def natural_key(text: str) -> tuple[str | int, ...]:
+    """Sort key that compares digit runs as numbers: ``p2`` < ``p10``."""
+    return tuple(int(part) if i % 2 else part for i, part in enumerate(re.split(r"(\d+)", text)))
+
+
+def page_numbers(page_ids: Iterable[str], grouping: Grouping) -> dict[str, int]:
+    """Position of every page in its document: pages of a document are numbered from 0 in the natural
+    order of their IDs (see :func:`natural_key`). Pages that the document pattern does not match get no
+    number here; they fail when they are processed."""
+    documents: dict[str, list[str]] = {}
+    for page_id in page_ids:
+        try:
+            document_id = grouping.document_of(page_id)
+        except PreparationError:
+            continue
+        documents.setdefault(document_id, []).append(page_id)
+    return {
+        page_id: number
+        for pages in documents.values()
+        for number, page_id in enumerate(sorted(pages, key=natural_key))
+    }
+
+
 def discover_files(inputs: Sequence[str], suffix: str = ".xml") -> list[Path]:
     """Files named by ``inputs``: files as given, directories searched recursively for ``suffix``,
     glob patterns (``**`` allowed) expanded. Sorted and deduplicated."""
@@ -357,7 +383,9 @@ def prepare_page_xml(
 ) -> dict[str, Any]:
     """Crop every line of the PAGE XML files in ``inputs`` and write the records with ``writer``.
 
-    Page IDs are the XML file stems; they must be unique. Returns a summary of written and skipped lines.
+    Page IDs are the XML file stems; they must be unique. Page numbers are computed over all ``inputs``
+    (see :func:`page_numbers`), so a resumed run must be given the same inputs. Returns a summary of
+    written and skipped lines.
     """
     files = discover_files(inputs)
     if not files:
@@ -366,11 +394,13 @@ def prepare_page_xml(
     duplicates = sorted(stem for stem, count in stems.items() if count > 1)
     if duplicates:
         raise PreparationError(f"page IDs (file stems) must be unique; duplicated: {duplicates[:5]}")
+    numbers = page_numbers(stems, grouping)
     completed = writer.completed_units()
     tasks = [
         PageTask(
             f,
             f.stem,
+            numbers.get(f.stem),
             Path(images_dir) if images_dir else None,
             crop,
             grouping,
