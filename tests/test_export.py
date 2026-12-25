@@ -8,6 +8,7 @@ import json
 import os
 import subprocess
 import sys
+import warnings
 from pathlib import Path
 from typing import Any
 
@@ -150,8 +151,16 @@ def test_torchscript_export(tmp_path: Path, device: str) -> None:
     scripted = torch.jit.load(str(tmp_path / f"model.pt{suffix}"), map_location=device)
     network = network_from_bundle(tmp_path).to(device)
     x = engine_input(torch.rand(2, 3, 24, 150, device=device), 24)
-    with torch.no_grad():
-        assert torch.allclose(scripted(x), network(x), atol=1e-5)
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        with torch.no_grad():
+            torch.backends.cudnn.allow_tf32 = False
+            try:
+                assert torch.allclose(scripted(x), network(x), atol=1e-5)
+            finally:
+                torch.backends.cudnn.allow_tf32 = True
+    # On the GPU, model.pt keeps cuDNN's weight layout: no repacking of the recurrent weights per call.
+    assert not [w for w in caught if "contiguous" in str(w.message)]
 
 
 def test_export_without_torchscript_needs_another_python(
@@ -164,7 +173,11 @@ def test_export_without_torchscript_needs_another_python(
     # The TorchScript file written by another interpreter (here: this one, in a subprocess).
     if JIT:
         export_pero_engine(tmp_path, config, tokenizer, model, python=sys.executable)
-        assert (tmp_path / "model.pt.cpu").read_bytes() == (tmp_path / "model.pt").read_bytes()
+        engine = json.loads((tmp_path / "ocr_engine.json").read_text())
+        device = engine["pero_training"]["checkpoint_scripted_on"]
+        assert device == ("cuda" if torch.cuda.is_available() else "cpu")
+        same = (tmp_path / "model.pt.cpu").read_bytes() == (tmp_path / "model.pt").read_bytes()
+        assert same == (device == "cpu")
     else:
         with pytest.raises(ExportError, match="failed"):
             export_pero_engine(tmp_path, config, tokenizer, model, python=sys.executable)
@@ -250,18 +263,39 @@ PERO_PYTHON = os.environ.get("PERO_OCR_PYTHON")
 RUNNER = Path(__file__).parent / "pero_engine" / "run_engine.py"
 
 
-def _run_engine(engine: Path, crops: list[np.ndarray], output: Path, single: bool) -> dict[str, Any]:
+def _run_engine(
+    engine: Path, crops: list[np.ndarray], output: Path, single: bool, device: str
+) -> dict[str, Any]:
     np.savez(output.with_suffix(".in.npz"), **{f"line_{n}": crop for n, crop in enumerate(crops)})
-    command = [str(PERO_PYTHON), str(RUNNER), str(engine), str(output.with_suffix(".in.npz")), str(output)]
-    subprocess.run([*command, *(["--single"] if single else [])], check=True, capture_output=True)
+    command = [
+        str(PERO_PYTHON),
+        "-I",
+        str(RUNNER),
+        str(engine),
+        str(output.with_suffix(".in.npz")),
+        str(output),
+    ]
+    command += ["--device", device, "--no-tf32", *(["--single"] if single else [])]
+    run = subprocess.run(command, check=True, capture_output=True, text=True)
     result = np.load(output)
     data = json.loads(str(result["transcripts"]))
     data["logits"] = [result[f"logits_{n}"] for n in range(len(crops))]
+    data["stderr"] = run.stderr
     return dict(data)
 
 
+def _pero_has_cuda() -> bool:
+    if not PERO_PYTHON or not torch.cuda.is_available():
+        return False
+    probe = [str(PERO_PYTHON), "-I", "-c", "import torch; print(torch.cuda.is_available())"]
+    return subprocess.run(probe, capture_output=True, text=True).stdout.strip() == "True"
+
+
 @pytest.mark.skipif(not PERO_PYTHON, reason="set PERO_OCR_PYTHON to the Python of a pero-ocr 0.8.0 install")
-def test_freshly_trained_model_runs_in_unmodified_pero_ocr(tmp_path: Path) -> None:
+@pytest.mark.parametrize("device", ["cpu", "cuda"])
+def test_freshly_trained_model_runs_in_unmodified_pero_ocr(tmp_path: Path, device: str) -> None:
+    if device == "cuda" and not _pero_has_cuda():
+        pytest.skip("needs a CUDA GPU and a pero-ocr environment with CUDA torch")
     # Train a model briefly with the trainer, export it and run it in the PERO engine.
     writer = ShardedLmdbWriter(tmp_path / "data", "png")
     write_units(
@@ -313,7 +347,8 @@ def test_freshly_trained_model_runs_in_unmodified_pero_ocr(tmp_path: Path) -> No
         for b in batches
     ]
     # Line by line: the engine's logits and transcripts equal those of the engine-layout recognizer.
-    single = _run_engine(engine, crops, tmp_path / "single.npz", single=True)
+    single = _run_engine(engine, crops, tmp_path / "single.npz", single=True, device=device)
+    assert "contiguous" not in single["stderr"]  # on the GPU: model.pt keeps cuDNN's weight layout
     assert single["version"] == "0.8.0"
     # The reference: the network rebuilt from the bundle in this process (eager, no TorchScript).
     network = network_from_bundle(tmp_path / "engine")
@@ -324,7 +359,7 @@ def test_freshly_trained_model_runs_in_unmodified_pero_ocr(tmp_path: Path) -> No
         assert np.allclose(ours, logits, atol=1e-4)
         assert recognizer(batch)[0].text == text
     # Batched as the engine does it: transcripts of every line, scored by the shared evaluator.
-    batched = _run_engine(engine, crops, tmp_path / "batched.npz", single=False)
+    batched = _run_engine(engine, crops, tmp_path / "batched.npz", single=False, device=device)
     predictions = {
         dataset.metadata(i)["line_id"]: Prediction(t)
         for i, t in zip(val, batched["transcripts"], strict=True)

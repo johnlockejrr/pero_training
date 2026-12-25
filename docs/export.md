@@ -52,7 +52,7 @@ imported from line lists record no crop geometry and are not checked.
 | File | Content |
 | --- | --- |
 | `ocr_engine.json` | `checkpoint` (`model.pt`, relative), `line_px_height` (`preprocessing.line_height`), `line_vertical_scale` (`crop.vertical_scale`), `net_name`, the ordered `characters`, `exported: true` |
-| `model.pt`, `model.pt.cpu` | the TorchScript network (`pero_training/models/pero_network.py`). PERO loads the `.cpu` file on the CPU; the two files are identical. |
+| `model.pt`, `model.pt.cpu` | the TorchScript network (`pero_training/models/pero_network.py`). PERO loads `model.pt` on GPUs and `model.pt.cpu` on the CPU. |
 | `bundle.json`, `model.safetensors` | the inference bundle of the same model |
 
 The engine pads every batch with zeros. Lines start 32 px from the left. The width is the widest line
@@ -60,6 +60,15 @@ of the batch rounded up to a multiple of 32, plus 32 px on each side. The engine
 float in [0, 1] (BGR) and calls `model(x)` with `x` of shape `[N, 3, H, W]`. The network returns logits
 `[N, characters + 1, W / 4]` with the blank last. The engine decodes them greedily over all frames,
 padding included.
+
+**GPU file.** When the writing interpreter has a GPU, `model.pt` is scripted on it. The recurrent
+weights are then flattened into cuDNN's buffer layout, and the file keeps that layout. Without it,
+cuDNN repacks the weights on every call (PyTorch warns *"RNN module weights are not part of single
+contiguous chunk of memory"*). PERO's own models are stored the same way. The layout is cuDNN's and may
+change between versions, so it is produced by the GPU, not imitated. Without a GPU, `model.pt` is a copy
+of the CPU file; `model export` warns, and `ocr_engine.json` records `checkpoint_scripted_on: cpu`. On an
+RTX 4090 with the model below, PERO ran 390 lines/s with the CPU-written file and 450 lines/s with the
+GPU-written one (453 lines/s for PERO's universal model).
 
 The exported network is rebuilt from the bundle by `pero_training/models/pero_network.py`. That module
 imports only torch and the standard library (it also reads safetensors itself), so the pero-ocr
@@ -89,7 +98,9 @@ What we check:
   trains a small model with the trainer and exports it. It then runs the export in a separate
   pero-ocr 0.8.0 environment through `tests/pero_engine/run_engine.py`, which imports only `pero_ocr`.
   With one line per call, the engine's logits and transcripts must equal ours. With the engine's own
-  batching, its transcripts are scored by the shared evaluator. The test runs when `PERO_OCR_PYTHON`
+  batching, its transcripts are scored by the shared evaluator. The test runs on the CPU, and also on
+  the GPU when both environments have CUDA (there it also checks that the engine prints no repacking
+  warning). The runner disables TF32 for this comparison (`--no-tf32`, see below). The test runs when `PERO_OCR_PYTHON`
   points to the Python of a pero-ocr install, and the CI job `pero-ocr` provides one:
 
   ```bash
@@ -103,14 +114,17 @@ What we check:
   writes the TorchScript file with that interpreter, as `--python` does.)
 
 Measured with a CTC model fine-tuned from the universal PERO model on a 705-line handwritten
-validation set (BF16 training, CPU inference):
+validation set (BF16 training):
 
-| Inference | CER | Lines with a different transcript than PERO |
+| Inference | CER | Compared with PERO on the CPU |
 | --- | --- | --- |
-| PERO OCR 0.8.0, the engine's own batching | 3.80% | — |
-| `evaluate model ocr_engine.json` (our batches, engine layout) | 3.80% | 7 |
-| PERO OCR 0.8.0, one line per call, against our engine layout | — | max. logit difference 1.3·10⁻³ |
-| `evaluate model` on the bundle (native, masked batches) | 3.95% | 149 |
+| PERO OCR 0.8.0 on the CPU, the engine's own batching | 3.80% | — |
+| PERO OCR 0.8.0 on the GPU (RTX 4090), the engine's own batching | 3.81% | 1 line differs |
+| `evaluate model ocr_engine.json` (our batches, engine layout) | 3.80% | 7 lines differ |
+| `evaluate model` on the bundle (native, masked batches) | 3.95% | 149 lines differ |
+
+With one line per call, PERO's logits equal those of our network to at most 1.0·10⁻³ on all 705 lines
+(CPU, and GPU without TF32).
 
 The native model sees each line with zero padding only to the right. The engine adds 32 px of zeros on
 the left as well, and pads every line to the batch width, then decodes the padding frames too. Those
@@ -118,6 +132,11 @@ are inputs the model saw neither in training nor in validation, and transcripts 
 (here the engine is slightly better). Within the engine, batching changes a few transcripts because
 the batch width changes the right padding. The remaining logit differences between the engine and our
 recognizer come from the PyTorch versions (2.13 vs 2.14) and thread counts.
+
+**TF32 on GPUs.** cuDNN computes float32 convolutions in TF32 by default on Ampere and newer GPUs. PERO
+does not change that, so on such GPUs its logits differ from exact float32 by up to about 0.5 for this
+model, the same as our own network's GPU logits do. Transcripts are hardly affected (1 of 705 lines
+above). Without TF32, GPU and CPU agree to 10⁻³.
 
 ## Evaluating exported engines
 

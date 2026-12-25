@@ -23,7 +23,6 @@ shared evaluator can score it. See docs/export.md.
 from __future__ import annotations
 
 import json
-import shutil
 import subprocess
 from collections.abc import Callable, Sequence
 from pathlib import Path
@@ -100,7 +99,8 @@ def export_pero_engine(
     The TorchScript file is written by ``python`` (the interpreter of another environment, typically the
     pero-ocr one, so the file is written by the torch that will load it) running
     :mod:`pero_training.models.pero_network`, or in this process when ``python`` is None, which needs a
-    torch with TorchScript (< 2.16)."""
+    torch with TorchScript (< 2.16). ``model.pt`` is scripted on a GPU when that interpreter has one (it
+    then keeps cuDNN's recurrent weight layout; ``checkpoint_scripted_on`` in ``ocr_engine.json``)."""
     problems = pero_compatibility(config)
     if problems:
         raise ExportError("the model cannot be exported to PERO OCR: " + "; ".join(problems))
@@ -112,15 +112,14 @@ def export_pero_engine(
         result = subprocess.run(command, capture_output=True, text=True)
         if result.returncode:
             raise ExportError(f"writing TorchScript with {python} failed:\n{result.stderr[-2000:]}")
+        device = result.stdout.split()[-1]
     elif hasattr(torch.jit, "script"):
-        pero_network.script_bundle(root, checkpoint)
+        device = pero_network.script_bundle(root, checkpoint)
     else:
         raise ExportError(
             f"torch {torch.__version__} has no TorchScript (removed in 2.16): pass the Python of an "
             "environment with torch < 2.16, e.g. the pero-ocr one (--python)"
         )
-    # The engine loads `<checkpoint>.cpu` on the CPU; a scripted network is device-independent.
-    shutil.copyfile(root / CHECKPOINT_FILE, root / f"{CHECKPOINT_FILE}.cpu")
     write_json_atomic(
         root / ENGINE_FILE,
         {
@@ -130,7 +129,12 @@ def export_pero_engine(
             "net_name": f"pero_training.ctc ({pero_training.__version__})",
             "characters": list(tokenizer.vocabulary.symbols),
             "exported": True,
-            "pero_training": {"version": pero_training.__version__, "tested_pero_ocr": PERO_OCR_VERSION},
+            "pero_training": {
+                "version": pero_training.__version__,
+                "tested_pero_ocr": PERO_OCR_VERSION,
+                # cuda: model.pt keeps cuDNN's recurrent weight layout; cpu: it is the CPU file
+                "checkpoint_scripted_on": device,
+            },
         },
     )
     return root

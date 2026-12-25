@@ -12,7 +12,7 @@ import logging
 import os
 import sys
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from pero_training import __version__
 from pero_training.config import Config, ConfigError, dump_config, load_config
@@ -519,14 +519,25 @@ def _model_export(args: argparse.Namespace) -> int:
         loaded = load_model(args.checkpoint)
         state = (loaded.training or {}).get("state", {})
         info = {"source": str(Path(args.checkpoint).resolve()), "step": state.get("step")}
+        result: dict[str, Any] = {"output": args.output, "format": args.format}
         if args.format == "bundle":
             save_bundle(args.output, loaded.config, loaded.tokenizer, loaded.model, info)
         else:
-            export_pero_engine(args.output, loaded.config, loaded.tokenizer, loaded.model, info, args.python)
+            root = export_pero_engine(
+                args.output, loaded.config, loaded.tokenizer, loaded.model, info, args.python
+            )
+            engine = json.loads((root / "ocr_engine.json").read_text(encoding="utf-8"))
+            result["checkpoint_scripted_on"] = device = engine["pero_training"]["checkpoint_scripted_on"]
+            if device == "cpu":
+                sys.stderr.write(
+                    "warning: no GPU in the exporting environment: model.pt is the CPU file; PERO OCR "
+                    "runs it on GPUs too, but repacks the recurrent weights on every call (export on a GPU "
+                    "machine for the faster file)\n"
+                )
     except (OSError, CheckpointError, ExportError) as error:
         sys.stderr.write(f"error: {error}\n")
         return 2
-    sys.stdout.write(json.dumps({"output": args.output, "format": args.format}) + "\n")
+    sys.stdout.write(json.dumps(result) + "\n")
     return 0
 
 

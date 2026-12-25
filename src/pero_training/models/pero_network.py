@@ -6,6 +6,11 @@ environment (typically the pero-ocr one) to write the TorchScript file with that
 
     python -I pero_network.py BUNDLE_DIRECTORY OUTPUT.pt
 
+It writes ``OUTPUT.pt.cpu`` (CPU) and ``OUTPUT.pt``. The latter is scripted on a CUDA device when one is
+available: there the recurrent weights are flattened into cuDNN's buffer layout, and the file keeps
+that layout, so the engine does not repack the weights on every call. Without a GPU, ``OUTPUT.pt`` is
+the CPU file (correct, but slower on GPUs). The last line printed is ``gpu`` or ``cpu``.
+
 It rebuilds the network from ``bundle.json`` and ``model.safetensors`` (read without the safetensors
 package). The network processes the full input width without masking, which is what the native
 :class:`~pero_training.models.ctc.CtcModel` computes for one line that fills its batch; the parity with
@@ -152,13 +157,20 @@ def network_from_bundle(directory: str | Path) -> PeroCtcNetwork:
     return network.eval()
 
 
-def script_bundle(directory: str | Path, output: str | Path) -> None:
-    """Write the TorchScript network of a bundle (needs a torch with TorchScript, i.e. < 2.16)."""
+def script_bundle(directory: str | Path, output: str | Path) -> str:
+    """Write the TorchScript networks of a bundle, ``output`` and ``output.cpu`` (needs a torch with
+    TorchScript, i.e. < 2.16). Returns the device ``output`` was scripted on: ``cuda`` or ``cpu``."""
     jit: Any = torch.jit
     if not hasattr(jit, "script"):
         raise RuntimeError(f"torch {torch.__version__} has no TorchScript (removed in 2.16)")
-    jit.script(network_from_bundle(directory)).save(str(output))
+    network = network_from_bundle(directory)
+    jit.script(network).save(f"{output}.cpu")
+    if not torch.cuda.is_available():
+        Path(output).write_bytes(Path(f"{output}.cpu").read_bytes())
+        return "cpu"
+    jit.script(network.cuda()).save(str(output))  # .cuda() flattens the recurrent weights for cuDNN
+    return "cuda"
 
 
 if __name__ == "__main__":
-    script_bundle(sys.argv[1], sys.argv[2])
+    print(script_bundle(sys.argv[1], sys.argv[2]))
