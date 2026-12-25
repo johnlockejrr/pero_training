@@ -103,13 +103,16 @@ stride 8 (64-128-256-256 channels, 3 rows left of a 48 px line), 4 encoder and 4
 3.2M, decoder 4.5M). It exports to PERO OCR's Transformer engine ([export](export.md)). Larger and
 modern variants, benchmarks and throughput measurements follow in #11 phase B.
 
-**Small datasets.** Trained from scratch on a few thousand lines (the 3,710 training lines of the Brno
-handwriting set), the reference model does not learn to read: the decoder learns to produce fluent text
-of the training transcriptions without looking at the image (CER ≈ 89% on training and validation
-lines). On rendered random strings, where text cannot be memorized, the same model and trainer reach
-1.5% CER on unseen lines after 3,000 steps. Encoder–decoders need much more data than CTC models, or a
-recipe that forces the encoder to align (an auxiliary CTC loss, a backbone initialized from a CTC model,
-pre-training); this is #11 phase B.
+**Small datasets (open question).** Trained from scratch for 12,000 steps on the 3,710 training lines
+of the Brno handwriting set, the reference model did not learn to read: it produced fluent text of the
+training transcriptions largely independent of the image, with CER ≈ 89% on the training lines
+themselves as well as on validation. On rendered random strings, where text cannot be memorized, the
+same model and trainer reach 1.5% CER on unseen lines after 3,000 steps, which shows that the pipeline
+can learn visual recognition. It does not show that too little data is the only cause of the
+handwriting failure; a decoder relying on its language model is a hypothesis. #11 phase B investigates
+it: teacher-forced cross-entropy and greedy training-set CER during training, shuffled images with
+unchanged targets, larger real handwriting data, an optional auxiliary CTC loss on the encoder, and
+initialization from a trained CTC model.
 
 ## Checkpoints
 

@@ -75,7 +75,8 @@ PERO ignores the `pero_training` section. It records:
 - `checkpoint_scripted_on` (see "GPU file" below);
 - the model's `text` settings, used by `evaluate model`;
 - the `cropper` (`curved-arc@1`);
-- the `model_type` (`ctc` or `encoder_decoder`);
+- the `model_type` (`ctc` or `encoder_decoder`), and for encoder–decoders `decoder_max_length` (the
+  model's token limit, used by `evaluate model --preset pero-unbounded`);
 - `page_parser`: the page-parser settings the model needs, by section: `LINE_CROPPER` (see
   [Page cropping in PERO OCR](#page-cropping-in-pero-ocr)) and, for encoder–decoders,
   `OCR: {METHOD: pytorch_ocr-transformer}`, which selects the Transformer engine.
@@ -134,10 +135,14 @@ PERO's engines know nothing of per-line widths, so our network (`PeroEncoderDeco
 them: `encode` finds each line's first and last column with a nonzero value, shifts the line to the
 left edge and runs the native backbone (with its masking), encoder and decoder on that range alone.
 The encoded tensor `[T, N, D + 1]` carries each visual token's validity as its last feature, so
-`decode_step` masks the padding exactly as native inference does. The engine therefore transcribes a
-line exactly as native greedy decoding does (up to float rounding), whatever its batch, padding or
-centring. One consequence: all-black columns at the very start or end of a crop are dropped (they
-carry no text).
+`decode_step` masks the padding exactly as native inference does. A line without any visual token
+(narrower than half the stride, or entirely black) gets only the boundary token, so it ends at once
+with no text, as in native decoding. The engine therefore transcribes a line as native greedy decoding
+does (up to float rounding), whatever its batch, padding or centring, under one condition that the
+unmodified interface imposes: the crop's first and last columns must not be entirely black (zero in
+every channel and row). Such edge columns cannot be told apart from the engine's padding and are
+dropped, which shifts or narrows the line the network sees; an entirely black crop yields no text
+(native inference would read its full width). Real crops practically never have them.
 
 No `max_line_width` is written, so PERO does not split long lines into overlapping parts (its own
 Transformer models use 1,800 px with overlap merging); lines are read whole up to the width cap.
@@ -211,7 +216,7 @@ pero-training evaluate model MODEL DATASET --split test --output eval/ \
 | --- | --- | --- |
 | `native` | whole lines, batch padding masked: as in validation | checkpoints, bundles |
 | `pero-0.8.0` | the engine's input layout (32 px zero padding on both sides, width rounded up to a multiple of 32; CTC: all frames decoded; Transformer: centred in 1,088 px, greedy decoding from the boundary token) and its limits: the width cap of 480 px × `--pero-batch-size` (default: the engine's, 8 for CTC = 3,840 px, 16 for the Transformer = 7,680 px) and, for encoder–decoders, 210 tokens per line | `ocr_engine.json` |
-| `pero-unbounded` | the same layout without the limits (encoder–decoders: `decoder.max_length` tokens, 512 for engines exported elsewhere) | — |
+| `pero-unbounded` | the same layout without the limits (encoder–decoders: the model's `decoder.max_length` tokens, also for engines exported here; 512 for engines exported elsewhere) | — |
 
 Checkpoints and bundles run with any preset; the PERO presets use the model's engine-layout network
 in-process. `ocr_engine.json` runs only with the PERO presets, and only with a torch that still loads
@@ -219,6 +224,13 @@ TorchScript (< 2.16). Supported engines are CTC networks called as `model(x)` an
 networks with `encode` / `adapt` / `decode_step` (told apart by `decode_step`), which covers legacy PERO
 models such as the universal ones. Engines that need a writing-style embedding input (`embed_num` /
 `embed_id`) are rejected.
+
+Transformer engines with `max_line_width` (PERO's own Transformer models set 1,800 px): the real engine
+splits wider lines into overlapping parts and merges their transcriptions. That is not emulated
+(windowed inference is #10), so `pero-0.8.0` refuses such engines rather than give a misleading
+comparison. `pero-unbounded` reads whole lines and records the ignored value as
+`inference.ignored_max_line_width`. For a faithful comparison, run PERO OCR and score its transcripts
+with `evaluate predictions`.
 
 Settings are enforced, not just recorded:
 

@@ -350,7 +350,18 @@ def _evaluate_model(args: argparse.Namespace) -> int:
             if requested.preprocessing.channel_order != "bgr":
                 raise ValueError("PERO OCR engines read BGR; preprocessing.channel_order must be bgr")
             pero = load_engine(args.checkpoint, device, None, max_steps)
-            stored = engine_metadata(args.checkpoint).get("text")
+            metadata = engine_metadata(args.checkpoint)
+            if isinstance(pero, PeroTransformerEngineRecognizer):
+                if pero.max_line_width is not None and preset == "pero-0.8.0":
+                    raise ValueError(
+                        f"the engine splits lines wider than max_line_width = {pero.max_line_width} px into "
+                        "overlapping parts and merges their transcriptions; this is not emulated (windowed "
+                        "inference is #10). Use --preset pero-unbounded to read whole lines, or run PERO OCR "
+                        "and score its transcripts with `evaluate predictions`"
+                    )
+                if preset == "pero-unbounded" and "decoder_max_length" in metadata:
+                    pero.max_steps = int(metadata["decoder_max_length"])  # the exported model's limit
+            stored = metadata.get("text")
             text, normalization_source = (
                 requested.text,
                 "evaluation config (engine without pero_training metadata)",
@@ -443,6 +454,9 @@ def _evaluate_model(args: argparse.Namespace) -> int:
             decoder.max_steps if isinstance(decoder, PeroTransformerEngineRecognizer) else decoder.max_length
         )
         inference.update({"max_output_tokens": limit, "unterminated_lines": decoder.unterminated})
+    if isinstance(pero, PeroTransformerEngineRecognizer) and pero.max_line_width is not None:
+        # pero-unbounded only (pero-0.8.0 refuses it): lines were read whole, not split by the engine's rule.
+        inference["ignored_max_line_width"] = pero.max_line_width
     _write_evaluation(
         args, config, dataset, evaluation, settings, ("excluded", "inference"), {"inference": inference}
     )

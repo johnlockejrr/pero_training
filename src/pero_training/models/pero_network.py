@@ -22,7 +22,7 @@ package):
   ``decode_step`` methods of PERO's Transformer engine. ``encode`` first removes the zero columns the
   engine puts around each line (:func:`content_columns`), then runs the native backbone (with its
   masking), encoder and decoder code on the line alone, so the engine computes what native inference
-  computes for that line.
+  computes for that line, provided the crop's first and last columns are not entirely black.
 
 The parity with the native models is tested (tests/test_export.py). See docs/export.md.
 """
@@ -236,7 +236,12 @@ class PeroEncoderDecoderNetwork(nn.Module):
       the decoder memory with each token's validity (1 or 0) as the last feature.
     * ``adapt(encoded)``: the identity.
     * ``decode_step(encoded, labels)``: ``labels`` ``[N, L]`` (boundary first) → logits ``[N, classes]``
-      of the next token; padding gets ``-inf``.
+      of the next token; padding gets ``-inf``. A line without visual tokens (e.g. narrower than half the
+      stride, or all black) gets only the boundary, so it ends at once with no text, as natively.
+
+    Widths are recovered from the nonzero columns, so all-black columns at the start or end of a crop are
+    removed: the engine's result equals native inference for crops whose first and last columns are not
+    entirely black (zero in every channel and row).
     """
 
     def __init__(self, model: dict[str, Any], classes: int) -> None:
@@ -276,7 +281,12 @@ class PeroEncoderDecoderNetwork(nn.Module):
         logits: torch.Tensor = self.decoder(labels, memory, lengths)[:, -1]
         pad = torch.zeros(logits.shape[1], dtype=torch.bool, device=logits.device)
         pad[self.pad] = True
-        return logits.masked_fill(pad[None, :], float("-inf"))
+        logits = logits.masked_fill(pad[None, :], float("-inf"))
+        # A line without visual tokens has nothing to read: it ends at once, as in native decoding.
+        boundary = torch.zeros(logits.shape[1], dtype=torch.bool, device=logits.device)
+        boundary[self.pad - 1] = True
+        empty = (lengths == 0)[:, None]
+        return torch.where(empty & boundary[None, :], 0.0, logits.masked_fill(empty, float("-inf")))
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         return self.encode(x)

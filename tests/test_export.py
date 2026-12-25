@@ -695,6 +695,67 @@ def test_encoder_decoder_torchscript_export(tmp_path: Path, lines: list[Any], de
         PeroEngineRecognizer.load(tmp_path / "ocr_engine.json")
 
 
+def test_lines_without_visual_tokens_end_at_once() -> None:
+    # Crops narrower than half the stride (4) have no visual token: natively they decode to no text, and
+    # the engine network must end them at once too instead of reading a dummy token.
+    config, tokenizer, model = _seq_model()
+    network = network_from_model(config, model)
+    rng = np.random.default_rng(0)
+    crops = [rng.integers(1, 255, (24, width, 3), dtype=np.uint8) for width in (1, 2, 40)]
+    batch = model_input(LineCollator(24)(_records(crops)), "cpu")
+    native = EncoderDecoderRecognizer(model, tokenizer, max_length=TRANSFORMER_MAX_STEPS)(batch)
+    engine = PeroTransformerEngineRecognizer(network, tokenizer.vocabulary.symbols, 24)(batch)
+    assert [p.text for p in native][:2] == ["", ""]
+    assert [p.text for p in engine] == [p.text for p in native]
+    with torch.no_grad():
+        encoded = network.encode(centred_input(engine_input(batch.images, 24)))
+        boundary = torch.full((3, 1), len(ALPHABET) + 1)
+        logits = network.decode_step(encoded, boundary)
+    assert logits[:2].argmax(dim=1).tolist() == [len(ALPHABET) + 1] * 2
+    assert torch.isinf(logits[:2]).sum() == 2 * (logits.shape[1] - 1)  # only the boundary is possible
+
+
+@needs_jit
+def test_engine_evaluation_limits(tmp_path: Path) -> None:
+    config, tokenizer, model = _seq_model("model.decoder.max_length=7")
+    export_pero_engine(tmp_path / "engine", config, tokenizer, model)
+    writer = ShardedLmdbWriter(tmp_path / "data", "png")
+    write_units(rendered_units(4, height=24, seed=1, split="test"), writer)
+    writer.close({})
+
+    def evaluate(engine: Path, output: str, preset: str) -> int:
+        command = [
+            "evaluate",
+            "model",
+            str(engine),
+            str(tmp_path / "data"),
+            "--output",
+            str(tmp_path / output),
+        ]
+        command += ["--device", "cpu", "--workers", "0", "--preset", preset, "-o", "evaluation.examples=0"]
+        return main(command)
+
+    def inference(output: str) -> dict[str, Any]:
+        return dict(json.loads((tmp_path / output / "metrics.json").read_text())["inference"])
+
+    engine = tmp_path / "engine/ocr_engine.json"
+    assert json.loads(engine.read_text())["pero_training"]["decoder_max_length"] == 7
+    # pero-unbounded keeps the exported model's own token limit; pero-0.8.0 the engine's.
+    assert evaluate(engine, "unbounded", "pero-unbounded") == 0
+    assert inference("unbounded")["max_output_tokens"] == 7
+    assert evaluate(engine, "engine", "pero-0.8.0") == 0
+    assert inference("engine")["max_output_tokens"] == TRANSFORMER_MAX_STEPS
+    assert "ignored_max_line_width" not in inference("engine")
+    # An engine that splits long lines (max_line_width, legacy PERO Transformer engines) is refused by
+    # pero-0.8.0, whose comparison would be misleading; pero-unbounded reads whole lines and says so.
+    data = json.loads(engine.read_text())
+    split = tmp_path / "engine/split.json"
+    split.write_text(json.dumps({**data, "max_line_width": 1800}))
+    assert evaluate(split, "refused", "pero-0.8.0") == 2 and not (tmp_path / "refused").exists()
+    assert evaluate(split, "whole", "pero-unbounded") == 0
+    assert inference("whole")["ignored_max_line_width"] == 1800
+
+
 @pytest.mark.skipif(not PERO_PYTHON, reason="set PERO_OCR_PYTHON to the Python of a pero-ocr 0.8.0 install")
 @pytest.mark.parametrize("device", ["cpu", "cuda"])
 def test_freshly_trained_encoder_decoder_runs_in_unmodified_pero_ocr(tmp_path: Path, device: str) -> None:
@@ -756,3 +817,9 @@ def test_freshly_trained_encoder_decoder_runs_in_unmodified_pero_ocr(tmp_path: P
             reference = model.decode(memory, tokens)[0, : len(text)].numpy()
         assert logits.shape == reference.shape
         assert np.allclose(logits[:, :-1], reference[:, :-1], atol=1e-4)
+    # Lines without visual tokens (narrower than half the stride) end at once in the engine too.
+    narrow = [crops[0][:, :2].copy(), crops[1][:, :1].copy()]
+    narrow_batch = model_input(LineCollator(24)(_records(narrow)), "cpu")
+    assert [p.text for p in recognizer(narrow_batch)] == ["", ""]
+    pero_narrow = _run_engine(engine, narrow, tmp_path / "narrow.npz", False, device, transformer=True)
+    assert pero_narrow["transcripts"] == ["", ""]

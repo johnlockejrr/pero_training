@@ -219,6 +219,11 @@ def export_pero_engine(
                     "text": config.text.model_dump(mode="json"),
                     "cropper": config.crop.cropper,
                     "model_type": config.model.type,
+                    **(
+                        {"decoder_max_length": config.model.decoder.max_length}
+                        if config.model.decoder is not None
+                        else {}
+                    ),
                     "page_parser": page_parser_settings(config),
                 },
             },
@@ -304,7 +309,12 @@ def load_engine(
     if hasattr(network, "decode_step"):
         if not config.get("exported"):
             raise CheckpointError(f"{engine}: a Transformer engine must be exported (TorchScript)")
-        return PeroTransformerEngineRecognizer(network, characters, height, device, max_width, max_steps)
+        recognizer = PeroTransformerEngineRecognizer(
+            network, characters, height, device, max_width, max_steps
+        )
+        width = config.get("max_line_width")
+        recognizer.max_line_width = int(width) if width is not None else None
+        return recognizer
     return PeroEngineRecognizer(network, characters, height, device, max_width)
 
 
@@ -395,6 +405,9 @@ class PeroTransformerEngineRecognizer:
         self.device = torch.device(device)
         self.max_width = max_width
         self.max_steps = max_steps
+        #: The engine's ``max_line_width`` (legacy engines): wider lines are split into overlapping parts
+        #: by the engine, which this recognizer does not emulate; it always reads whole lines.
+        self.max_line_width: int | None = None
         self.truncated = 0
         self.unterminated = 0
 
