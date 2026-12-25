@@ -176,12 +176,13 @@ class PeroEngineRecognizer:
         device = torch.device(device)
         if device.type == "cpu" and Path(f"{checkpoint}.cpu").exists():
             checkpoint = Path(f"{checkpoint}.cpu")
-        if not hasattr(torch.jit, "load"):
+        jit: Any = torch.jit  # untyped in torch < 2.16, absent from 2.16
+        if not hasattr(jit, "load"):
             raise CheckpointError(
                 f"torch {torch.__version__} cannot load TorchScript engines (removed in 2.16); "
                 "run PERO OCR and score its transcripts with `evaluate predictions`"
             )
-        network = torch.jit.load(str(checkpoint), map_location=device).eval()  # type: ignore[no-untyped-call]
+        network = jit.load(str(checkpoint), map_location=device).eval()
         return cls(network, config["characters"], int(config["line_px_height"]), device)
 
     def logits(self, batch: LineBatch) -> torch.Tensor:
