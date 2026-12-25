@@ -20,7 +20,10 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any
 
+import torch
+
 from pero_training.config import TextConfig
+from pero_training.contracts import TargetBatch
 from pero_training.text.normalization import NormalizationPolicy, NormalizedText
 from pero_training.text.vocabulary import Vocabulary, VocabularyError, describe_symbol
 
@@ -91,9 +94,9 @@ class CharTokenizer:
         unknown_symbol: str = "\ufffd",
     ) -> None:
         self.vocabulary = vocabulary
-        self.layout = TokenLayout.for_kind(layout, len(vocabulary))
-        self.normalization = normalization
-        self.unknown = unknown
+        self.layout = TokenLayout.for_kind(LayoutKind(layout), len(vocabulary))
+        self.normalization = normalization = NormalizationPolicy(normalization)  # also accepts strings
+        self.unknown = unknown = UnknownPolicy(unknown)
         self.unknown_symbol = unknown_symbol
         self._unknown_id: int | None = None
         if unknown is UnknownPolicy.REPLACE:
@@ -127,6 +130,16 @@ class CharTokenizer:
             ids.append(token)
             spans.append(normalized.to_raw_span(position, position + 1))
         return Encoding(tuple(ids), tuple(spans), normalized)
+
+    def targets(self, texts: Sequence[str]) -> TargetBatch:
+        """Padded target IDs of raw ``texts`` (text tokens only; layouts that need BOS/EOS add them in
+        the model family)."""
+        encoded = [self.encode(text).ids for text in texts]
+        lengths = torch.tensor([len(ids) for ids in encoded], dtype=torch.int64)
+        ids = torch.full((len(encoded), max([1, *lengths.tolist()])), self.layout.pad, dtype=torch.int64)
+        for row, tokens in enumerate(encoded):
+            ids[row, : len(tokens)] = torch.tensor(tokens, dtype=torch.int64)
+        return TargetBatch(ids, lengths, self.layout.pad)
 
     def unknown_symbols(self, raw: str) -> set[str]:
         """Normalized symbols of ``raw`` that are not in the vocabulary (for data reports)."""

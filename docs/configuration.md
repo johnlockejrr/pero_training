@@ -33,8 +33,9 @@ artifacts.
 | `crop` | Line cropping from page images during data preparation; see [data preparation](data-preparation.md). |
 | `augmentation` | Training-time augmentation (`preset`, `geometry`, `pixel`); see [augmentation](augmentation.md). |
 | `evaluation` | OCR evaluation (`relaxed` scores, number of `examples`); see [evaluation](evaluation.md). |
+| `model` | Recognition model (`backbone`, `encoder`, `output_kernel`); see [models](models.md). |
 
-Further sections (data, model, training, export) are added with the features that use them.
+Further sections (data, training, export) are added with the features that use them.
 
 ## Preprocessing contract
 

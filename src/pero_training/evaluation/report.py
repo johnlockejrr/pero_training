@@ -143,7 +143,8 @@ def read_predictions(path: str | Path) -> dict[str, Prediction]:
 
 def compare(first: dict[str, Any], second: dict[str, Any], variant: str = "diplomatic") -> dict[str, Any]:
     """Differences ``second - first`` of the overall and per-source metrics of two ``metrics.json``
-    summaries; ``comparable`` is false unless both evaluated the same lines with the same normalization."""
+    summaries; ``comparable`` is false unless both evaluated the same, non-empty set of lines with the same
+    normalization."""
 
     def numbers(summary: dict[str, Any]) -> tuple[dict[str, Any], dict[str, dict[str, Any]]]:
         metrics = summary["metrics"].get(variant)
@@ -166,7 +167,9 @@ def compare(first: dict[str, Any], second: dict[str, Any], variant: str = "diplo
     same_lines = first.get("fingerprint") == second.get("fingerprint") and first.get("fingerprint")
     return {
         "variant": variant,
-        "comparable": bool(same_lines) and first.get("normalization") == second.get("normalization"),
+        "comparable": bool(same_lines)
+        and first.get("normalization") == second.get("normalization")
+        and min(first.get("evaluated", 0), second.get("evaluated", 0)) > 0,
         "fingerprints": [first.get("fingerprint"), second.get("fingerprint")],
         "overall": row(a_overall, b_overall),
         "sources": sources,

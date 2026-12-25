@@ -251,6 +251,8 @@ def test_predictions_file_evaluation_and_comparison(dataset: LineDataset, tmp_pa
     assert good_metrics["metrics"]["diplomatic"]["overall"]["cer"] == 0.0
     result = compare(good_metrics, json.loads((output / "worse" / "metrics.json").read_text()))
     assert result["comparable"] and result["overall"]["cer"]["difference"] > 0
+    empty = {**good_metrics, "evaluated": 0}
+    assert not compare(empty, empty)["comparable"]
     assert set(result["sources"]) == {"a", "b"}
     assert main(["evaluate", "compare", str(output / "good"), str(output / "worse")]) == 0
 

@@ -90,6 +90,9 @@ orchestration.)
 # Score precomputed predictions: JSONL objects {"line_id": ..., "text": ..., "confidence": ...}
 pero-training evaluate predictions DATASET predictions.jsonl --output runs/eval-a --split test \
     [-c config.yaml] [-o evaluation.relaxed=true]
+# Evaluate a model checkpoint (model, preprocessing and normalization come from the checkpoint)
+pero-training evaluate model model.pt DATASET --output runs/eval-m --split test [--precision bf16] \
+    [--device cuda] [--max-pixels 2000000] [--workers 2]
 # Compare two evaluations (second − first); exit code 1 unless they used the same lines and normalization
 pero-training evaluate compare runs/eval-a runs/eval-b [--variant relaxed]
 ```
@@ -98,6 +101,9 @@ A line without a prediction is scored as an empty prediction, never as exact (ev
 reference), and counted in `missing_predictions`; predictions of other lines are counted in
 `unused_predictions`. Duplicate line IDs, non-string texts and invalid confidences are errors that name
 the file line. Unknown `--split` names and an empty selection are errors.
+
+`evaluate model` fails when no selected line fits the batch limits (`--max-pixels`); an evaluation of no
+lines is never comparable. (Under DDP a rank may evaluate no lines; only the gathered total matters.)
 
 Two evaluations are comparable when their `fingerprint`s (a hash of the evaluated line IDs together
 with their raw references, so a dataset prepared again with corrected transcriptions is not comparable)
