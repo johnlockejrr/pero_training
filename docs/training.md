@@ -44,6 +44,9 @@ training:
   therefore unique across datasets, and validation reports metrics per qualified source. Because of the
   qualification, the fingerprint of a validation differs from that of `evaluate model` on the bare
   dataset (the metrics do not).
+- **Crop geometry**: the run's `crop` section is stored with the model and defines inference cropping
+  (see [export](export.md)), so every dataset that records crop settings must match it (margins aside);
+  a mismatch is an error.
 - **Splits** are chosen per dataset: `train_splits` (default `[train]`) and `validation_splits`
   (default none). Unknown split names are errors; a line selected for both is an error.
 - **Weights**: a training sample comes from dataset `d` with probability `weight[d] / Σ weight`,

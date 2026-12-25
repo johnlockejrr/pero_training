@@ -298,18 +298,31 @@ def _evaluate_model(args: argparse.Namespace) -> int:
     from pero_training.augment.preview import load_font
     from pero_training.data.batching import BatchLimits
     from pero_training.data.lmdb import LineDataset
-    from pero_training.evaluation import EvaluationSettings, evaluate_recognizer
-    from pero_training.models import CtcRecognizer, load_checkpoint
+    from pero_training.evaluation import EvaluationSettings, Recognizer, evaluate_recognizer
+    from pero_training.models import CtcRecognizer
+    from pero_training.models.bundle import load_model
     from pero_training.models.checkpoint import CheckpointError
+    from pero_training.models.pero import PeroEngineRecognizer
     from pero_training.text.normalization import NormalizationPolicy
 
     device = torch.device(args.device or ("cuda" if torch.cuda.is_available() else "cpu"))
+    dtype = {"fp32": None, "bf16": torch.bfloat16, "fp16": torch.float16}[args.precision]
+    recognizer: Recognizer
     try:
-        loaded = load_checkpoint(args.checkpoint, device)
-        # Model, preprocessing and text handling come from the checkpoint; evaluation options from -c/-o.
-        config = loaded.config.model_copy(
-            update={"evaluation": load_config(args.config, args.override).evaluation}
-        )
+        requested = load_config(args.config, args.override)
+        if args.checkpoint.endswith(".json"):  # an exported PERO OCR engine, run like the engine
+            engine = PeroEngineRecognizer(args.checkpoint, device)
+            config = requested.model_copy(
+                update={
+                    "preprocessing": requested.preprocessing.model_copy(update={"line_height": engine.height})
+                }
+            )
+            recognizer = engine
+        else:
+            loaded = load_model(args.checkpoint, device)
+            # Model, preprocessing and text handling come from the model; evaluation options from -c/-o.
+            config = loaded.config.model_copy(update={"evaluation": requested.evaluation})
+            recognizer = CtcRecognizer(loaded.model, loaded.tokenizer, dtype)
         if args.font and config.evaluation.examples:
             load_font(12, args.font)
         dataset = LineDataset(args.dataset)
@@ -319,8 +332,6 @@ def _evaluate_model(args: argparse.Namespace) -> int:
         return 2
     variants = ("diplomatic", "relaxed") if config.evaluation.relaxed else ("diplomatic",)
     settings = EvaluationSettings(NormalizationPolicy(config.text.normalization), variants)
-    dtype = {"fp32": None, "bf16": torch.bfloat16, "fp16": torch.float16}[args.precision]
-    recognizer = CtcRecognizer(loaded.model, loaded.tokenizer, dtype)
     limits = BatchLimits(line_height=config.preprocessing.line_height, max_pixels=args.max_pixels)
     evaluation = evaluate_recognizer(
         dataset,
@@ -499,6 +510,26 @@ def _add_train_command(commands: argparse._SubParsersAction[argparse.ArgumentPar
     train.set_defaults(handler=_train)
 
 
+def _model_export(args: argparse.Namespace) -> int:
+    from pero_training.models.bundle import load_model, save_bundle
+    from pero_training.models.checkpoint import CheckpointError
+    from pero_training.models.pero import ExportError, export_pero_engine
+
+    try:
+        loaded = load_model(args.checkpoint)
+        state = (loaded.training or {}).get("state", {})
+        info = {"source": str(Path(args.checkpoint).resolve()), "step": state.get("step")}
+        if args.format == "bundle":
+            save_bundle(args.output, loaded.config, loaded.tokenizer, loaded.model, info)
+        else:
+            export_pero_engine(args.output, loaded.config, loaded.tokenizer, loaded.model, info)
+    except (OSError, CheckpointError, ExportError) as error:
+        sys.stderr.write(f"error: {error}\n")
+        return 2
+    sys.stdout.write(json.dumps({"output": args.output, "format": args.format}) + "\n")
+    return 0
+
+
 def _add_model_commands(commands: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
     model = commands.add_parser("model", help="model checkpoints")
     model_commands = model.add_subparsers(dest="model_command", required=True, metavar="COMMAND")
@@ -513,6 +544,18 @@ def _add_model_commands(commands: argparse._SubParsersAction[argparse.ArgumentPa
         "-o", "--override", action="append", default=[], metavar="KEY=VALUE", help="override a config value"
     )
     legacy.set_defaults(handler=_model_import_legacy)
+    export = model_commands.add_parser(
+        "export", help="export a checkpoint as an inference bundle or a PERO OCR engine (docs/export.md)"
+    )
+    export.add_argument("checkpoint", help="model checkpoint (.pt) or inference bundle (directory)")
+    export.add_argument("--output", required=True, help="output directory")
+    export.add_argument(
+        "--format",
+        choices=["bundle", "pero-ocr"],
+        default="bundle",
+        help="bundle: native inference bundle; pero-ocr: ocr_engine.json + TorchScript (and the bundle)",
+    )
+    export.set_defaults(handler=_model_export)
 
 
 def _add_evaluate_commands(commands: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
@@ -531,8 +574,12 @@ def _add_evaluate_commands(commands: argparse._SubParsersAction[argparse.Argumen
     )
     predictions.add_argument("--font", help="TrueType font for examples.png")
     predictions.set_defaults(handler=_evaluate_predictions)
-    model = evaluate_commands.add_parser("model", help="evaluate a model checkpoint on a dataset")
-    model.add_argument("checkpoint", help="model checkpoint (.pt)")
+    model = evaluate_commands.add_parser("model", help="evaluate a model on a dataset")
+    model.add_argument(
+        "checkpoint",
+        help="model checkpoint (.pt), inference bundle (directory) or exported PERO OCR engine "
+        "(ocr_engine.json, run like the engine; uses -c/-o for text normalization)",
+    )
     model.add_argument("dataset", help="LMDB dataset with the references")
     model.add_argument("--output", required=True, help="directory for metrics.json, lines.jsonl, ...")
     model.add_argument("--split", action="append", default=[], help="evaluate only these splits")

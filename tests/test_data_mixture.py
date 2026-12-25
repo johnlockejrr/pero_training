@@ -147,6 +147,20 @@ def test_run_data_errors(two: DatasetMixture, tmp_path: Path) -> None:
     )
 
 
+def test_crop_settings_must_describe_the_datasets(tmp_path: Path) -> None:
+    from pero_training.config import CropConfig
+
+    crop = CropConfig(margin_vertical=0.25).model_dump(mode="json")  # margins do not matter
+    writer = ShardedLmdbWriter(tmp_path / "cropped", "png", settings={"crop": crop})
+    write_units(synthetic_units(pages=3, sources=("a",)), writer)
+    writer.close({})
+    mixture = DatasetMixture({"cropped": LineDataset(tmp_path / "cropped")})
+    datasets = f"data.datasets=[{{name: cropped, path: {tmp_path / 'cropped'}}}]"
+    select_run_data(load_config(None, [datasets]), mixture)
+    with pytest.raises(ValueError, match=r"vertical_scale 1\.15 vs 1\.3"):
+        select_run_data(load_config(None, [datasets, "crop.vertical_scale=1.3"]), mixture)
+
+
 def test_source_weights_within_a_dataset(two: DatasetMixture, tmp_path: Path) -> None:
     from pero_training.training.data import sampling_groups
 
