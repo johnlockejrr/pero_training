@@ -1,8 +1,8 @@
 """Sequence encoders: :class:`VisualSequence` → :class:`VisualSequence` with the same token positions.
 
-Recurrent layers run on packed sequences, so each sample is processed over its own context length:
-padding never reaches the backward direction, and a line's encoding does not depend on the other lines
-of its batch (given equal backbone features).
+Each sample is processed over its own context length, so a line's encoding does not depend on the other
+lines of its batch (given equal backbone features): recurrent layers run on packed sequences (padding
+never reaches the backward direction), and self-attention never attends to padding.
 """
 
 from __future__ import annotations
@@ -11,8 +11,9 @@ import torch
 from torch import nn
 from torch.nn.utils.rnn import pack_padded_sequence, pad_packed_sequence
 
-from pero_training.config import EncoderConfig
+from pero_training.config import EncoderConfig, TransformerEncoderConfig
 from pero_training.contracts import VisualSequence
+from pero_training.models.attention import TransformerEncoder
 
 
 def _run(rnn: nn.LSTM | nn.GRU, features: torch.Tensor, lengths: torch.Tensor) -> torch.Tensor:
@@ -101,7 +102,29 @@ class IdentityEncoder(nn.Module):
         return sequence
 
 
-def build_encoder(config: EncoderConfig, input_size: int) -> MultiscaleRecurrent | IdentityEncoder:
+class TransformerSequenceEncoder(nn.Module):
+    """Self-attention over each sample's context tokens (:class:`~pero_training.models.attention.
+    TransformerEncoder`); outputs beyond the context lengths are set to zero."""
+
+    def __init__(self, config: TransformerEncoderConfig, input_size: int) -> None:
+        super().__init__()
+        self.core = TransformerEncoder(
+            input_size, config.dim, config.heads, config.layers, config.ff, config.dropout
+        )
+        self.output_size = config.dim
+
+    def forward(self, sequence: VisualSequence) -> VisualSequence:
+        features = self.core(sequence.features, sequence.lengths)
+        features = features.masked_fill(sequence.padding_mask()[..., None], 0.0)
+        return VisualSequence(features, sequence.lengths, sequence.stride, sequence.offset)
+
+
+SequenceEncoder = MultiscaleRecurrent | IdentityEncoder | TransformerSequenceEncoder
+
+
+def build_encoder(config: EncoderConfig | TransformerEncoderConfig, input_size: int) -> SequenceEncoder:
+    if isinstance(config, TransformerEncoderConfig):
+        return TransformerSequenceEncoder(config, input_size)
     if config.type == "none":
         return IdentityEncoder(input_size)
     return MultiscaleRecurrent(config, input_size)

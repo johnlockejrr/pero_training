@@ -24,14 +24,27 @@ from pero_training.config import Config, load_config
 from pero_training.data.batching import LineCollator
 from pero_training.data.lmdb import LineDataset, ShardedLmdbWriter, write_units
 from pero_training.evaluation import EvaluationSettings, Prediction, evaluate_predictions
-from pero_training.models import build_ctc_model, greedy_decode, save_checkpoint
+from pero_training.models import (
+    EncoderDecoderModel,
+    EncoderDecoderRecognizer,
+    build_ctc_model,
+    build_model,
+    greedy_decode,
+    save_checkpoint,
+)
 from pero_training.models.bundle import load_bundle, load_model, save_bundle
 from pero_training.models.checkpoint import CheckpointError
 from pero_training.models.pero import (
+    TRANSFORMER_BATCH_SIZE,
+    TRANSFORMER_MAX_STEPS,
+    TRANSFORMER_MIN_WIDTH,
     ExportError,
     PeroEngineRecognizer,
+    PeroTransformerEngineRecognizer,
+    centred_input,
     engine_input,
     export_pero_engine,
+    load_engine,
     max_input_width,
     network_from_model,
     pero_compatibility,
@@ -396,7 +409,7 @@ RUNNER = Path(__file__).parent / "pero_engine" / "run_engine.py"
 
 
 def _run_engine(
-    engine: Path, crops: list[np.ndarray], output: Path, single: bool, device: str
+    engine: Path, crops: list[np.ndarray], output: Path, single: bool, device: str, transformer: bool = False
 ) -> dict[str, Any]:
     np.savez(output.with_suffix(".in.npz"), **{f"line_{n}": crop for n, crop in enumerate(crops)})
     command = [
@@ -408,6 +421,7 @@ def _run_engine(
         str(output),
     ]
     command += ["--device", device, "--no-tf32", *(["--single"] if single else [])]
+    command += ["--transformer"] if transformer else []
     run = subprocess.run(command, check=True, capture_output=True, text=True)
     result = np.load(output)
     data = json.loads(str(result["transcripts"]))
@@ -569,3 +583,176 @@ def test_crops_resemble_pero_page_crops(tmp_path: Path, radius: float | None) ->
         rows = np.arange(48)
         centre = [(rows * p).sum() / p.sum() for p in (profile_ours, profile_theirs)]
         assert abs(centre[0] - centre[1]) < 0.5, centre
+
+
+# Encoder–decoder models and the Transformer engine ------------------------------------------------------
+
+SEQ = [
+    "model.type=encoder_decoder",
+    "model.encoder={type: transformer, dim: 32, heads: 4, layers: 2, ff: 64}",
+    "model.decoder={dim: 32, heads: 4, layers: 2, ff: 64}",
+]
+
+
+def _seq_model(*overrides: str) -> tuple[Config, CharTokenizer, EncoderDecoderModel]:
+    torch.manual_seed(0)
+    config = load_config(None, [*TINY, *SEQ, *overrides])
+    vocabulary = Vocabulary(sorted(set(ALPHABET + " ")))
+    tokenizer = CharTokenizer(
+        vocabulary, LayoutKind.AUTOREGRESSIVE, NormalizationPolicy(config.text.normalization)
+    )
+    model = build_model(config.model, tokenizer).eval()
+    assert isinstance(model, EncoderDecoderModel)
+    with torch.no_grad():  # nontrivial batch-norm statistics
+        for module in model.modules():
+            if isinstance(module, torch.nn.BatchNorm2d):
+                module.running_mean.uniform_(-0.2, 0.2)
+                module.running_var.uniform_(0.5, 1.5)
+    return config, tokenizer, model
+
+
+def _crops(batch: Any) -> list[np.ndarray]:
+    """uint8 BGR crops ``[H, W, 3]`` of the samples of a float batch."""
+    return [
+        (batch.images[i, :, :, : p.context_width] * 255).round().byte().permute(1, 2, 0).numpy()
+        for i, p in enumerate(batch.placements)
+    ]
+
+
+@pytest.mark.parametrize("encoder", ["transformer", "none"])
+@pytest.mark.parametrize("device", ["cpu", "cuda"])
+def test_pero_encoder_decoder_network_equals_the_native_model(
+    tmp_path: Path, lines: list[Any], device: str, encoder: str
+) -> None:
+    if device == "cuda" and not torch.cuda.is_available():
+        pytest.skip("needs a CUDA GPU")
+    config, tokenizer, model = _seq_model(*(["model.encoder={type: none}"] if encoder == "none" else []))
+    save_bundle(tmp_path, config, tokenizer, model)
+    network = network_from_bundle(tmp_path).to(device)
+    native = model.to(device)
+    batch = model_input(LineCollator(24)(lines), device)
+    widths = batch.context_widths().to(device)
+    # The engine's input: lines 32 px from the left, centred in 1088 px when narrower.
+    x = centred_input(engine_input(batch.images, 24))
+    assert x.shape[3] == TRANSFORMER_MIN_WIDTH
+    prefix = torch.tensor([[len(ALPHABET) + 1, 0, 3, 5]], device=device).repeat(len(lines), 1)
+    tolerance = 1e-5 if device == "cpu" else 1e-3
+    with torch.no_grad():
+        encoded = network.adapt(network.encode(x))
+        memory = native.encode(batch.images, widths)
+        for length in (1, 2, 4):
+            exported = network.decode_step(encoded, prefix[:, :length])
+            reference = native.decode(memory, prefix[:, :length])[:, -1]
+            assert torch.isinf(exported[:, -1]).all()  # padding is never produced
+            assert torch.allclose(exported[:, :-1], reference[:, :-1], atol=tolerance)
+    # Greedy transcripts as the engine decodes them (up to 210 tokens) equal native greedy decoding.
+    ours = PeroTransformerEngineRecognizer(network, tokenizer.vocabulary.symbols, 24, device)(batch)
+    expected = EncoderDecoderRecognizer(native, tokenizer, max_length=TRANSFORMER_MAX_STEPS)(batch)
+    assert [p.text for p in ours] == [p.text for p in expected]
+
+
+def test_encoder_decoder_compatibility() -> None:
+    assert pero_compatibility(_seq_model()[0]) == []
+    recurrent = load_config(None, [*TINY, "model.type=encoder_decoder"])  # a recurrent encoder
+    assert "supports transformer and none" in " ".join(pero_compatibility(recurrent))
+    ctc = load_config(None, [*TINY, "model.encoder={type: transformer, dim: 32, heads: 4}"])
+    assert "CTC export supports multiscale_rnn and none" in " ".join(pero_compatibility(ctc))
+
+
+def test_transformer_presets_apply_the_engine_limits() -> None:
+    config, tokenizer, model = _seq_model()
+    network = network_from_model(config, model)
+    symbols = tokenizer.vocabulary.symbols
+    cap = max_input_width(TRANSFORMER_BATCH_SIZE)  # 7680 px for the Transformer engine's batch size 16
+    batch = _wide_batch(cap)
+    capped = PeroTransformerEngineRecognizer(network, symbols, 24, max_width=cap, max_steps=3)
+    predictions = capped(batch)
+    assert capped.truncated == 1 and all(len(p.text) <= 3 for p in predictions)
+    assert capped.unterminated == sum(len(p.text) == 3 for p in predictions)
+    unbounded = PeroTransformerEngineRecognizer(network, symbols, 24, max_steps=500)
+    unbounded(batch)
+    assert unbounded.truncated == 0
+
+
+@needs_jit
+@pytest.mark.parametrize("device", ["cpu", "cuda"])
+def test_encoder_decoder_torchscript_export(tmp_path: Path, lines: list[Any], device: str) -> None:
+    if device == "cuda" and not torch.cuda.is_available():
+        pytest.skip("needs a CUDA GPU")
+    config, tokenizer, model = _seq_model()
+    export_pero_engine(tmp_path, config, tokenizer, model)
+    engine = json.loads((tmp_path / "ocr_engine.json").read_text())
+    assert engine["exported"] is True and engine["characters"] == list(tokenizer.vocabulary.symbols)
+    meta = engine["pero_training"]
+    assert meta["model_type"] == "encoder_decoder"
+    assert meta["page_parser"]["OCR"] == {"METHOD": "pytorch_ocr-transformer"}
+    recognizer = load_engine(tmp_path / "ocr_engine.json", device)
+    assert isinstance(recognizer, PeroTransformerEngineRecognizer)
+    batch = model_input(LineCollator(24)(lines), device)
+    expected = EncoderDecoderRecognizer(model.to(device), tokenizer, max_length=TRANSFORMER_MAX_STEPS)(batch)
+    assert [p.text for p in recognizer(batch)] == [p.text for p in expected]
+    with pytest.raises(CheckpointError, match="not a CTC engine"):
+        PeroEngineRecognizer.load(tmp_path / "ocr_engine.json")
+
+
+@pytest.mark.skipif(not PERO_PYTHON, reason="set PERO_OCR_PYTHON to the Python of a pero-ocr 0.8.0 install")
+@pytest.mark.parametrize("device", ["cpu", "cuda"])
+def test_freshly_trained_encoder_decoder_runs_in_unmodified_pero_ocr(tmp_path: Path, device: str) -> None:
+    if device == "cuda" and not _pero_has_cuda():
+        pytest.skip("needs a CUDA GPU and a pero-ocr environment with CUDA torch")
+    writer = ShardedLmdbWriter(tmp_path / "data", "png")
+    write_units(
+        rendered_units(32, height=24, seed=0, split="train", name="tr")
+        + rendered_units(8, height=24, seed=9, split="val", name="va"),
+        writer,
+    )
+    writer.close({})
+    (tmp_path / "vocab.json").write_text(json.dumps(sorted(set(ALPHABET + " "))))
+    config = load_config(
+        None,
+        [
+            *TINY,
+            *SEQ,
+            f"data.datasets=[{{name: d, path: {tmp_path / 'data'}, validation_splits: [val]}}]",
+            f"training.vocabulary={tmp_path / 'vocab.json'}",
+            "data.max_samples=8",
+            "data.pool_size=8",
+            "data.workers=0",
+            "training.accelerator=cpu",
+            "training.steps=60",
+            "training.eval_every=60",
+            "training.schedule.warmup_steps=5",
+            "training.optimizer.lr=0.003",
+            "evaluation.examples=0",
+        ],
+    )
+    Trainer(config, tmp_path / "run", Fabric(accelerator="cpu", devices=1)).fit()
+    export = ["model", "export", str(tmp_path / "run/checkpoints/latest.pt"), "--format", "pero-ocr"]
+    assert main([*export, "--output", str(tmp_path / "engine"), "--python", str(PERO_PYTHON)]) == 0
+    engine = tmp_path / "engine/ocr_engine.json"
+    dataset = LineDataset(tmp_path / "data")
+    val = [i for i in range(len(dataset)) if dataset.metadata(i)["split"] == "val"]
+    batch = model_input(LineCollator(24)([dataset[i] for i in val]), "cpu")
+    crops = _crops(batch)
+    loaded = load_model(tmp_path / "engine")  # the bundle written next to the engine
+    model = loaded.model.eval()
+    assert isinstance(model, EncoderDecoderModel)
+    recognizer = EncoderDecoderRecognizer(model, loaded.tokenizer, max_length=TRANSFORMER_MAX_STEPS)
+    native = [p.text for p in recognizer(batch)]
+    assert any(native)  # the model reads something
+    # Line by line and batched as the engine does it: the engine's transcripts equal native inference.
+    single = _run_engine(engine, crops, tmp_path / "single.npz", True, device, transformer=True)
+    batched = _run_engine(engine, crops, tmp_path / "batched.npz", False, device, transformer=True)
+    assert single["version"] == "0.8.0"
+    assert single["transcripts"] == native and batched["transcripts"] == native
+    # The engine's logits for the produced tokens equal the native decoder's.
+    boundary = len(loaded.tokenizer.vocabulary)
+    for number, (text, logits) in enumerate(zip(native, single["logits"], strict=True)):
+        tokens = torch.tensor([[boundary, *loaded.tokenizer.encode(text).ids]])
+        with torch.no_grad():
+            memory = model.encode(
+                batch.images[number : number + 1], batch.context_widths()[number : number + 1]
+            )
+            reference = model.decode(memory, tokens)[0, : len(text)].numpy()
+        assert logits.shape == reference.shape
+        assert np.allclose(logits[:, :-1], reference[:, :-1], atol=1e-4)

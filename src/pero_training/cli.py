@@ -308,18 +308,21 @@ def _evaluate_model(args: argparse.Namespace) -> int:
     import torch
 
     from pero_training.augment.preview import load_font
-    from pero_training.config import TextConfig
+    from pero_training.config import DecoderConfig, TextConfig
     from pero_training.data.batching import BatchLimits
     from pero_training.data.lmdb import LineDataset
     from pero_training.evaluation import EvaluationSettings, Recognizer, evaluate_recognizer
-    from pero_training.models import CtcRecognizer
+    from pero_training.models import EncoderDecoderRecognizer, build_recognizer
     from pero_training.models.bundle import load_model
     from pero_training.models.checkpoint import CheckpointError
     from pero_training.models.pero import (
-        DEFAULT_BATCH_SIZE,
+        TRANSFORMER_MAX_STEPS,
         ExportError,
         PeroEngineRecognizer,
+        PeroTransformerEngineRecognizer,
+        engine_batch_size,
         engine_metadata,
+        load_engine,
         max_input_width,
         network_from_model,
     )
@@ -329,7 +332,8 @@ def _evaluate_model(args: argparse.Namespace) -> int:
     engine_file = args.checkpoint.endswith(".json")
     preset = args.preset or ("pero-0.8.0" if engine_file else "native")
     recognizer: Recognizer
-    pero: PeroEngineRecognizer | None = None
+    pero: PeroEngineRecognizer | PeroTransformerEngineRecognizer | None = None
+    native_decoder: EncoderDecoderRecognizer | None = None
     try:
         if engine_file and preset == "native":
             raise ValueError("an exported PERO engine runs only with a pero-* preset")
@@ -339,14 +343,13 @@ def _evaluate_model(args: argparse.Namespace) -> int:
             )
         if args.pero_batch_size is not None and preset != "pero-0.8.0":
             raise ValueError("--pero-batch-size applies only to the pero-0.8.0 preset")
-        max_width = (
-            max_input_width(args.pero_batch_size or DEFAULT_BATCH_SIZE) if preset == "pero-0.8.0" else None
-        )
+        # Transformer engines: the engine's 210 tokens per line, or (pero-unbounded) the model's limit.
+        max_steps = TRANSFORMER_MAX_STEPS if preset == "pero-0.8.0" else DecoderConfig().max_length
         requested = load_config(args.config, args.override)
         if engine_file:  # an exported PERO OCR engine, run like the engine
             if requested.preprocessing.channel_order != "bgr":
                 raise ValueError("PERO OCR engines read BGR; preprocessing.channel_order must be bgr")
-            pero = PeroEngineRecognizer.load(args.checkpoint, device, max_width)
+            pero = load_engine(args.checkpoint, device, None, max_steps)
             stored = engine_metadata(args.checkpoint).get("text")
             text, normalization_source = (
                 requested.text,
@@ -371,16 +374,25 @@ def _evaluate_model(args: argparse.Namespace) -> int:
             # Model, preprocessing and text handling come from the model; evaluation options from -c/-o.
             config = loaded.config.model_copy(update={"evaluation": requested.evaluation})
             normalization_source = "model"
+            height = config.preprocessing.line_height
             if preset == "native":
                 dtype = {"fp32": None, "bf16": torch.bfloat16, "fp16": torch.float16}[args.precision]
-                recognizer = CtcRecognizer(loaded.model, loaded.tokenizer, dtype)
+                recognizer = build_recognizer(loaded.model, loaded.tokenizer, dtype)
+                if isinstance(recognizer, EncoderDecoderRecognizer):
+                    native_decoder = recognizer
             else:
                 network = network_from_model(config, loaded.model.eval())
                 symbols = loaded.tokenizer.vocabulary.symbols
-                pero = PeroEngineRecognizer(
-                    network, symbols, config.preprocessing.line_height, device, max_width
-                )
+                if config.model.decoder is not None:
+                    if preset == "pero-unbounded":
+                        max_steps = config.model.decoder.max_length
+                    pero = PeroTransformerEngineRecognizer(network, symbols, height, device, None, max_steps)
+                else:
+                    pero = PeroEngineRecognizer(network, symbols, height, device)
                 recognizer = pero
+        max_width = None
+        if pero is not None and preset == "pero-0.8.0":  # the engine's cap for its batch size
+            pero.max_width = max_width = max_input_width(args.pero_batch_size or engine_batch_size(pero))
         if args.font and config.evaluation.examples:
             load_font(12, args.font)
         dataset = LineDataset(args.dataset)
@@ -409,20 +421,28 @@ def _evaluate_model(args: argparse.Namespace) -> int:
             "(raise --max-pixels)\n"
         )
         return 2
+    layout = "PERO engine layout: 32 px zero padding on both sides, width rounded up to a multiple of 32"
+    if preset == "native":
+        layout = "whole lines, batch padding masked"
+    elif isinstance(pero, PeroTransformerEngineRecognizer):
+        layout += ", centred in 1088 px; greedy decoding from the boundary token"
+    else:
+        layout += ", all frames decoded"
     inference: dict[str, object] = {
         "preset": preset,
         "precision": precision,
         "channel_order": config.preprocessing.channel_order,
         "normalization_source": normalization_source,
-        "input": (
-            "whole lines, batch padding masked"
-            if preset == "native"
-            else "PERO engine layout: 32 px zero padding on both sides, width rounded up to a multiple "
-            "of 32, all frames decoded"
-        ),
+        "input": layout,
         "max_input_width": max_width,
         "truncated_lines": pero.truncated if pero is not None else 0,
     }
+    decoder = pero if isinstance(pero, PeroTransformerEngineRecognizer) else native_decoder
+    if decoder is not None:  # autoregressive: the token limit and the lines it cut
+        limit = (
+            decoder.max_steps if isinstance(decoder, PeroTransformerEngineRecognizer) else decoder.max_length
+        )
+        inference.update({"max_output_tokens": limit, "unterminated_lines": decoder.unterminated})
     _write_evaluation(
         args, config, dataset, evaluation, settings, ("excluded", "inference"), {"inference": inference}
     )
@@ -603,7 +623,8 @@ def _model_export(args: argparse.Namespace) -> int:
             )
             engine = json.loads((root / "ocr_engine.json").read_text(encoding="utf-8"))
             result["checkpoint_scripted_on"] = device = engine["pero_training"]["checkpoint_scripted_on"]
-            if device == "cpu":
+            result["page_parser"] = engine["pero_training"]["page_parser"]
+            if device == "cpu" and loaded.config.model.encoder.type == "multiscale_rnn":
                 sys.stderr.write(
                     "warning: no GPU in the exporting environment: model.pt is the CPU file; PERO OCR "
                     "runs it on GPUs too, but repacks the recurrent weights on every call (export on a GPU "
@@ -688,7 +709,8 @@ def _add_evaluate_commands(commands: argparse._SubParsersAction[argparse.Argumen
     model.add_argument(
         "--pero-batch-size",
         type=int,
-        help="pero-0.8.0: the engine batch size that sets its width cap, 480 px per line (default 8)",
+        help="pero-0.8.0: the engine batch size that sets its width cap, 480 px per line (default: the "
+        "engine's, 8 for CTC and 16 for the Transformer engine)",
     )
     model.add_argument("--max-pixels", type=int, default=2_000_000, help="input pixels per batch")
     model.add_argument("--workers", type=int, default=2, help="data loader workers")

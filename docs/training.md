@@ -2,8 +2,9 @@
 
 One trainer (`pero_training.training`) trains every model: an explicit step loop on
 [Lightning Fabric](decisions/0002-lightning-fabric.md), which provides device placement, DDP launch, mixed
-precision and backward. Models, data and objectives are plain PyTorch. The CTC baseline
-([models](models.md)) is the only model family so far.
+precision and backward. Models, data and objectives are plain PyTorch. `model.type` selects the model
+family and its objective ([models](models.md)): `ctc` (the CTC loss) or `encoder_decoder`
+(teacher-forced cross-entropy).
 
 ## Quick start
 
@@ -76,7 +77,8 @@ Everything is deterministic given the seed, the rank and the world size; see
 ## Steps and the objective
 
 A **step** is one optimizer update. It consumes `training.accumulate` batches on every rank. The step
-objective is the mean of the per-line losses (for CTC: loss divided by target length) over all
+objective is the mean of the per-line losses (for CTC: loss divided by target length; for
+encoder–decoders: the mean token cross-entropy of the line) over all
 **feasible** lines of the step, on all ranks and in all microbatches:
 
 ```
@@ -105,7 +107,7 @@ gradient norm clipping (`training.clip_norm`), and a learning rate with linear w
 constant, cosine or linear decay to `min_lr_ratio · lr` at `training.steps` (`training.schedule`).
 
 **Precision**: `training.precision: auto` uses `bf16-mixed` on GPUs that support it and `32-true`
-otherwise. The CTC loss and its reductions run in FP32 regardless. `training.tf32` allows TF32 matrix
+otherwise. The CTC and cross-entropy losses and their reductions run in FP32 regardless. `training.tf32` allows TF32 matrix
 multiplications on GPUs.
 
 ## Validation and checkpoints

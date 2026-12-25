@@ -14,7 +14,7 @@ from typing import Any
 import torch
 
 from pero_training.config import Config, ConfigError, config_from_dict
-from pero_training.models.ctc import CtcModel, build_ctc_model
+from pero_training.models.factory import OcrModel, build_model, layout_kind
 from pero_training.text.tokenizer import CharTokenizer, TokenizationError
 
 CHECKPOINT_FORMAT = "pero_training.checkpoint"
@@ -29,7 +29,7 @@ class CheckpointError(ValueError):
 class LoadedModel:
     config: Config
     tokenizer: CharTokenizer
-    model: CtcModel
+    model: OcrModel
     training: dict[str, Any] | None = None
 
 
@@ -37,7 +37,7 @@ def save_checkpoint(
     path: str | Path,
     config: Config,
     tokenizer: CharTokenizer,
-    model: CtcModel,
+    model: OcrModel,
     training: dict[str, Any] | None = None,
 ) -> None:
     """Write a checkpoint atomically (temporary file, then rename). The tokenizer must match the text
@@ -59,7 +59,7 @@ def save_checkpoint(
     temporary.replace(target)
 
 
-def check_consistency(config: Config, tokenizer: CharTokenizer, model: CtcModel) -> None:
+def check_consistency(config: Config, tokenizer: CharTokenizer, model: OcrModel) -> None:
     """Raise CheckpointError if the tokenizer contradicts ``config.text`` or the model, or the model was
     built from another model config: a checkpoint must describe exactly what it contains."""
     text = config.text
@@ -69,6 +69,11 @@ def check_consistency(config: Config, tokenizer: CharTokenizer, model: CtcModel)
         raise CheckpointError(
             f"tokenizer (normalization, unknown, unknown_symbol) = {stored} contradicts the text config "
             f"{expected}"
+        )
+    if tokenizer.layout.kind != layout_kind(config.model):
+        raise CheckpointError(
+            f"a {config.model.type} model needs the {layout_kind(config.model)} token layout, the tokenizer "
+            f"has {tokenizer.layout.kind}"
         )
     if tokenizer.layout.size != model.classes:
         raise CheckpointError(f"tokenizer has {tokenizer.layout.size} classes, the model {model.classes}")
@@ -94,7 +99,7 @@ def load_checkpoint(path: str | Path, map_location: str | torch.device = "cpu") 
         tokenizer = CharTokenizer.from_dict(data["tokenizer"])
     except (ConfigError, TokenizationError, KeyError) as error:
         raise CheckpointError(f"{path}: {error}") from None
-    model = build_ctc_model(config.model, tokenizer)
+    model = build_model(config.model, tokenizer)
     try:
         check_consistency(config, tokenizer, model)
     except CheckpointError as error:

@@ -33,7 +33,7 @@ artifacts.
 | `crop` | Line cropping from page images during data preparation; see [data preparation](data-preparation.md). |
 | `augmentation` | Training-time augmentation (`preset`, `geometry`, `pixel`); see [augmentation](augmentation.md). |
 | `evaluation` | OCR evaluation (`relaxed` scores, number of `examples`); see [evaluation](evaluation.md). |
-| `model` | Recognition model (`backbone`, `encoder`, `output_kernel`); see [models](models.md). |
+| `model` | Recognition model (`type`, `backbone`, `encoder`, `output_kernel` for CTC, `decoder` for encoder–decoders); see [models](models.md). Reference configurations are in `configs/models/`. |
 | `data` | Training data: the dataset mixture (`datasets` with name, path, weight and splits), batch limits, validation subset and loading; see [training](training.md). |
 | `training` | The training loop: steps, accumulation, optimizer, schedule, clipping, precision, devices, vocabulary, log/eval/checkpoint intervals, ClearML; see [training](training.md). |
 

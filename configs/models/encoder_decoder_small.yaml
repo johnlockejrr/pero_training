@@ -1,0 +1,33 @@
+# Small encoder-decoder reference model (10.0M parameters with 511 characters): VGG backbone with
+# horizontal stride 8, 4 Transformer encoder and 4 decoder layers of width 256. Exports to the PERO OCR
+# 0.8.0 Transformer engine (docs/export.md). Other sections take their defaults; copy the model section
+# into a run config, or add data and training settings with -o, e.g.
+#   pero-training train -c configs/models/encoder_decoder_small.yaml -o training.vocabulary=... \
+#     -o "data.datasets=[{name: d, path: /data/d}]" --output runs/ed_small
+format_version: 1
+model:
+  type: encoder_decoder
+  backbone:
+    type: vgg
+    blocks:
+      - {channels: 64, convs: 2, pool: [2, 2], activation: relu}
+      - {channels: 128, convs: 2, pool: [2, 2], activation: relu}
+      - {channels: 256, convs: 2, pool: [2, 2], activation: relu}
+      - {channels: 256, convs: 2, pool: [2, 1], activation: leaky_relu}
+    batch_norm: true
+    dropout: 0.1
+  encoder:
+    type: transformer
+    dim: 256
+    heads: 4
+    layers: 4
+    ff: 1024
+    dropout: 0.1
+  decoder:
+    dim: 256
+    heads: 4
+    layers: 4
+    ff: 1024
+    dropout: 0.1
+    label_smoothing: 0.0
+    max_length: 512

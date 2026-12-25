@@ -3,6 +3,7 @@ resume equivalence, DDP training/validation with uneven partitions, CLI and repo
 
 from __future__ import annotations
 
+import copy
 import dataclasses
 import json
 import math
@@ -23,12 +24,19 @@ from pero_training.config import Config, load_config
 from pero_training.data.batching import LineCollator
 from pero_training.data.lmdb import LineDataset, ShardedLmdbWriter, write_units
 from pero_training.evaluation import evaluate_recognizer
-from pero_training.models import CtcRecognizer, build_ctc_model, load_checkpoint
+from pero_training.models import (
+    CtcRecognizer,
+    EncoderDecoderModel,
+    build_ctc_model,
+    build_model,
+    load_checkpoint,
+)
 from pero_training.testing.datasets import rendered_units
 from pero_training.text.tokenizer import CharTokenizer, LayoutKind
 from pero_training.text.vocabulary import Vocabulary
 from pero_training.training import (
     CtcObjective,
+    SequenceObjective,
     Trainer,
     TrainingError,
     learning_rate,
@@ -247,6 +255,51 @@ def test_zero_frame_batch_keeps_all_parameters_in_the_graph() -> None:
     output.total.backward()
     assert output.feasible == 1  # an empty target needs no frame
     assert all(p.grad is not None for p in model.parameters())
+
+
+SEQ_MODEL = (
+    "model.type=encoder_decoder",
+    "model.encoder={type: transformer, dim: 16, heads: 2, layers: 1, ff: 32, dropout: 0}",
+    "model.decoder={dim: 16, heads: 2, layers: 1, ff: 32, dropout: 0}",
+)
+
+
+def test_sequence_objective_microbatches_equal_one_batch() -> None:
+    # The step objective (mean per-line loss) does not depend on the split into microbatches.
+    tokenizer = CharTokenizer(Vocabulary("abc"), LayoutKind.AUTOREGRESSIVE)
+    config = load_config(
+        None, [*TINY, *SEQ_MODEL, "model.backbone.batch_norm=false", "model.backbone.dropout=0"]
+    )
+    torch.manual_seed(0)
+    reference = build_model(config.model, tokenizer)
+    split = copy.deepcopy(reference)
+    texts = ["ab", "c", "abcab", "", "bca"]
+    objective = SequenceObjective(tokenizer)
+    output = objective(reference.train(), _lines(texts))
+    assert (output.feasible, output.excluded, output.tokens) == (5, 0, 11)
+    (output.total / output.feasible).backward()
+    fabric = Fabric(accelerator="cpu", devices=1)
+    before = {k: v.detach().clone() for k, v in split.state_dict().items()}
+    optimizer = torch.optim.SGD(split.parameters(), lr=1.0)
+    model, optimizer = fabric.setup(split, optimizer)
+    result = optimizer_step(fabric, model, optimizer, objective, [_lines(texts[:2]), _lines(texts[2:])], 1.0)
+    assert result.updated and result.feasible == 5
+    for name, parameter in reference.named_parameters():
+        assert parameter.grad is not None
+        update = split.state_dict()[name] - before[name]
+        assert torch.allclose(-parameter.grad, update, atol=1e-6), name
+
+
+def test_encoder_decoder_trains_with_the_shared_trainer(data_root: Path, tmp_path: Path) -> None:
+    result = _fit(run_config(data_root, *SEQ_MODEL), tmp_path / "run")
+    assert result["finished"] and result["validation"] is not None
+    losses = [e["loss"] for e in _log(tmp_path / "run") if e["group"] == "train"]
+    assert losses and all(math.isfinite(loss) for loss in losses)
+    loaded = load_checkpoint(tmp_path / "run/checkpoints/latest.pt")
+    assert isinstance(loaded.model, EncoderDecoderModel)
+    assert loaded.tokenizer.layout.kind is LayoutKind.AUTOREGRESSIVE
+    metrics = json.loads((tmp_path / "run/validation/step_00000006/metrics.json").read_text())
+    assert metrics["evaluated"] == 6
 
 
 # The trainer ----------------------------------------------------------------------------------------------

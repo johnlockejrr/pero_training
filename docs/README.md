@@ -10,8 +10,9 @@
   presets, seeding and the `data augment-preview` collage.
 - [Evaluation](evaluation.md): CER/WER definitions, the evaluator, result files, prediction files,
   comparing runs, throughput and DDP.
-- [Models](models.md): the CTC baseline (VGG backbone, multiscale recurrent encoder), loss, decoding,
-  checkpoints and the import of PERO `VGG_LSTM_B64_L17_S4_CB4` weights.
+- [Models](models.md): the CTC baseline (VGG backbone, multiscale recurrent encoder), the Transformer
+  encoder, the autoregressive encoder–decoder, losses, decoding, checkpoints and the import of PERO
+  `VGG_LSTM_B64_L17_S4_CB4` weights.
 - [Training](training.md): the step loop, dataset mixtures, loss normalization across microbatches and
   ranks, validation, checkpoints, resume and warm start, DDP, reporting (ClearML) and measured throughput.
 - [Export](export.md): inference bundles, the PERO OCR engine export, its compatibility checks and the

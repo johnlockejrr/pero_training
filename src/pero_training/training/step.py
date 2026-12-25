@@ -26,8 +26,10 @@ from typing import Any, Protocol
 import torch
 from torch import nn
 
+from pero_training.config import ModelConfig
 from pero_training.contracts import LineBatch
 from pero_training.models.ctc import ctc_loss
+from pero_training.models.encoder_decoder import sequence_loss, teacher_forcing
 from pero_training.text.tokenizer import CharTokenizer
 
 
@@ -68,6 +70,38 @@ class CtcObjective:
             excluded=int((~feasible).sum()),
             tokens=int(targets.lengths[feasible].sum()),
         )
+
+
+class SequenceObjective:
+    """Teacher-forced, length-normalized cross-entropy of an
+    :class:`~pero_training.models.encoder_decoder.EncoderDecoderModel` (see ``sequence_loss``)."""
+
+    def __init__(self, tokenizer: CharTokenizer, label_smoothing: float = 0.0) -> None:
+        self.tokenizer = tokenizer
+        self.label_smoothing = label_smoothing
+
+    def __call__(self, model: nn.Module, batch: LineBatch) -> ObjectiveOutput:
+        layout = self.tokenizer.layout
+        assert layout.bos is not None
+        targets = self.tokenizer.targets(batch.texts)
+        inputs, outputs = teacher_forcing(targets, layout.bos, layout.pad)
+        device = batch.images.device
+        output = model(batch.images, batch.context_widths().to(device), inputs.to(device))
+        loss = sequence_loss(output.logits, outputs, output.memory_lengths, layout.pad, self.label_smoothing)
+        feasible = loss.feasible.cpu()
+        return ObjectiveOutput(
+            loss.total,
+            feasible=int(feasible.sum()),
+            excluded=int((~feasible).sum()),
+            tokens=int(targets.lengths[feasible].sum()),
+        )
+
+
+def build_objective(config: ModelConfig, tokenizer: CharTokenizer) -> Objective:
+    if config.type == "ctc":
+        return CtcObjective(tokenizer)
+    assert config.decoder is not None
+    return SequenceObjective(tokenizer, config.decoder.label_smoothing)
 
 
 @dataclass(frozen=True, slots=True)

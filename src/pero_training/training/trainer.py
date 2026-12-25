@@ -35,7 +35,7 @@ import torch
 from pero_training.augment import PixelAugmenter, model_input
 from pero_training.config import Config, _leaves, dump_config
 from pero_training.evaluation import EvaluationSettings, evaluate_recognizer, gather, summarize
-from pero_training.models import CtcRecognizer, build_ctc_model, load_checkpoint, save_checkpoint
+from pero_training.models import build_model, build_recognizer, load_checkpoint, save_checkpoint
 from pero_training.text.normalization import NormalizationPolicy
 from pero_training.text.tokenizer import CharTokenizer
 from pero_training.training.data import (
@@ -47,7 +47,7 @@ from pero_training.training.data import (
     validation_limits,
 )
 from pero_training.training.report import ClearMLReporter, LocalReporter, NullReporter, Reporters
-from pero_training.training.step import CtcObjective, learning_rate, optimizer_step
+from pero_training.training.step import build_objective, learning_rate, optimizer_step
 
 
 class TrainingError(RuntimeError):
@@ -204,7 +204,7 @@ class Trainer:
         else:
             tokenizer = new_tokenizer(config)
             torch.manual_seed(config.run.seed)
-            model = build_ctc_model(config.model, tokenizer)
+            model = build_model(config.model, tokenizer)
         self.config, self.tokenizer, self.model = config, tokenizer, model
         training = config.training
         if self.device.type == "cuda" and training.tf32:
@@ -232,7 +232,7 @@ class Trainer:
         self.train_model, self.optimizer = fabric.setup(model, optimizer)
         if resume:  # after setup: the state is moved to the device of the (now placed) parameters
             self.optimizer.load_state_dict(saved["optimizer"])
-        self.objective = CtcObjective(tokenizer)
+        self.objective = build_objective(config.model, tokenizer)
         pixel = config.augmentation.pixel
         device_ops = [
             n for n in type(pixel).model_fields if n != "jpeg" and getattr(pixel, n).probability > 0
@@ -305,7 +305,7 @@ class Trainer:
             return None
         self.synchronize_buffers()
         bf16 = "bf16" in str(self.fabric.strategy.precision.precision)
-        recognizer = CtcRecognizer(self.model, self.tokenizer, torch.bfloat16 if bf16 else None)
+        recognizer = build_recognizer(self.model, self.tokenizer, torch.bfloat16 if bf16 else None)
         try:
             evaluation = evaluate_recognizer(
                 self.data.mixture,

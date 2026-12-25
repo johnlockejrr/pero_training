@@ -15,7 +15,8 @@ from pero_training.data.batching import BatchLimits, DynamicBatchSampler, LineCo
 from pero_training.data.lmdb import LineDataset
 from pero_training.data.mixture import DatasetMixture
 from pero_training.data.sampling import TrainingSampler, _rng
-from pero_training.text.tokenizer import CharTokenizer, LayoutKind, tokenizer_from_config
+from pero_training.models.factory import layout_kind
+from pero_training.text.tokenizer import CharTokenizer, tokenizer_from_config
 from pero_training.text.vocabulary import Vocabulary, VocabularyError
 
 
@@ -41,7 +42,8 @@ def load_vocabulary(path: str | Path) -> Vocabulary:
 def new_tokenizer(config: Config) -> CharTokenizer:
     if config.training.vocabulary is None:
         raise ValueError("training from scratch needs training.vocabulary (or --init CHECKPOINT)")
-    return tokenizer_from_config(load_vocabulary(config.training.vocabulary), LayoutKind.CTC, config.text)
+    vocabulary = load_vocabulary(config.training.vocabulary)
+    return tokenizer_from_config(vocabulary, layout_kind(config.model), config.text)
 
 
 def training_limits(config: Config) -> BatchLimits:

@@ -4,8 +4,9 @@ A trained checkpoint can be exported in two forms:
 
 - an **inference bundle**: the native format, with everything inference needs and nothing else;
 - a **PERO OCR engine**: an `ocr_engine.json` plus a TorchScript network. The unmodified
-  [PERO OCR](https://github.com/DCGM/pero-ocr) loads it like any other CTC line engine (tested with
-  pero-ocr **0.8.0**, see [decision 0003](decisions/0003-pero-compatibility.md)).
+  [PERO OCR](https://github.com/DCGM/pero-ocr) loads it like any of its own line engines: CTC models as
+  CTC engines, encoder–decoder models as Transformer engines (tested with pero-ocr **0.8.0**, see
+  [decision 0003](decisions/0003-pero-compatibility.md)).
 
 ```bash
 pero-training model export runs/first/checkpoints/best.pt --output models/first             # bundle
@@ -64,7 +65,7 @@ not count.
 
 | File | Content |
 | --- | --- |
-| `ocr_engine.json` | `checkpoint` (`model.pt`, relative), `line_px_height` (`preprocessing.line_height`), `line_vertical_scale` (`crop.vertical_scale`), `net_name`, the ordered `characters`, and `pero_training` (see below) |
+| `ocr_engine.json` | `checkpoint` (`model.pt`, relative), `line_px_height` (`preprocessing.line_height`), `line_vertical_scale` (`crop.vertical_scale`), `net_name`, the ordered `characters`, `exported: true` for encoder–decoders (the Transformer engine loads TorchScript only with it), and `pero_training` (see below) |
 | `model.pt`, `model.pt.cpu` | the TorchScript network (`pero_training/models/pero_network.py`). PERO loads `model.pt` on GPUs and `model.pt.cpu` on the CPU. |
 | `bundle.json`, `model.safetensors` | the inference bundle of the same model |
 
@@ -74,7 +75,14 @@ PERO ignores the `pero_training` section. It records:
 - `checkpoint_scripted_on` (see "GPU file" below);
 - the model's `text` settings, used by `evaluate model`;
 - the `cropper` (`curved-arc@1`);
-- `page_parser`: the page-parser settings the model needs (see [Page cropping in PERO OCR](#page-cropping-in-pero-ocr)).
+- the `model_type` (`ctc` or `encoder_decoder`);
+- `page_parser`: the page-parser settings the model needs, by section: `LINE_CROPPER` (see
+  [Page cropping in PERO OCR](#page-cropping-in-pero-ocr)) and, for encoder–decoders,
+  `OCR: {METHOD: pytorch_ocr-transformer}`, which selects the Transformer engine.
+
+`model export` prints `page_parser` too.
+
+### CTC engine
 
 The engine pads every batch with zeros. Lines start 32 px from the left. The width is the widest line
 of the batch rounded up to a multiple of 32, plus 32 px on each side. The engine caps that padded width
@@ -83,12 +91,14 @@ truncates wider inputs with a warning. It then converts the input to float in [0
 `model(x)` with `x` of shape `[N, 3, H, W]`. The network returns logits `[N, characters + 1, W / 4]`
 with the blank last. The engine decodes them greedily over all frames, padding included.
 
-**GPU file.** When the writing interpreter has a GPU, `model.pt` is scripted on it. The recurrent
+**GPU file.** When the writing interpreter has a GPU, `model.pt` is scripted on it (for every model;
+it matters for recurrent layers). The recurrent
 weights are then flattened into cuDNN's buffer layout, and the file keeps that layout. Without it,
 cuDNN repacks the weights on every call (PyTorch warns *"RNN module weights are not part of single
 contiguous chunk of memory"*). PERO's own models are stored the same way. The layout is cuDNN's and may
 change between versions, so it is produced by the GPU, not imitated. Without a GPU, `model.pt` is a copy
-of the CPU file; `model export` warns, and `ocr_engine.json` records `checkpoint_scripted_on: cpu`. On an
+of the CPU file; `model export` warns for recurrent models, and `ocr_engine.json` records
+`checkpoint_scripted_on: cpu`. On an
 RTX 4090 with the model below, PERO ran 390 lines/s with the CPU-written file and 450 lines/s with the
 GPU-written one (453 lines/s for PERO's universal model).
 
@@ -98,19 +108,52 @@ environment does not have the safetensors package), so that environment can run 
 processes the full input width without masking, which is exactly what the native model computes for a
 single line that fills its batch (see [models](models.md)).
 
+### Transformer engine
+
+Encoder–decoder models ([models](models.md#encoderdecoder)) are exported for
+`TransformerEngineLineOCR`, which the page parser uses with `[OCR] METHOD = pytorch_ocr-transformer`:
+
+```ini
+[OCR]
+METHOD = pytorch_ocr-transformer
+OCR_JSON = ocr_engine.json
+```
+
+The engine batches and pads lines as the CTC engine does (32 px from the left, multiple of 32, plus
+32 px), caps the padded width at 480 px × its batch size (16 by default, which PageOCR uses: 7,680 px),
+and centres inputs narrower than 1,088 px in 1,088 px of zeros. It divides the uint8 input by 255 and
+calls the network's methods:
+
+- `encode(x)` and `adapt(encoded)` once per batch;
+- `decode_step(encoded, labels)` with the labels so far, starting with the boundary token
+  (`characters` + 0), at most 210 times, taking the argmax each time, until every line has produced the
+  boundary. A line is cut at 210 tokens. The network returns logits `[N, characters + 2]` (text,
+  boundary, padding); produced padding is skipped. Beam search (`BEAM_SIZE`) uses the same methods.
+
+PERO's engines know nothing of per-line widths, so our network (`PeroEncoderDecoderNetwork`) recovers
+them: `encode` finds each line's first and last column with a nonzero value, shifts the line to the
+left edge and runs the native backbone (with its masking), encoder and decoder on that range alone.
+The encoded tensor `[T, N, D + 1]` carries each visual token's validity as its last feature, so
+`decode_step` masks the padding exactly as native inference does. The engine therefore transcribes a
+line exactly as native greedy decoding does (up to float rounding), whatever its batch, padding or
+centring. One consequence: all-black columns at the very start or end of a crop are dropped (they
+carry no text).
+
+No `max_line_width` is written, so PERO does not split long lines into overlapping parts (its own
+Transformer models use 1,800 px with overlap merging); lines are read whole up to the width cap.
+
+### Compatibility
+
 Only models that PERO can run as trained are exported. Anything else is refused with the reasons
 (`pero_compatibility(config)`):
 
-- horizontal stride 4 (PERO assumes 4 columns per frame);
-- encoder frame counts that are a multiple of `2^(scales − 1)` for every engine input (at most 4
-  encoder scales);
 - BGR channel order;
 - `crop.mode: line_height`, no horizontal padding and no smoothing (the geometry of PERO's cropper);
-- `crop.height` equal to `preprocessing.line_height` (PERO crops lines at the model height).
-
-Supported encoders: the multiscale LSTM or GRU, with or without final layers, and no encoder. The
-Transformer interface (`encode` / `adapt` / `decode_step`) is exported together with the Transformer
-model (#11).
+- `crop.height` equal to `preprocessing.line_height` (PERO crops lines at the model height);
+- CTC models: horizontal stride 4 (PERO assumes 4 columns per frame); encoder frame counts that are a
+  multiple of `2^(scales − 1)` for every engine input (at most 4 encoder scales); the multiscale LSTM or
+  GRU, with or without final layers, or no encoder (the Transformer encoder is native-only for CTC);
+- encoder–decoder models: the Transformer encoder or no encoder (any stride).
 
 ## Page cropping in PERO OCR
 
@@ -167,13 +210,14 @@ pero-training evaluate model MODEL DATASET --split test --output eval/ \
 | Preset | Input | Default for |
 | --- | --- | --- |
 | `native` | whole lines, batch padding masked: as in validation | checkpoints, bundles |
-| `pero-0.8.0` | the engine's input layout (32 px zero padding on both sides, width rounded up to a multiple of 32, all frames decoded) and its width cap of 480 px × `--pero-batch-size` (default 8: 3,840 px) | `ocr_engine.json` |
-| `pero-unbounded` | the same layout without the cap | — |
+| `pero-0.8.0` | the engine's input layout (32 px zero padding on both sides, width rounded up to a multiple of 32; CTC: all frames decoded; Transformer: centred in 1,088 px, greedy decoding from the boundary token) and its limits: the width cap of 480 px × `--pero-batch-size` (default: the engine's, 8 for CTC = 3,840 px, 16 for the Transformer = 7,680 px) and, for encoder–decoders, 210 tokens per line | `ocr_engine.json` |
+| `pero-unbounded` | the same layout without the limits (encoder–decoders: `decoder.max_length` tokens, 512 for engines exported elsewhere) | — |
 
 Checkpoints and bundles run with any preset; the PERO presets use the model's engine-layout network
 in-process. `ocr_engine.json` runs only with the PERO presets, and only with a torch that still loads
-TorchScript (< 2.16). Supported engines are CTC networks called as `model(x)`, which covers legacy PERO
-CTC models such as the universal ones. Engines that need a writing-style embedding input (`embed_num` /
+TorchScript (< 2.16). Supported engines are CTC networks called as `model(x)` and exported Transformer
+networks with `encode` / `adapt` / `decode_step` (told apart by `decode_step`), which covers legacy PERO
+models such as the universal ones. Engines that need a writing-style embedding input (`embed_num` /
 `embed_id`) are rejected.
 
 Settings are enforced, not just recorded:
@@ -185,11 +229,13 @@ Settings are enforced, not just recorded:
 - Engines exported elsewhere take the normalization from `-c`/`-o`.
 
 `metrics.json` records what ran under `inference`: `preset`, `precision`, `channel_order`,
-`normalization_source`, `input`, `max_input_width`, and `truncated_lines`. Lines whose padded input
+`normalization_source`, `input`, `max_input_width`, and `truncated_lines`; for encoder–decoders also
+`max_output_tokens` and `unterminated_lines` (lines cut by the token limit). Lines whose padded input
 exceeds the cap are truncated as in the engine and counted, never silently.
 
-Each of our batches is one network call, while the engine batches lines by width itself. Transcripts can
-therefore differ slightly from a real PERO run because of the right padding (7 of 705 lines below). Final
+Each of our batches is one network call, while the engine batches lines by width itself. CTC transcripts
+can therefore differ slightly from a real PERO run because of the right padding (7 of 705 lines below);
+encoder–decoders exported here are independent of the batch. Final
 evaluation for deployment should include actual PERO inference: run PERO OCR and score its transcripts
 with `evaluate predictions` ([evaluation](evaluation.md)). Windowed inference of long lines (overlap,
 merging) belongs to #10.
@@ -209,6 +255,13 @@ What we check:
   - The test runs on the CPU, and also on the GPU when both environments have CUDA. There it also
     checks that the engine prints no repacking warning.
   - The runner disables TF32 for this comparison (`--no-tf32`, see below).
+- **Encoder–decoders**: the engine network equals the native model on the Transformer engine's input
+  (centred in 1,088 px) for the Transformer and identity encoders, on CPU and CUDA, and so do the greedy
+  transcripts; the TorchScript file gives the same transcripts.
+  `test_freshly_trained_encoder_decoder_runs_in_unmodified_pero_ocr` trains a small encoder–decoder,
+  exports it and runs it in `TransformerEngineLineOCR` (`run_engine.py --transformer`): line by line and
+  with the engine's batching its transcripts must equal native greedy decoding, and its logits for the
+  produced tokens the native decoder's (to 10⁻⁴).
 - **Width cap**: `test_width_cap_matches_the_engine` passes the engine a line wider than its cap. The
   engine's truncated logits must equal those of the `pero-0.8.0` recognizer, and `pero-unbounded` reads
   the whole line.
