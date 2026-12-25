@@ -292,47 +292,106 @@ def _write_evaluation(
     sys.stdout.write(json.dumps({**brief, **{k: overall[k] for k in ("cer", "wer", "line_accuracy")}}) + "\n")
 
 
+def _sets_section(args: argparse.Namespace, section: str) -> bool:
+    """Whether ``-c``/``-o`` set anything in a config ``section``."""
+    import yaml
+
+    if any(o.split("=", 1)[0].strip().split(".", 1)[0] == section for o in args.override):
+        return True
+    if args.config:
+        data = yaml.safe_load(Path(args.config).read_text(encoding="utf-8")) or {}
+        return isinstance(data, dict) and section in data
+    return False
+
+
 def _evaluate_model(args: argparse.Namespace) -> int:
     import torch
 
     from pero_training.augment.preview import load_font
+    from pero_training.config import TextConfig
     from pero_training.data.batching import BatchLimits
     from pero_training.data.lmdb import LineDataset
     from pero_training.evaluation import EvaluationSettings, Recognizer, evaluate_recognizer
     from pero_training.models import CtcRecognizer
     from pero_training.models.bundle import load_model
     from pero_training.models.checkpoint import CheckpointError
-    from pero_training.models.pero import PeroEngineRecognizer
+    from pero_training.models.pero import (
+        DEFAULT_BATCH_SIZE,
+        ExportError,
+        PeroEngineRecognizer,
+        engine_metadata,
+        max_input_width,
+        network_from_model,
+    )
     from pero_training.text.normalization import NormalizationPolicy
 
     device = torch.device(args.device or ("cuda" if torch.cuda.is_available() else "cpu"))
-    dtype = {"fp32": None, "bf16": torch.bfloat16, "fp16": torch.float16}[args.precision]
+    engine_file = args.checkpoint.endswith(".json")
+    preset = args.preset or ("pero-0.8.0" if engine_file else "native")
     recognizer: Recognizer
+    pero: PeroEngineRecognizer | None = None
     try:
+        if engine_file and preset == "native":
+            raise ValueError("an exported PERO engine runs only with a pero-* preset")
+        if preset != "native" and args.precision != "fp32":
+            raise ValueError(
+                f"preset {preset} runs in fp32 like the engine; --precision {args.precision} is native only"
+            )
+        if args.pero_batch_size is not None and preset != "pero-0.8.0":
+            raise ValueError("--pero-batch-size applies only to the pero-0.8.0 preset")
+        max_width = (
+            max_input_width(args.pero_batch_size or DEFAULT_BATCH_SIZE) if preset == "pero-0.8.0" else None
+        )
         requested = load_config(args.config, args.override)
-        if args.checkpoint.endswith(".json"):  # an exported PERO OCR engine, run like the engine
-            engine = PeroEngineRecognizer.load(args.checkpoint, device)
+        if engine_file:  # an exported PERO OCR engine, run like the engine
+            if requested.preprocessing.channel_order != "bgr":
+                raise ValueError("PERO OCR engines read BGR; preprocessing.channel_order must be bgr")
+            pero = PeroEngineRecognizer.load(args.checkpoint, device, max_width)
+            stored = engine_metadata(args.checkpoint).get("text")
+            text, normalization_source = (
+                requested.text,
+                "evaluation config (engine without pero_training metadata)",
+            )
+            if stored is not None:
+                text, normalization_source = TextConfig.model_validate(stored), "model"
+                if _sets_section(args, "text") and requested.text != text:
+                    raise ValueError(
+                        f"the engine's model normalizes text as {text.normalization}; "
+                        "text.* cannot be overridden for it"
+                    )
             config = requested.model_copy(
                 update={
-                    "preprocessing": requested.preprocessing.model_copy(update={"line_height": engine.height})
+                    "preprocessing": requested.preprocessing.model_copy(update={"line_height": pero.height}),
+                    "text": text,
                 }
             )
-            recognizer = engine
+            recognizer = pero
         else:
             loaded = load_model(args.checkpoint, device)
             # Model, preprocessing and text handling come from the model; evaluation options from -c/-o.
             config = loaded.config.model_copy(update={"evaluation": requested.evaluation})
-            recognizer = CtcRecognizer(loaded.model, loaded.tokenizer, dtype)
+            normalization_source = "model"
+            if preset == "native":
+                dtype = {"fp32": None, "bf16": torch.bfloat16, "fp16": torch.float16}[args.precision]
+                recognizer = CtcRecognizer(loaded.model, loaded.tokenizer, dtype)
+            else:
+                network = network_from_model(config, loaded.model.eval())
+                symbols = loaded.tokenizer.vocabulary.symbols
+                pero = PeroEngineRecognizer(
+                    network, symbols, config.preprocessing.line_height, device, max_width
+                )
+                recognizer = pero
         if args.font and config.evaluation.examples:
             load_font(12, args.font)
         dataset = LineDataset(args.dataset)
         samples = _selected_samples(dataset, args.split)
-    except (OSError, ValueError, CheckpointError) as error:
+    except (OSError, ValueError, CheckpointError, ExportError) as error:
         sys.stderr.write(f"error: {error}\n")
         return 2
     variants = ("diplomatic", "relaxed") if config.evaluation.relaxed else ("diplomatic",)
     settings = EvaluationSettings(NormalizationPolicy(config.text.normalization), variants)
     limits = BatchLimits(line_height=config.preprocessing.line_height, max_pixels=args.max_pixels)
+    precision = args.precision if preset == "native" else "fp32"
     evaluation = evaluate_recognizer(
         dataset,
         recognizer,
@@ -342,7 +401,7 @@ def _evaluate_model(args: argparse.Namespace) -> int:
         config.preprocessing.channel_order,
         settings,
         workers=args.workers,
-        conditions={"checkpoint": str(Path(args.checkpoint).resolve()), "precision": args.precision},
+        conditions={"checkpoint": str(Path(args.checkpoint).resolve()), "precision": precision},
     )
     if not evaluation.lines:
         sys.stderr.write(
@@ -350,7 +409,23 @@ def _evaluate_model(args: argparse.Namespace) -> int:
             "(raise --max-pixels)\n"
         )
         return 2
-    _write_evaluation(args, config, dataset, evaluation, settings, ("excluded",))
+    inference: dict[str, object] = {
+        "preset": preset,
+        "precision": precision,
+        "channel_order": config.preprocessing.channel_order,
+        "normalization_source": normalization_source,
+        "input": (
+            "whole lines, batch padding masked"
+            if preset == "native"
+            else "PERO engine layout: 32 px zero padding on both sides, width rounded up to a multiple "
+            "of 32, all frames decoded"
+        ),
+        "max_input_width": max_width,
+        "truncated_lines": pero.truncated if pero is not None else 0,
+    }
+    _write_evaluation(
+        args, config, dataset, evaluation, settings, ("excluded", "inference"), {"inference": inference}
+    )
     return 0
 
 
@@ -600,7 +675,21 @@ def _add_evaluate_commands(commands: argparse._SubParsersAction[argparse.Argumen
     model.add_argument("--output", required=True, help="directory for metrics.json, lines.jsonl, ...")
     model.add_argument("--split", action="append", default=[], help="evaluate only these splits")
     model.add_argument("--device", help="torch device (default: cuda if available)")
-    model.add_argument("--precision", choices=["fp32", "bf16", "fp16"], default="fp32")
+    model.add_argument(
+        "--precision", choices=["fp32", "bf16", "fp16"], default="fp32", help="native preset only"
+    )
+    model.add_argument(
+        "--preset",
+        choices=["native", "pero-0.8.0", "pero-unbounded"],
+        help="native: as in validation (default for checkpoints and bundles); pero-0.8.0: the PERO OCR 0.8.0 "
+        "engine's input layout and width cap (default for ocr_engine.json); pero-unbounded: the same "
+        "layout without the cap (docs/export.md)",
+    )
+    model.add_argument(
+        "--pero-batch-size",
+        type=int,
+        help="pero-0.8.0: the engine batch size that sets its width cap, 480 px per line (default 8)",
+    )
     model.add_argument("--max-pixels", type=int, default=2_000_000, help="input pixels per batch")
     model.add_argument("--workers", type=int, default=2, help="data loader workers")
     model.add_argument("-c", "--config", help="YAML config (evaluation section)")

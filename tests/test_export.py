@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import subprocess
 import sys
 import warnings
@@ -31,10 +32,13 @@ from pero_training.models.pero import (
     PeroEngineRecognizer,
     engine_input,
     export_pero_engine,
+    max_input_width,
+    network_from_model,
     pero_compatibility,
 )
 from pero_training.models.pero_network import network_from_bundle, read_safetensors
 from pero_training.testing.datasets import rendered_units
+from pero_training.text.normalization import NormalizationPolicy
 from pero_training.text.tokenizer import CharTokenizer, LayoutKind
 from pero_training.text.vocabulary import Vocabulary
 from pero_training.training import Trainer
@@ -54,7 +58,8 @@ TINY = [
 def _model(*overrides: str) -> tuple[Config, CharTokenizer, Any]:
     torch.manual_seed(0)
     config = load_config(None, [*TINY, *overrides])
-    tokenizer = CharTokenizer(Vocabulary(sorted(set(ALPHABET + " "))), LayoutKind.CTC)
+    vocabulary = Vocabulary(sorted(set(ALPHABET + " ")))
+    tokenizer = CharTokenizer(vocabulary, LayoutKind.CTC, NormalizationPolicy(config.text.normalization))
     model = build_ctc_model(config.model, tokenizer).eval()
     with torch.no_grad():  # nontrivial batch-norm statistics
         for module in model.modules():
@@ -100,11 +105,20 @@ JIT = hasattr(torch.jit, "script")
 needs_jit = pytest.mark.skipif(not JIT, reason="needs a torch with TorchScript (< 2.16)")
 
 
+ENCODERS = {
+    "lstm": [],
+    "gru": ["model.encoder.cell=gru"],
+    "no_final": ["model.encoder.final_layers=0", "model.encoder.scales=4"],
+    "identity": ["model.encoder.type=none"],
+}
+
+
+@pytest.mark.parametrize("encoder", list(ENCODERS))
 @pytest.mark.parametrize("device", ["cpu", "cuda"])
-def test_pero_network_equals_the_native_model(tmp_path: Path, device: str) -> None:
+def test_pero_network_equals_the_native_model(tmp_path: Path, device: str, encoder: str) -> None:
     if device == "cuda" and not torch.cuda.is_available():
         pytest.skip("needs a CUDA GPU")
-    config, tokenizer, model = _model()
+    config, tokenizer, model = _model(*ENCODERS[encoder])
     save_bundle(tmp_path, config, tokenizer, model)
     network = network_from_bundle(tmp_path).to(device)
     native = model.to(device)
@@ -147,6 +161,9 @@ def test_torchscript_export(tmp_path: Path, device: str) -> None:
     engine = json.loads((tmp_path / "ocr_engine.json").read_text())
     assert engine["characters"] == list(tokenizer.vocabulary.symbols) and engine["line_px_height"] == 24
     assert engine["line_vertical_scale"] == config.crop.vertical_scale and engine["checkpoint"] == "model.pt"
+    meta = engine["pero_training"]
+    assert meta["text"] == config.text.model_dump(mode="json") and meta["cropper"] == "curved-arc@1"
+    assert meta["page_parser"] == {"LINE_CROPPER": {"LINE_HEIGHT": 24, "LINE_SCALE": 1.15, "INTERP": 2}}
     suffix = ".cpu" if device == "cpu" else ""
     scripted = torch.jit.load(str(tmp_path / f"model.pt{suffix}"), map_location=device)
     network = network_from_bundle(tmp_path).to(device)
@@ -257,6 +274,121 @@ def test_cli_export_and_evaluate(tmp_path: Path, capsys: pytest.CaptureFixture[s
     assert "channel_order" in capsys.readouterr().err
 
 
+def test_exports_never_mix_artifacts(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    config, tokenizer, model = _model()
+    save_bundle(tmp_path / "a", config, tokenizer, model)
+    with pytest.raises(CheckpointError, match="not an empty directory"):
+        save_bundle(tmp_path / "a", config, tokenizer, model)
+    with pytest.raises(CheckpointError, match="not an empty directory"):
+        export_pero_engine(tmp_path / "a", config, tokenizer, model, python=sys.executable)
+    # A failure while writing TorchScript leaves neither the target nor staging files behind.
+    with pytest.raises(ExportError, match="failed"):
+        export_pero_engine(tmp_path / "b", config, tokenizer, model, python="/bin/false")
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["a"]
+    (tmp_path / "empty").mkdir()
+    save_bundle(tmp_path / "empty", config, tokenizer, model)  # an empty directory is fine
+    assert (tmp_path / "empty/bundle.json").exists()
+
+
+def _wide_batch(width: int) -> Any:
+    from pero_training.contracts import LineRecord
+
+    rng = np.random.default_rng(0)
+    records = [
+        LineRecord("wide", rng.integers(0, 256, (24, width, 3), dtype=np.uint8), "a"),
+        LineRecord("short", rng.integers(0, 256, (24, 100, 3), dtype=np.uint8), "b"),
+    ]
+    return model_input(LineCollator(24)(records), "cpu")
+
+
+def test_presets_handle_lines_above_the_engine_width_cap(tmp_path: Path) -> None:
+    config, tokenizer, model = _model()
+    network = network_from_model(config, model)
+    symbols = tokenizer.vocabulary.symbols
+    cap = max_input_width()  # 3840 px of padded input for the engine's default batch size 8
+    batch = _wide_batch(cap)  # padded: 32 + 3840 (multiple of 32) + 32 > cap
+    capped = PeroEngineRecognizer(network, symbols, 24, max_width=cap)
+    unbounded = PeroEngineRecognizer(network, symbols, 24)
+    assert capped.logits(batch).shape[2] == cap // 4 and capped.truncated == 1  # only the wide line
+    assert unbounded.logits(batch).shape[2] == (cap + 64) // 4 and unbounded.truncated == 0
+    assert len(capped(batch)) == 2 and capped.truncated == 2  # counted per call
+    assert max_input_width(4) == 1920
+
+
+def test_evaluation_settings_are_enforced_and_reported(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    config, tokenizer, model = _model("text.normalization=identity")
+    writer = ShardedLmdbWriter(tmp_path / "data", "png")
+    write_units(rendered_units(4, height=24, seed=1, split="test"), writer)
+    writer.close({})
+    save_checkpoint(tmp_path / "model.pt", config, tokenizer, model)
+
+    def evaluate(source: str, output: str, *options: str) -> int:
+        command = ["evaluate", "model", str(tmp_path / source), str(tmp_path / "data"), "--output"]
+        command += [
+            str(tmp_path / output),
+            "--device",
+            "cpu",
+            "--workers",
+            "0",
+            "-o",
+            "evaluation.examples=0",
+        ]
+        return main([*command, *options])
+
+    def inference(output: str) -> dict[str, Any]:
+        return dict(json.loads((tmp_path / output / "metrics.json").read_text())["inference"])
+
+    # Checkpoints: native by default (with any precision), PERO presets in fp32 only.
+    assert evaluate("model.pt", "e1", "--precision", "bf16") == 0
+    assert inference("e1")["preset"] == "native" and inference("e1")["precision"] == "bf16"
+    assert evaluate("model.pt", "e2", "--preset", "pero-unbounded") == 0
+    assert inference("e2") == {
+        "preset": "pero-unbounded",
+        "precision": "fp32",
+        "channel_order": "bgr",
+        "normalization_source": "model",
+        "input": inference("e2")["input"],
+        "max_input_width": None,
+        "truncated_lines": 0,
+    }
+    assert evaluate("model.pt", "e3", "--preset", "pero-0.8.0", "--pero-batch-size", "2") == 0
+    assert inference("e3")["max_input_width"] == 960
+    capsys.readouterr()
+    assert evaluate("model.pt", "x", "--preset", "pero-0.8.0", "--precision", "bf16") == 2
+    assert "fp32" in capsys.readouterr().err
+    assert evaluate("model.pt", "x", "--pero-batch-size", "4") == 2
+    if not JIT:
+        return
+    export_pero_engine(tmp_path / "engine", config, tokenizer, model)
+    engine = "engine/ocr_engine.json"
+    # Engines: PERO presets only, fp32, BGR, and the model's normalization.
+    assert evaluate(engine, "e4") == 0
+    metrics = json.loads((tmp_path / "e4/metrics.json").read_text())
+    assert metrics["normalization"] == "identity" and inference("e4")["preset"] == "pero-0.8.0"
+    assert inference("e4")["max_input_width"] == 3840 and inference("e4")["normalization_source"] == "model"
+    capsys.readouterr()
+    for options, message in (
+        (["--precision", "bf16"], "fp32"),
+        (["--preset", "native"], "pero-\\* preset"),
+        (["-o", "preprocessing.channel_order=rgb"], "BGR"),
+        (["-o", "text.normalization=nfc"], "normalizes text as identity"),
+    ):
+        assert evaluate(engine, "x", *options) == 2, options
+        assert re.search(message, capsys.readouterr().err), options
+    # An engine exported elsewhere (no pero_training metadata) takes normalization from -c/-o.
+    data = json.loads((tmp_path / engine).read_text())
+    del data["pero_training"]
+    (tmp_path / engine).write_text(json.dumps(data))
+    assert evaluate(engine, "e5") == 0
+    assert json.loads((tmp_path / "e5/metrics.json").read_text())["normalization"] == "nfc"
+    assert inference("e5")["normalization_source"].startswith("evaluation config")
+    # Engines needing a writing-style embedding input are not supported.
+    (tmp_path / engine).write_text(json.dumps({**data, "embed_num": 4}))
+    assert evaluate(engine, "x") == 2 and "embedding" in capsys.readouterr().err
+
+
 # The unmodified PERO OCR engine ---------------------------------------------------------------------------
 
 PERO_PYTHON = os.environ.get("PERO_OCR_PYTHON")
@@ -280,7 +412,7 @@ def _run_engine(
     result = np.load(output)
     data = json.loads(str(result["transcripts"]))
     data["logits"] = [result[f"logits_{n}"] for n in range(len(crops))]
-    data["stderr"] = run.stderr
+    data["stderr"], data["stdout"] = run.stderr, run.stdout
     return dict(data)
 
 
@@ -366,3 +498,74 @@ def test_freshly_trained_model_runs_in_unmodified_pero_ocr(tmp_path: Path, devic
     }
     evaluation = evaluate_predictions(dataset, predictions, np.array(val), EvaluationSettings())
     assert len(evaluation.lines) == len(val) and not any(line.missing for line in evaluation.lines)
+
+
+@pytest.mark.skipif(not PERO_PYTHON, reason="set PERO_OCR_PYTHON to the Python of a pero-ocr 0.8.0 install")
+def test_width_cap_matches_the_engine(tmp_path: Path) -> None:
+    config, tokenizer, model = _model()
+    export_pero_engine(tmp_path / "engine", config, tokenizer, model, python=PERO_PYTHON)
+    batch = _wide_batch(max_input_width() + 100)
+    crops = [
+        (batch.images[i, :, :, : batch.placements[i].context_width] * 255)
+        .round()
+        .byte()
+        .permute(1, 2, 0)
+        .numpy()
+        for i in range(2)
+    ]
+    pero = _run_engine(tmp_path / "engine/ocr_engine.json", crops[:1], tmp_path / "wide.npz", True, "cpu")
+    assert "Cropping from" in pero["stdout"]  # the engine truncates the line, with a warning
+    network = network_from_bundle(tmp_path / "engine")
+    symbols = tokenizer.vocabulary.symbols
+    capped = PeroEngineRecognizer(network, symbols, 24, max_width=max_input_width())
+    single = model_input(LineCollator(24)(_records(crops[:1])), "cpu")
+    ours = capped.logits(single)[0].transpose(0, 1).numpy()
+    assert ours.shape == pero["logits"][0].shape == (max_input_width() // 4, len(symbols) + 1)
+    assert np.allclose(ours, pero["logits"][0], atol=1e-4) and capped.truncated == 1
+    unbounded = PeroEngineRecognizer(network, symbols, 24).logits(single)
+    assert unbounded.shape[2] > ours.shape[0]  # pero-unbounded reads the whole line
+
+
+def _records(crops: list[np.ndarray]) -> list[Any]:
+    from pero_training.contracts import LineRecord
+
+    return [LineRecord(f"l{n}", crop, "") for n, crop in enumerate(crops)]
+
+
+@pytest.mark.skipif(not PERO_PYTHON, reason="set PERO_OCR_PYTHON to the Python of a pero-ocr 0.8.0 install")
+@pytest.mark.parametrize("radius", [None, 1500.0])
+def test_crops_resemble_pero_page_crops(tmp_path: Path, radius: float | None) -> None:
+    """Our cropper and PERO's on the same page image and baselines: the same vertical geometry (row
+    profiles: baseline position and scale), and widths that differ by PERO's sampling density (LINE_HEIGHT
+    / scaled height columns per page pixel, ours (height - 1) / ...: ~1/47 wider). Not pixel-exact: PERO
+    also shears curved lines (docs/export.md)."""
+    import cv2
+
+    from pero_training.config import CropConfig
+    from pero_training.prepare.cropper import LineCropper
+    from pero_training.prepare.page_xml import parse_page_xml
+    from pero_training.testing.pages import write_page
+
+    write_page(
+        tmp_path, "page", ["a line of text here", "another line, longer than the first"], radius=radius
+    )
+    script = Path(__file__).parent / "pero_engine" / "crop_pages.py"
+    command = [str(PERO_PYTHON), "-I", str(script), "48", "1.15", "2", str(tmp_path / "pero.npz")]
+    subprocess.run([*command, str(tmp_path / "page.xml"), str(tmp_path / "page.png")], check=True)
+    pero = np.load(tmp_path / "pero.npz")
+    image = cv2.imread(str(tmp_path / "page.png"))
+    cropper = LineCropper(CropConfig())
+    page = parse_page_xml(tmp_path / "page.xml")
+    assert len(page.lines) == len(pero.files) == 2
+    for line in page.lines:
+        ours = cropper.crop(image, line).image.astype(np.float32)
+        theirs = pero[next(key for key in pero.files if key.endswith("/" + line.line_id))].astype(np.float32)
+        assert ours.shape[0] == theirs.shape[0] == 48
+        assert abs(theirs.shape[1] / ours.shape[1] - 48 / 47) < 0.02, (ours.shape, theirs.shape)
+        profile_ours, profile_theirs = 255 - ours.mean(axis=(1, 2)), 255 - theirs.mean(axis=(1, 2))
+        correlation = np.corrcoef(profile_ours, profile_theirs)[0, 1]
+        assert correlation > 0.99, correlation  # 0.998+ measured; a wrong LINE_SCALE gives < 0.93
+        # The ink's centre of mass lies on the same row.
+        rows = np.arange(48)
+        centre = [(rows * p).sum() / p.sum() for p in (profile_ours, profile_theirs)]
+        assert abs(centre[0] - centre[1]) < 0.5, centre

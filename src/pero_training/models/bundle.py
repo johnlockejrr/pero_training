@@ -7,8 +7,8 @@ A bundle is a directory::
     model.safetensors    the weights (no pickled code)
 
 Unlike a training checkpoint (`pero_training.models.checkpoint`) it holds no optimizer state, no training
-config and no data references. ``bundle.json`` is written last, so a directory with it is complete. See
-docs/export.md.
+config and no data references. A bundle is written into a new or empty directory through a staging
+directory (:func:`staged_directory`), so it is complete or absent. See docs/export.md.
 """
 
 from __future__ import annotations
@@ -16,6 +16,10 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import shutil
+import tempfile
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
@@ -44,6 +48,33 @@ def _sha256(path: Path) -> str:
     return digest.hexdigest()
 
 
+@contextmanager
+def staged_directory(directory: str | Path) -> Iterator[Path]:
+    """Build an output directory in a staging directory next to it and move it into place when the
+    ``with`` block succeeds; on failure the staging directory is removed. ``directory`` must not exist or
+    be empty, so files of different exports are never mixed."""
+    target = Path(directory)
+    if target.exists() and (not target.is_dir() or any(target.iterdir())):
+        raise CheckpointError(f"{target} exists and is not an empty directory; export into a new directory")
+    target.parent.mkdir(parents=True, exist_ok=True)
+    staging = Path(tempfile.mkdtemp(prefix=f".{target.name}.partial-", dir=target.parent))
+    try:
+        yield staging
+        staging.chmod(0o777 & ~_umask())  # mkdtemp creates it private
+        if target.exists():
+            target.rmdir()
+        staging.rename(target)
+    except BaseException:
+        shutil.rmtree(staging, ignore_errors=True)
+        raise
+
+
+def _umask() -> int:
+    umask = os.umask(0)
+    os.umask(umask)
+    return umask
+
+
 def save_bundle(
     directory: str | Path,
     config: Config,
@@ -51,18 +82,27 @@ def save_bundle(
     model: CtcModel,
     info: dict[str, Any] | None = None,
 ) -> Path:
-    """Write the inference bundle of ``model`` into ``directory`` (created; existing bundle files are
-    replaced). ``info`` is stored as provenance (e.g. the source checkpoint and its step)."""
+    """Write the inference bundle of ``model`` into ``directory``, which must not exist or be empty
+    (:func:`staged_directory`). ``info`` is stored as provenance (e.g. the source checkpoint and step)."""
     check_consistency(config, tokenizer, model)
-    root = Path(directory)
-    root.mkdir(parents=True, exist_ok=True)
-    (root / BUNDLE_FILE).unlink(missing_ok=True)  # incomplete until bundle.json is written again
+    with staged_directory(directory) as root:
+        write_bundle(root, config, tokenizer, model, info)
+    return Path(directory)
+
+
+def write_bundle(
+    root: Path,
+    config: Config,
+    tokenizer: CharTokenizer,
+    model: CtcModel,
+    info: dict[str, Any] | None = None,
+) -> None:
+    """Write the bundle files into the existing directory ``root`` (no staging)."""
+    check_consistency(config, tokenizer, model)
     weights = root / WEIGHTS_FILE
     state = {key: value.detach().cpu().contiguous() for key, value in model.state_dict().items()}
     save_file(state, str(weights))
-    umask = os.umask(0)
-    os.umask(umask)
-    weights.chmod(0o666 & ~umask)  # safetensors creates the file private
+    weights.chmod(0o666 & ~_umask())  # safetensors creates the file private
     data = config.model_dump(mode="json")
     write_json_atomic(
         root / BUNDLE_FILE,
@@ -76,7 +116,6 @@ def save_bundle(
             "info": info or {},
         },
     )
-    return root
 
 
 def load_bundle(directory: str | Path, map_location: str | torch.device = "cpu") -> LoadedModel:
