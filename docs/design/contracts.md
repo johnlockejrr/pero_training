@@ -82,7 +82,9 @@ An `Alignment` maps ranges of the raw text to horizontal extents in the crop fra
   span or left uncovered; they are never split by guessing.
 - `provenance`: model identifier and aligner version.
 
-Window cropping (#10) uses only spans that lie completely inside a window (`Alignment.spans_within`).
+Window cropping (#10) uses only spans that lie completely inside a window (`Alignment.spans_within`);
+`Alignment.text_within` gives the raw-text range they show, or None if that text has gaps. CTC
+alignments are computed offline ([alignment](../alignment.md)).
 Lines without a usable alignment remain valid for full-line training.
 
 ## Samples: slices, context and padding

@@ -51,11 +51,14 @@ def write_json_atomic(path: Path, data: dict[str, Any]) -> None:
     write_atomic(path, json.dumps(data, ensure_ascii=False, indent=2) + "\n")
 
 
-def prepare_output(path: Path, resume: bool, settings: dict[str, Any]) -> dict[str, Any]:
+def prepare_output(
+    path: Path, resume: bool, settings: dict[str, Any], finished: str = "dataset.json"
+) -> dict[str, Any]:
     """Create the output directory of a writer, or check that an interrupted one can be resumed with the
-    same ``settings`` (stored in ``settings.json``). Returns the settings as JSON round-trips them."""
-    if (path / "dataset.json").exists():
-        raise FileExistsError(f"{path} already contains a finished dataset")
+    same ``settings`` (stored in ``settings.json``). Returns the settings as JSON round-trips them.
+    ``finished`` names the file whose presence marks a finished output."""
+    if (path / finished).exists():
+        raise FileExistsError(f"{path} already contains a finished {finished.removesuffix('.json')}")
     if path.exists() and any(path.iterdir()) and not resume:
         raise FileExistsError(f"{path} is not empty; use resume to continue an interrupted run")
     path.mkdir(parents=True, exist_ok=True)
