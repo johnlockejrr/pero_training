@@ -7,6 +7,7 @@ from __future__ import annotations
 import json
 import os
 import subprocess
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -31,6 +32,7 @@ from pero_training.models.pero import (
     export_pero_engine,
     pero_compatibility,
 )
+from pero_training.models.pero_network import network_from_bundle, read_safetensors
 from pero_training.testing.datasets import rendered_units
 from pero_training.text.tokenizer import CharTokenizer, LayoutKind
 from pero_training.text.vocabulary import Vocabulary
@@ -93,18 +95,17 @@ def test_bundle_round_trip_and_checks(tmp_path: Path, lines: list[Any]) -> None:
         load_bundle(tmp_path)
 
 
+JIT = hasattr(torch.jit, "script")
+needs_jit = pytest.mark.skipif(not JIT, reason="needs a torch with TorchScript (< 2.16)")
+
+
 @pytest.mark.parametrize("device", ["cpu", "cuda"])
-def test_exported_network_equals_the_native_model(tmp_path: Path, device: str) -> None:
+def test_pero_network_equals_the_native_model(tmp_path: Path, device: str) -> None:
     if device == "cuda" and not torch.cuda.is_available():
         pytest.skip("needs a CUDA GPU")
     config, tokenizer, model = _model()
-    export_pero_engine(tmp_path, config, tokenizer, model)
-    engine = json.loads((tmp_path / "ocr_engine.json").read_text())
-    assert engine["characters"] == list(tokenizer.vocabulary.symbols) and engine["line_px_height"] == 24
-    assert engine["line_vertical_scale"] == config.crop.vertical_scale and engine["checkpoint"] == "model.pt"
-    assert next(model.parameters()).device.type == "cpu"  # the caller's model is left in place
-    suffix = ".cpu" if device == "cpu" else ""
-    network = torch.jit.load(str(tmp_path / f"model.pt{suffix}"), map_location=device)
+    save_bundle(tmp_path, config, tokenizer, model)
+    network = network_from_bundle(tmp_path).to(device)
     native = model.to(device)
     for width in (1, 31, 32, 95, 200, 333):  # engine input widths: multiples of 32, plus 64
         x = engine_input(torch.rand(3, 3, 24, width, device=device), 24)
@@ -117,6 +118,56 @@ def test_exported_network_equals_the_native_model(tmp_path: Path, device: str) -
             width,
             (exported - reference).abs().max(),
         )
+
+
+def test_safetensors_reader_matches_the_library(tmp_path: Path) -> None:
+    from safetensors.torch import load_file, save_file
+
+    tensors = {
+        "f": torch.randn(3, 4),
+        "h": torch.randn(5).half(),
+        "b": torch.randn(2, 2).bfloat16(),
+        "i": torch.tensor(7),
+        "e": torch.empty(0, 3),
+    }
+    save_file(tensors, str(tmp_path / "t.safetensors"))
+    ours, theirs = read_safetensors(tmp_path / "t.safetensors"), load_file(str(tmp_path / "t.safetensors"))
+    assert ours.keys() == theirs.keys()
+    assert all(torch.equal(ours[k], theirs[k]) and ours[k].dtype == theirs[k].dtype for k in ours)
+
+
+@needs_jit
+@pytest.mark.parametrize("device", ["cpu", "cuda"])
+def test_torchscript_export(tmp_path: Path, device: str) -> None:
+    if device == "cuda" and not torch.cuda.is_available():
+        pytest.skip("needs a CUDA GPU")
+    config, tokenizer, model = _model()
+    export_pero_engine(tmp_path, config, tokenizer, model)
+    engine = json.loads((tmp_path / "ocr_engine.json").read_text())
+    assert engine["characters"] == list(tokenizer.vocabulary.symbols) and engine["line_px_height"] == 24
+    assert engine["line_vertical_scale"] == config.crop.vertical_scale and engine["checkpoint"] == "model.pt"
+    suffix = ".cpu" if device == "cpu" else ""
+    scripted = torch.jit.load(str(tmp_path / f"model.pt{suffix}"), map_location=device)
+    network = network_from_bundle(tmp_path).to(device)
+    x = engine_input(torch.rand(2, 3, 24, 150, device=device), 24)
+    with torch.no_grad():
+        assert torch.allclose(scripted(x), network(x), atol=1e-5)
+
+
+def test_export_without_torchscript_needs_another_python(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    config, tokenizer, model = _model()
+    monkeypatch.delattr(torch.jit, "script", raising=False)
+    with pytest.raises(ExportError, match="no TorchScript"):
+        export_pero_engine(tmp_path, config, tokenizer, model)
+    # The TorchScript file written by another interpreter (here: this one, in a subprocess).
+    if JIT:
+        export_pero_engine(tmp_path, config, tokenizer, model, python=sys.executable)
+        assert (tmp_path / "model.pt.cpu").read_bytes() == (tmp_path / "model.pt").read_bytes()
+    else:
+        with pytest.raises(ExportError, match="failed"):
+            export_pero_engine(tmp_path, config, tokenizer, model, python=sys.executable)
 
 
 def test_incompatible_configs_are_not_exported(tmp_path: Path) -> None:
@@ -140,10 +191,11 @@ def test_incompatible_configs_are_not_exported(tmp_path: Path) -> None:
             export_pero_engine(tmp_path / "x", config, tokenizer, model)
 
 
+@needs_jit
 def test_engine_recognizer_runs_exported_engines(tmp_path: Path, lines: list[Any]) -> None:
     config, tokenizer, model = _model()
     export_pero_engine(tmp_path, config, tokenizer, model)
-    recognizer = PeroEngineRecognizer(tmp_path / "ocr_engine.json")
+    recognizer = PeroEngineRecognizer.load(tmp_path / "ocr_engine.json")
     batch = model_input(LineCollator(24)(lines), "cpu")
     predictions = recognizer(batch)
     # The engine decodes all frames of its padded input: the same as decoding the native model's logits
@@ -161,60 +213,34 @@ def test_cli_export_and_evaluate(tmp_path: Path, capsys: pytest.CaptureFixture[s
     write_units(rendered_units(6, height=24, seed=1, split="test"), writer)
     writer.close({})
     save_checkpoint(tmp_path / "model.pt", config, tokenizer, model)
-    assert main(["model", "export", str(tmp_path / "model.pt"), "--output", str(tmp_path / "bundle")]) == 0
-    assert (
-        main(
-            [
-                "model",
-                "export",
-                str(tmp_path / "bundle"),
-                "--format",
-                "pero-ocr",
-                "--output",
-                str(tmp_path / "pero"),
-            ]
-        )
-        == 0
-    )
+
+    def export(source: str, output: str, *options: str) -> int:
+        return main(["model", "export", str(tmp_path / source), "--output", str(tmp_path / output), *options])
+
+    assert export("model.pt", "bundle") == 0
+    sources = ["model.pt", "bundle"]
+    pero = export("bundle", "pero", "--format", "pero-ocr")
+    if JIT:
+        assert pero == 0
+        sources += ["pero", "pero/ocr_engine.json"]
+    else:
+        assert pero == 2 and "no TorchScript" in capsys.readouterr().err
     capsys.readouterr()
-    for source in ("model.pt", "bundle", "pero", "pero/ocr_engine.json"):
+    for source in sources:
         output = tmp_path / f"eval_{source.replace('/', '_')}"
-        assert (
-            main(
-                [
-                    "evaluate",
-                    "model",
-                    str(tmp_path / source),
-                    str(tmp_path / "data"),
-                    "--output",
-                    str(output),
-                    "--device",
-                    "cpu",
-                    "--workers",
-                    "0",
-                    "-o",
-                    "evaluation.examples=0",
-                ]
-            )
-            == 0
-        )
+        command = [
+            "evaluate",
+            "model",
+            str(tmp_path / source),
+            str(tmp_path / "data"),
+            "--output",
+            str(output),
+        ]
+        assert main([*command, "--device", "cpu", "--workers", "0", "-o", "evaluation.examples=0"]) == 0
         assert json.loads(capsys.readouterr().out)["evaluated"] == 6
     bad = load_config(None, [*TINY, "preprocessing.channel_order=rgb"])
     save_checkpoint(tmp_path / "rgb.pt", bad, tokenizer, build_ctc_model(bad.model, tokenizer))
-    assert (
-        main(
-            [
-                "model",
-                "export",
-                str(tmp_path / "rgb.pt"),
-                "--format",
-                "pero-ocr",
-                "--output",
-                str(tmp_path / "r"),
-            ]
-        )
-        == 2
-    )
+    assert export("rgb.pt", "r", "--format", "pero-ocr") == 2
     assert "channel_order" in capsys.readouterr().err
 
 
@@ -271,6 +297,8 @@ def test_freshly_trained_model_runs_in_unmodified_pero_ocr(tmp_path: Path) -> No
                 "pero-ocr",
                 "--output",
                 str(tmp_path / "engine"),
+                "--python",
+                str(PERO_PYTHON),
             ]
         )
         == 0
@@ -287,7 +315,9 @@ def test_freshly_trained_model_runs_in_unmodified_pero_ocr(tmp_path: Path) -> No
     # Line by line: the engine's logits and transcripts equal those of the engine-layout recognizer.
     single = _run_engine(engine, crops, tmp_path / "single.npz", single=True)
     assert single["version"] == "0.8.0"
-    recognizer = PeroEngineRecognizer(engine)
+    # The reference: the network rebuilt from the bundle in this process (eager, no TorchScript).
+    network = network_from_bundle(tmp_path / "engine")
+    recognizer = PeroEngineRecognizer(network, json.loads(engine.read_text())["characters"], 24)
     for batch, text, logits in zip(batches, single["transcripts"], single["logits"], strict=True):
         ours = recognizer.logits(batch)[0].transpose(0, 1).numpy()
         assert ours.shape == logits.shape

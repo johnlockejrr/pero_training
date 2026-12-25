@@ -9,8 +9,17 @@ A trained checkpoint can be exported in two forms:
 
 ```bash
 pero-training model export runs/first/checkpoints/best.pt --output models/first             # bundle
-pero-training model export runs/first/checkpoints/best.pt --format pero-ocr --output models/first-pero
+pero-training model export runs/first/checkpoints/best.pt --format pero-ocr --output models/first-pero \
+    [--python /path/to/pero-env/bin/python]
 ```
+
+**TorchScript and PyTorch versions.** PERO OCR loads TorchScript, which PyTorch removed in 2.16
+(`torch.jit.script`, `load` and `save` no longer exist). pero-ocr 0.8.0 itself requires `torch<2.14`.
+The TorchScript file is therefore written by `--python`: the interpreter of another environment,
+normally the pero-ocr one (setup under [Parity](#parity)), which only needs torch. The file is then
+written by the torch that will load it. Without `--python` the file is written in-process, which works
+only with torch < 2.16. Everything else (bundle, compatibility checks, `ocr_engine.json`) is done by
+this project's environment.
 
 Both outputs work everywhere a model is accepted for inference. `evaluate model` takes a checkpoint, a
 bundle directory or an `ocr_engine.json` (see below).
@@ -43,7 +52,7 @@ imported from line lists record no crop geometry and are not checked.
 | File | Content |
 | --- | --- |
 | `ocr_engine.json` | `checkpoint` (`model.pt`, relative), `line_px_height` (`preprocessing.line_height`), `line_vertical_scale` (`crop.vertical_scale`), `net_name`, the ordered `characters`, `exported: true` |
-| `model.pt`, `model.pt.cpu` | the TorchScript network. PERO loads the `.cpu` file on the CPU; the two files are identical. |
+| `model.pt`, `model.pt.cpu` | the TorchScript network (`pero_training/models/pero_network.py`). PERO loads the `.cpu` file on the CPU; the two files are identical. |
 | `bundle.json`, `model.safetensors` | the inference bundle of the same model |
 
 The engine pads every batch with zeros. Lines start 32 px from the left. The width is the widest line
@@ -52,9 +61,10 @@ float in [0, 1] (BGR) and calls `model(x)` with `x` of shape `[N, 3, H, W]`. The
 `[N, characters + 1, W / 4]` with the blank last. The engine decodes them greedily over all frames,
 padding included.
 
-The exported network shares the trained layers. It processes the full input width without masking,
-which is exactly what the native model does for a single line that fills its batch (see
-[models](models.md)).
+The exported network is rebuilt from the bundle by `pero_training/models/pero_network.py`. That module
+imports only torch and the standard library (it also reads safetensors itself), so the pero-ocr
+environment can run it as a script. It processes the full input width without masking, which is exactly
+what the native model computes for a single line that fills its batch (see [models](models.md)).
 
 Only models that PERO can run as trained are exported. Anything else is refused with the reasons
 (`pero_compatibility(config)`):
@@ -73,8 +83,8 @@ Transformer model (#11).
 
 What we check:
 
-- **Network**: the TorchScript network equals the native model on engine inputs (CPU and CUDA;
-  `tests/test_export.py`).
+- **Network**: the network rebuilt from the bundle equals the native model on engine inputs (CPU and
+  CUDA), and the TorchScript file equals that network (with torch < 2.16); `tests/test_export.py`.
 - **Unmodified engine**: `tests/test_export.py::test_freshly_trained_model_runs_in_unmodified_pero_ocr`
   trains a small model with the trainer and exports it. It then runs the export in a separate
   pero-ocr 0.8.0 environment through `tests/pero_engine/run_engine.py`, which imports only `pero_ocr`.
@@ -89,7 +99,8 @@ What we check:
   PERO_OCR_PYTHON=/path/to/pero-env/bin/python uv run pytest tests/test_export.py
   ```
 
-  (pero-ocr 0.8.0 requires `torch<2.14`, so it cannot share this project's environment.)
+  (pero-ocr 0.8.0 requires `torch<2.14`, so it cannot share this project's environment. The test
+  writes the TorchScript file with that interpreter, as `--python` does.)
 
 Measured with a CTC model fine-tuned from the universal PERO model on a 705-line handwritten
 validation set (BF16 training, CPU inference):
@@ -114,7 +125,7 @@ recognizer come from the PyTorch versions (2.13 vs 2.14) and thread counts.
 pero-training evaluate model models/first-pero/ocr_engine.json DATASET --split test --output eval/
 ```
 
-This runs any exported PERO CTC engine with the engine's input layout and greedy decoding, and scores
+With a torch that still loads TorchScript (< 2.16), this runs any exported PERO CTC engine with the engine's input layout and greedy decoding, and scores
 it with the shared evaluator. Legacy engines are covered too, e.g. the universal models: the engine
 takes `line_px_height` from `ocr_engine.json`, and text normalization and evaluation options from
 `-c/-o`. Each of our batches is one engine call. The engine batches lines by width itself, so results

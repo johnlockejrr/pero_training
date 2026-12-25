@@ -12,9 +12,9 @@ contract is:
 * The model returns logits ``[N, characters + 1, W / 4]`` with the blank last; the engine decodes them
   greedily over all frames, the padding included.
 
-:func:`export_pero_engine` writes such an engine from a CTC model: a TorchScript network that shares the
-trained layers and processes the full input width without masking, which is what the trained model does
-for a batch of one full-width line (see `pero_training.models.backbone`). :func:`pero_compatibility`
+:func:`export_pero_engine` writes such an engine from a CTC model: the bundle, and the TorchScript network
+of :mod:`pero_training.models.pero_network` (TorchScript needs torch < 2.16; the file can be written by the
+pero-ocr environment's Python). :func:`pero_compatibility`
 lists the settings PERO cannot reproduce. :class:`PeroEngineRecognizer` runs any exported PERO CTC engine
 (also legacy ones, e.g. the universal models) inference-only with the engine's input layout, so the
 shared evaluator can score it. See docs/export.md.
@@ -22,24 +22,24 @@ shared evaluator can score it. See docs/export.md.
 
 from __future__ import annotations
 
-import copy
 import json
 import shutil
-from collections.abc import Sequence
+import subprocess
+from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any
 
 import torch
-from torch import nn
 
 import pero_training
 from pero_training.config import Config
 from pero_training.contracts import LineBatch
 from pero_training.data.writing import write_json_atomic
 from pero_training.evaluation import Prediction
+from pero_training.models import pero_network
 from pero_training.models.bundle import save_bundle
+from pero_training.models.checkpoint import CheckpointError
 from pero_training.models.ctc import CtcModel, CtcOutput, greedy_decode
-from pero_training.models.sequence import MultiscaleRecurrent
 from pero_training.text.tokenizer import CharTokenizer
 
 PERO_OCR_VERSION = "0.8.0"  # the tested revision
@@ -85,65 +85,40 @@ def pero_compatibility(config: Config) -> list[str]:
     return problems
 
 
-class PeroCtcNetwork(nn.Module):
-    """The full-width inference network of a :class:`CtcModel` (shares its layers): ``[N, 3, H, W]`` →
-    logits ``[N, C, W / stride]``. Valid for widths whose frame count is a multiple of the encoder's
-    pooling factor (guaranteed by the engine for compatible configs); scriptable with TorchScript."""
-
-    def __init__(self, model: CtcModel) -> None:
-        super().__init__()
-        self.blocks_2d = model.backbone.layers
-        encoder = model.encoder
-        self.multiscale = isinstance(encoder, MultiscaleRecurrent)
-        self.scales = nn.ModuleList(encoder.layers if isinstance(encoder, MultiscaleRecurrent) else [])
-        final = encoder.final_layer if isinstance(encoder, MultiscaleRecurrent) else None
-        self.final = nn.ModuleList([final] if final is not None else [])
-        self.hidden = encoder.output_size
-        self.output_layer = model.output
-
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        features = self.blocks_2d(x).amax(dim=2).transpose(1, 2)  # [N, T, D]
-        if self.multiscale:
-            result = torch.zeros(
-                features.shape[0],
-                features.shape[1],
-                self.hidden,
-                dtype=features.dtype,
-                device=features.device,
-            )
-            scaled = features
-            factor = 1
-            for number, layer in enumerate(self.scales):
-                if number > 0:
-                    scaled = nn.functional.max_pool1d(scaled.transpose(1, 2), 2).transpose(1, 2)
-                    factor = factor * 2
-                output, _ = layer(scaled)
-                result = result + output.repeat_interleave(factor, dim=1)
-            for layer in self.final:
-                result, _ = layer(result)
-            features = result
-        logits: torch.Tensor = self.output_layer(features.transpose(1, 2))
-        return logits
-
-
 def export_pero_engine(
     directory: str | Path,
     config: Config,
     tokenizer: CharTokenizer,
     model: CtcModel,
     info: dict[str, Any] | None = None,
+    python: str | Path | None = None,
 ) -> Path:
     """Write a PERO OCR engine (``ocr_engine.json``, ``model.pt``, ``model.pt.cpu``) into ``directory``,
     together with the native inference bundle of the same model. Raises :class:`ExportError` for configs
-    the engine cannot reproduce (:func:`pero_compatibility`)."""
+    the engine cannot reproduce (:func:`pero_compatibility`).
+
+    The TorchScript file is written by ``python`` (the interpreter of another environment, typically the
+    pero-ocr one, so the file is written by the torch that will load it) running
+    :mod:`pero_training.models.pero_network`, or in this process when ``python`` is None, which needs a
+    torch with TorchScript (< 2.16)."""
     problems = pero_compatibility(config)
     if problems:
         raise ExportError("the model cannot be exported to PERO OCR: " + "; ".join(problems))
     root = Path(directory)
     save_bundle(root, config, tokenizer, model, info)
-    network = PeroCtcNetwork(copy.deepcopy(model)).cpu().eval()  # leaves the caller's model in place
-    scripted = torch.jit.script(network)
-    scripted.save(str(root / CHECKPOINT_FILE))  # type: ignore[no-untyped-call]
+    checkpoint = root / CHECKPOINT_FILE
+    if python is not None:
+        command = [str(python), "-I", pero_network.__file__, str(root), str(checkpoint)]
+        result = subprocess.run(command, capture_output=True, text=True)
+        if result.returncode:
+            raise ExportError(f"writing TorchScript with {python} failed:\n{result.stderr[-2000:]}")
+    elif hasattr(torch.jit, "script"):
+        pero_network.script_bundle(root, checkpoint)
+    else:
+        raise ExportError(
+            f"torch {torch.__version__} has no TorchScript (removed in 2.16): pass the Python of an "
+            "environment with torch < 2.16, e.g. the pero-ocr one (--python)"
+        )
     # The engine loads `<checkpoint>.cpu` on the CPU; a scripted network is device-independent.
     shutil.copyfile(root / CHECKPOINT_FILE, root / f"{CHECKPOINT_FILE}.cpu")
     write_json_atomic(
@@ -173,25 +148,41 @@ def engine_input(images: torch.Tensor, height: int) -> torch.Tensor:
 
 
 class PeroEngineRecognizer:
-    """Runs an exported PERO OCR CTC engine (``ocr_engine.json``) like the engine does, as a
+    """Runs a PERO OCR CTC network (e.g. an exported engine, :meth:`load`) like the engine does, as a
     :class:`~pero_training.evaluation.Recognizer`: one engine call per batch (the engine batches lines by
     width itself, so results may differ slightly when its batches differ), greedy decoding over all frames.
     Inference only."""
 
-    def __init__(self, engine: str | Path, device: str | torch.device = "cpu") -> None:
+    def __init__(
+        self,
+        network: Callable[[torch.Tensor], torch.Tensor],
+        characters: Sequence[str],
+        height: int,
+        device: str | torch.device = "cpu",
+    ) -> None:
+        self.network = network
+        self.characters = characters
+        self.height = height
+        self.device = torch.device(device)
+
+    @classmethod
+    def load(cls, engine: str | Path, device: str | torch.device = "cpu") -> PeroEngineRecognizer:
+        """The engine of an ``ocr_engine.json`` (needs a torch that loads TorchScript, i.e. < 2.16)."""
         path = Path(engine)
-        self.config = json.loads(path.read_text(encoding="utf-8"))
-        checkpoint = Path(self.config["checkpoint"])
+        config = json.loads(path.read_text(encoding="utf-8"))
+        checkpoint = Path(config["checkpoint"])
         if not checkpoint.is_absolute():
             checkpoint = path.parent / checkpoint
-        self.device = torch.device(device)
-        if self.device.type == "cpu" and Path(f"{checkpoint}.cpu").exists():
+        device = torch.device(device)
+        if device.type == "cpu" and Path(f"{checkpoint}.cpu").exists():
             checkpoint = Path(f"{checkpoint}.cpu")
-        self.network = torch.jit.load(  # type: ignore[no-untyped-call]
-            str(checkpoint), map_location=self.device
-        ).eval()
-        self.characters: Sequence[str] = self.config["characters"]
-        self.height = int(self.config["line_px_height"])
+        if not hasattr(torch.jit, "load"):
+            raise CheckpointError(
+                f"torch {torch.__version__} cannot load TorchScript engines (removed in 2.16); "
+                "run PERO OCR and score its transcripts with `evaluate predictions`"
+            )
+        network = torch.jit.load(str(checkpoint), map_location=device).eval()  # type: ignore[no-untyped-call]
+        return cls(network, config["characters"], int(config["line_px_height"]), device)
 
     def logits(self, batch: LineBatch) -> torch.Tensor:
         """Logits ``[N, C + 1, W']`` of the engine's input for ``batch`` (float images on the device)."""

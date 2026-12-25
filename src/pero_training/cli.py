@@ -311,7 +311,7 @@ def _evaluate_model(args: argparse.Namespace) -> int:
     try:
         requested = load_config(args.config, args.override)
         if args.checkpoint.endswith(".json"):  # an exported PERO OCR engine, run like the engine
-            engine = PeroEngineRecognizer(args.checkpoint, device)
+            engine = PeroEngineRecognizer.load(args.checkpoint, device)
             config = requested.model_copy(
                 update={
                     "preprocessing": requested.preprocessing.model_copy(update={"line_height": engine.height})
@@ -522,7 +522,7 @@ def _model_export(args: argparse.Namespace) -> int:
         if args.format == "bundle":
             save_bundle(args.output, loaded.config, loaded.tokenizer, loaded.model, info)
         else:
-            export_pero_engine(args.output, loaded.config, loaded.tokenizer, loaded.model, info)
+            export_pero_engine(args.output, loaded.config, loaded.tokenizer, loaded.model, info, args.python)
     except (OSError, CheckpointError, ExportError) as error:
         sys.stderr.write(f"error: {error}\n")
         return 2
@@ -554,6 +554,11 @@ def _add_model_commands(commands: argparse._SubParsersAction[argparse.ArgumentPa
         choices=["bundle", "pero-ocr"],
         default="bundle",
         help="bundle: native inference bundle; pero-ocr: ocr_engine.json + TorchScript (and the bundle)",
+    )
+    export.add_argument(
+        "--python",
+        help="pero-ocr: the Python of an environment with torch < 2.16 (e.g. the pero-ocr one) to write the "
+        "TorchScript network; default: this process (needs torch < 2.16)",
     )
     export.set_defaults(handler=_model_export)
 
