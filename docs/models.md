@@ -2,7 +2,9 @@
 
 `pero_training.models` holds the recognition models. All models take model input (float line images
 `[B, 3, H, W]` with per-sample context widths, see [contracts](design/contracts.md)) and are evaluated
-through a recognizer ([evaluation](evaluation.md)).
+through a recognizer ([evaluation](evaluation.md)). `model.type` selects the family: `ctc` (the
+default) or `encoder_decoder`; both share the backbones and sequence encoders, the trainer and the
+evaluator.
 
 ## CTC baseline
 
@@ -31,9 +33,22 @@ with context width 0 has no valid frames and decodes to empty text.
 layers at `scales` temporal resolutions 1, 1/2, 1/4, … (max pooling by 2), upsampled by repetition and
 summed, then `final_layers` more bidirectional layers. They run on packed sequences, so the backward
 direction starts at each sample's last valid frame. `none` uses the backbone features directly.
+`transformer`: self-attention, see [below](#transformer-encoder); its section has its own keys (`dim`,
+`heads`, `layers`, `ff`, `dropout`).
 
 **Output.** A 1D convolution of width `output_kernel` to the CTC classes: text tokens `0 … N−1` and the
 blank `N` last, PERO's layout (see [text](design/text.md)).
+
+## Transformer encoder
+
+`model.encoder: {type: transformer, dim, heads, layers, ff, dropout}` (`TransformerSequenceEncoder`,
+blocks in `pero_training/models/attention.py`): a linear projection of the backbone features to `dim`,
+sinusoidal positions of the visual tokens (token `t` gets position `t`; no learned table, so no maximum
+line length), dropout, `layers` pre-norm blocks (`x + attention(norm(x))`, `x + feed_forward(norm(x))`
+with a GELU feed-forward of width `ff`) and a final layer norm. Attention uses PyTorch's
+`scaled_dot_product_attention`, which picks a fused kernel where one is available. Keys beyond a
+sample's context length are masked, so a line is encoded the same alone and in any batch; outputs on
+padding are zero. It works with both model types.
 
 ## Loss and decoding
 
@@ -54,11 +69,57 @@ probabilities over the valid frames. `CtcOutput.log_probs()` gives the frame log
 `CtcRecognizer(model, tokenizer, dtype=None)` is the recognizer for evaluation; `dtype` (e.g.
 `torch.bfloat16`) runs the model under autocast.
 
+## Encoder–decoder
+
+`EncoderDecoderModel` (`model.type: encoder_decoder`) = backbone → sequence encoder → autoregressive
+Transformer decoder (`model.decoder: {dim, heads, layers, ff, dropout, label_smoothing, max_length}`,
+filled in with defaults when the type is set). The decoder embeds the tokens, adds sinusoidal positions
+and runs `layers` pre-norm blocks of causal self-attention, cross-attention to the encoder output (keys
+beyond each sample's context length masked) and a feed-forward, then a final layer norm and a linear
+layer to the classes. The encoder output is projected to the decoder width if they differ. Any encoder
+works natively; the PERO export needs `transformer` or `none`.
+
+**Token layout.** PERO's autoregressive layout: text tokens `0 … N−1`, the sentence boundary `N` (both
+the start and the end of a line) and padding `N + 1`. The tokenizer chooses it from `model.type`.
+
+**Training.** Teacher forcing (`teacher_forcing`): the decoder reads `[boundary, t1 … tn]` and predicts
+`[t1 … tn, boundary]`. `sequence_loss` is the cross-entropy in FP32 (autocast off, optional
+`label_smoothing`), averaged over each line's predicted tokens (its end included) and then over lines,
+like the length-normalized CTC loss; padding positions are ignored. A line whose crop gives no visual
+token cannot be read and is excluded and counted, like an infeasible CTC line.
+
+**Inference.** `greedy_generate` starts every line with the boundary token and appends the most
+probable token (never padding) until every line has produced the boundary or `max_length` tokens (the
+end included; `decoder.max_length`, default 512). The decoder reruns over the whole prefix at every step,
+which is also what the PERO engine does; a key/value cache can be added later without changing the
+export. The confidence is the geometric mean of the chosen tokens' probabilities. A line is transcribed
+the same alone and in any batch. `EncoderDecoderRecognizer(model, tokenizer, dtype=None,
+max_length=None)` is the recognizer; it counts the lines cut by the length limit (`unterminated`,
+reported by `evaluate model` as `inference.unterminated_lines`).
+
+**Reference configuration.** `configs/models/encoder_decoder_small.yaml`: VGG backbone with horizontal
+stride 8 (64-128-256-256 channels, 3 rows left of a 48 px line), 4 encoder and 4 decoder layers of width
+256 with 4 heads and feed-forward 1024: 10.0M parameters with 511 characters (backbone 2.3M, encoder
+3.2M, decoder 4.5M). It exports to PERO OCR's Transformer engine ([export](export.md)). Larger and
+modern variants, benchmarks and throughput measurements follow in #11 phase B.
+
+**Small datasets (open question).** Trained from scratch for 12,000 steps on the 3,710 training lines
+of the Brno handwriting set, the reference model did not learn to read: it produced fluent text of the
+training transcriptions largely independent of the image, with CER ≈ 89% on the training lines
+themselves as well as on validation. On rendered random strings, where text cannot be memorized, the
+same model and trainer reach 1.5% CER on unseen lines after 3,000 steps, which shows that the pipeline
+can learn visual recognition. It does not show that too little data is the only cause of the
+handwriting failure; a decoder relying on its language model is a hypothesis. #11 phase B investigates
+it: teacher-forced cross-entropy and greedy training-set CER during training, shuffled images with
+unchanged targets, larger real handwriting data, an optional auxiliary CTC loss on the encoder, and
+initialization from a trained CTC model.
+
 ## Checkpoints
 
 `save_checkpoint(path, config, tokenizer, model, training=None)` writes one file with the resolved
 config, the tokenizer (vocabulary, layout, normalization) and the weights; `load_checkpoint` rebuilds the
-model from them. Checkpoints are loaded with `weights_only=True`. The trainer may store its state under
+model from them (`build_model` picks the family from `model.type`; the tokenizer's layout must be the
+one the type needs). Checkpoints are loaded with `weights_only=True`. The trainer may store its state under
 `training`. For inference, `load_model(path)` accepts a checkpoint or an inference bundle; bundles and
 the PERO OCR export are described in [export](export.md).
 

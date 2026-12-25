@@ -29,7 +29,7 @@ from safetensors.torch import load_file, save_file
 from pero_training.config import Config, ConfigError, config_from_dict
 from pero_training.data.writing import write_json_atomic
 from pero_training.models.checkpoint import CheckpointError, LoadedModel, check_consistency, load_checkpoint
-from pero_training.models.ctc import CtcModel, build_ctc_model
+from pero_training.models.factory import OcrModel, build_model
 from pero_training.text.tokenizer import CharTokenizer, TokenizationError
 
 BUNDLE_FORMAT = "pero_training.bundle"
@@ -79,7 +79,7 @@ def save_bundle(
     directory: str | Path,
     config: Config,
     tokenizer: CharTokenizer,
-    model: CtcModel,
+    model: OcrModel,
     info: dict[str, Any] | None = None,
 ) -> Path:
     """Write the inference bundle of ``model`` into ``directory``, which must not exist or be empty
@@ -94,7 +94,7 @@ def write_bundle(
     root: Path,
     config: Config,
     tokenizer: CharTokenizer,
-    model: CtcModel,
+    model: OcrModel,
     info: dict[str, Any] | None = None,
 ) -> None:
     """Write the bundle files into the existing directory ``root`` (no staging)."""
@@ -142,7 +142,7 @@ def load_bundle(directory: str | Path, map_location: str | torch.device = "cpu")
         tokenizer = CharTokenizer.from_dict(data["tokenizer"])
     except (ConfigError, TokenizationError, KeyError) as error:
         raise CheckpointError(f"{root}: {error}") from None
-    model = build_ctc_model(config.model, tokenizer)
+    model = build_model(config.model, tokenizer)
     check_consistency(config, tokenizer, model)
     model.load_state_dict(load_file(str(weights)))
     return LoadedModel(config, tokenizer, model.to(map_location), None)

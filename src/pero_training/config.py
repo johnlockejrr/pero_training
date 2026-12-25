@@ -11,10 +11,10 @@ from __future__ import annotations
 
 import warnings
 from pathlib import Path
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 
 import yaml
-from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
+from pydantic import BaseModel, ConfigDict, Discriminator, Field, Tag, ValidationError, model_validator
 
 #: Version of the config file format. Bump it when a change makes old files invalid or changes meaning.
 CONFIG_FORMAT_VERSION: Literal[1] = 1
@@ -345,7 +345,7 @@ class BackboneConfig(Section):
 
 
 class EncoderConfig(Section):
-    """Sequence encoder over the backbone features (see pero_training/models/sequence.py).
+    """Recurrent sequence encoder over the backbone features (see pero_training/models/sequence.py).
 
     ``multiscale_rnn``: bidirectional recurrent layers at ``scales`` temporal resolutions (1, 1/2, 1/4,
     ... by max pooling), upsampled and summed, then ``final_layers`` more bidirectional layers.
@@ -360,19 +360,75 @@ class EncoderConfig(Section):
     dropout: float = Field(0.0, ge=0, lt=1, description="Dropout between recurrent layers.")
 
 
-class ModelConfig(Section):
-    """The recognition model. The defaults reproduce PERO's ``VGG_LSTM_B64_L17_S4_CB4`` CTC model
-    (17.1M parameters with 511 characters)."""
-
-    type: Literal["ctc"] = "ctc"
-    backbone: BackboneConfig = BackboneConfig()
-    encoder: EncoderConfig = EncoderConfig()
-    output_kernel: int = Field(3, ge=1, description="Width of the 1D convolution producing the logits (odd).")
+class _TransformerStack(Section):
+    dim: int = Field(256, gt=0, description="Model width (divisible by heads).")
+    heads: int = Field(4, gt=0)
+    layers: int = Field(4, ge=1)
+    ff: int = Field(1024, gt=0, description="Hidden size of the feed-forward blocks.")
+    dropout: float = Field(0.1, ge=0, lt=1, description="Dropout on attention and residual branches.")
 
     @model_validator(mode="after")
-    def _odd_kernel(self) -> ModelConfig:
+    def _heads_divide_dim(self) -> _TransformerStack:
+        if self.dim % self.heads:
+            raise ValueError(f"dim {self.dim} is not divisible by heads {self.heads}")
+        return self
+
+
+class TransformerEncoderConfig(_TransformerStack):
+    """Self-attention sequence encoder (see pero_training/models/attention.py): a linear projection of
+    the backbone features to ``dim``, sinusoidal positions of the visual tokens, ``layers`` pre-norm
+    blocks over each sample's context tokens (batch padding is masked) and a final layer norm."""
+
+    type: Literal["transformer"] = "transformer"
+
+
+class DecoderConfig(_TransformerStack):
+    """Autoregressive Transformer decoder of ``encoder_decoder`` models (see
+    pero_training/models/attention.py): token embeddings with sinusoidal positions, ``layers`` pre-norm
+    blocks (causal self-attention, cross-attention to the encoder's context tokens, feed-forward), a
+    final layer norm and a linear output over the token layout (PERO's: text, boundary, padding)."""
+
+    label_smoothing: float = Field(0.0, ge=0, lt=1, description="Label smoothing of the training loss.")
+    max_length: int = Field(
+        512, gt=0, description="Inference: most tokens generated per line, the end token included."
+    )
+
+
+def _encoder_kind(value: Any) -> str:
+    """Union tag of an encoder section; without ``type`` it is the default (recurrent) encoder."""
+    kind = value.get("type") if isinstance(value, dict) else getattr(value, "type", None)
+    return "transformer" if kind == "transformer" else "recurrent"
+
+
+class ModelConfig(Section):
+    """The recognition model. The defaults reproduce PERO's ``VGG_LSTM_B64_L17_S4_CB4`` CTC model
+    (17.1M parameters with 511 characters).
+
+    ``ctc``: backbone, sequence encoder and a 1D convolution to per-frame logits (``output_kernel``).
+    ``encoder_decoder``: backbone, sequence encoder and an autoregressive ``decoder``."""
+
+    type: Literal["ctc", "encoder_decoder"] = "ctc"
+    backbone: BackboneConfig = BackboneConfig()
+    encoder: Annotated[
+        Annotated[EncoderConfig, Tag("recurrent")] | Annotated[TransformerEncoderConfig, Tag("transformer")],
+        Discriminator(_encoder_kind),
+    ] = EncoderConfig()
+    output_kernel: int = Field(3, ge=1, description="Width of the 1D convolution producing the logits (odd).")
+    decoder: DecoderConfig | None = Field(None, description="encoder_decoder only (defaults filled in).")
+
+    @model_validator(mode="before")
+    @classmethod
+    def _default_decoder(cls, data: Any) -> Any:
+        if isinstance(data, dict) and data.get("type") == "encoder_decoder" and data.get("decoder") is None:
+            data = {**data, "decoder": {}}
+        return data
+
+    @model_validator(mode="after")
+    def _consistent(self) -> ModelConfig:
         if self.output_kernel % 2 == 0:
             raise ValueError("output_kernel must be odd (centred on its frame)")
+        if (self.type == "encoder_decoder") != (self.decoder is not None):
+            raise ValueError("model.decoder is required by type encoder_decoder and allowed only there")
         return self
 
 

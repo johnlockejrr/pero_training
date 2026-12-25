@@ -6,8 +6,8 @@ target: trained CTC and Transformer encoder–decoder models are meant to be exp
 
 **Status: early development.** The package skeleton, configuration, shared data contracts, line
 data preparation from PAGE XML, sharded LMDB datasets with sampling and batching, augmentation,
-evaluation, the CTC baseline, the training loop and the export of CTC models (inference bundles and PERO
-OCR engines) exist so far. The plan and progress are tracked in the [roadmap issue #1](https://github.com/michal-hradis/pero_training/issues/1).
+evaluation, the CTC baseline, a small Transformer encoder–decoder, the training loop and the export of
+both (inference bundles and PERO OCR engines) exist so far. The plan and progress are tracked in the [roadmap issue #1](https://github.com/michal-hradis/pero_training/issues/1).
 
 ## Installation (development)
 
