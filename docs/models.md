@@ -59,7 +59,8 @@ probabilities over the valid frames. `CtcOutput.log_probs()` gives the frame log
 `save_checkpoint(path, config, tokenizer, model, training=None)` writes one file with the resolved
 config, the tokenizer (vocabulary, layout, normalization) and the weights; `load_checkpoint` rebuilds the
 model from them. Checkpoints are loaded with `weights_only=True`. The trainer may store its state under
-`training`. The inference bundle for export is a separate format.
+`training`. For inference, `load_model(path)` accepts a checkpoint or an inference bundle; bundles and
+the PERO OCR export are described in [export](export.md).
 
 ## PERO weights
 

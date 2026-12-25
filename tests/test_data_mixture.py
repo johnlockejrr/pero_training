@@ -147,6 +147,37 @@ def test_run_data_errors(two: DatasetMixture, tmp_path: Path) -> None:
     )
 
 
+def test_crop_settings_must_describe_the_datasets(tmp_path: Path) -> None:
+    from pero_training.config import CropConfig
+
+    crop = CropConfig(margin_vertical=0.25).model_dump(mode="json")  # margins do not matter
+    writer = ShardedLmdbWriter(tmp_path / "cropped", "png", settings={"crop": crop})
+    write_units(synthetic_units(pages=3, sources=("a",)), writer)
+    writer.close({})
+    mixture = DatasetMixture({"cropped": LineDataset(tmp_path / "cropped")})
+    datasets = f"data.datasets=[{{name: cropped, path: {tmp_path / 'cropped'}}}]"
+    select_run_data(load_config(None, [datasets]), mixture)
+    with pytest.raises(ValueError, match=r"vertical_scale 1\.15 vs 1\.3"):
+        select_run_data(load_config(None, [datasets, "crop.vertical_scale=1.3"]), mixture)
+    # Converted datasets keep the source's settings under source_settings (also through two conversions);
+    # datasets recorded before crop.cropper existed count as curved-arc@1.
+    legacy = {key: value for key, value in crop.items() if key != "cropper"}
+    nested = {
+        "converted_from": "b",
+        "source_settings": {"converted_from": "a", "source_settings": {"crop": legacy}},
+    }
+    writer = ShardedLmdbWriter(tmp_path / "converted", "png", settings=nested)
+    write_units(synthetic_units(pages=3, sources=("a",)), writer)
+    writer.close({})
+    converted = DatasetMixture({"converted": LineDataset(tmp_path / "converted")})
+    datasets = f"data.datasets=[{{name: converted, path: {tmp_path / 'converted'}}}]"
+    select_run_data(load_config(None, [datasets]), converted)
+    with pytest.raises(ValueError, match=r"dataset converted .*height 48 vs 40"):
+        select_run_data(
+            load_config(None, [datasets, "crop.height=40", "preprocessing.line_height=40"]), converted
+        )
+
+
 def test_source_weights_within_a_dataset(two: DatasetMixture, tmp_path: Path) -> None:
     from pero_training.training.data import sampling_groups
 

@@ -25,6 +25,7 @@ from pero_training.prepare.page_xml import LineAnnotation
 from pero_training.prepare.transform import TRANSFORM_NAME, TRANSFORM_VERSION, CurvedLineTransform
 
 CROPPER_NAME = f"{TRANSFORM_NAME}@{TRANSFORM_VERSION}"
+assert CropConfig.model_fields["cropper"].default == CROPPER_NAME, "crop.cropper must name this cropper"
 
 
 class CropError(ValueError):

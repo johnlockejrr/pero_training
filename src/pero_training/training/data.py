@@ -96,7 +96,52 @@ class RunData:
         }
 
 
+#: Crop settings that define what a stored line shows (margins and min_width do not).
+CROP_GEOMETRY = (
+    "height",
+    "mode",
+    "vertical_scale",
+    "baseline_position",
+    "top_padding",
+    "horizontal_padding",
+    "smoothing_sigma",
+    "cropper",
+)
+
+
+def recorded_crop_settings(settings: dict[str, Any] | None) -> dict[str, Any] | None:
+    """The crop settings a dataset was cropped with, also through conversions (``data convert`` keeps the
+    source dataset's settings as ``source_settings``); None for line-list imports."""
+    while settings:
+        if settings.get("crop") is not None:
+            return dict(settings["crop"])
+        settings = settings.get("source_settings")
+    return None
+
+
+def check_crop_geometry(config: Config, mixture: DatasetMixture) -> None:
+    """The run's ``crop`` section must describe its datasets: it is stored with the model and defines how
+    lines are cropped at inference (e.g. ``line_vertical_scale`` of a PERO OCR export). Datasets without
+    recorded crop settings (imported line lists) are not checked. Datasets prepared before the cropper
+    was recorded were cropped by ``curved-arc@1``, the only version so far."""
+    ours = config.crop.model_dump(mode="json")
+    for name, dataset in zip(mixture.names, mixture.datasets, strict=True):
+        stored = recorded_crop_settings(dataset.meta.get("settings"))
+        if stored is None:
+            continue
+        stored.setdefault("cropper", "curved-arc@1")
+        differ = [
+            f"{key} {stored.get(key)} vs {ours[key]}" for key in CROP_GEOMETRY if stored.get(key) != ours[key]
+        ]
+        if differ:
+            raise ValueError(
+                f"dataset {name} was cropped with other crop settings than the run's crop section "
+                f"(dataset vs run: {', '.join(differ)}); set crop.* to the dataset's values"
+            )
+
+
 def select_run_data(config: Config, mixture: DatasetMixture) -> RunData:
+    check_crop_geometry(config, mixture)
     entries = config.data.datasets
     train = mixture.select({e.name: e.train_splits for e in entries if e.weight > 0})
     if len(train) == 0:

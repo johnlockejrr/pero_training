@@ -23,6 +23,7 @@ crop:                  # line cropping from page images (data preparation)
   margin_vertical: 0.0     # extra rows above/below for geometric augmentation (fraction of height)
   margin_horizontal: 0.0   # extra columns at both ends (fraction of height); keep small
   min_width: 4
+  cropper: curved-arc@1  # recorded algorithm version; not PERO OCR's cropper (docs/export.md)
 augmentation:          # training only; see docs/augmentation.md
   preset: none         # none | printed | handwriting
   # The values below are the defaults (everything off). They are commented out so that a preset can

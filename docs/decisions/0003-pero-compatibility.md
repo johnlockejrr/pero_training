@@ -1,6 +1,7 @@
 # 0003 PERO OCR compatibility target
 
-**Status:** accepted (2026-12). Implemented by #9 and #11.
+**Status:** accepted (2026-12). CTC export implemented by #9 ([export](../export.md)); Transformer
+export by #11.
 
 ## Decision
 

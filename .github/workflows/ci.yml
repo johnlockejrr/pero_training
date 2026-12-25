@@ -23,3 +23,18 @@ jobs:
       - run: uv run --no-sync mypy
       - run: uv run --no-sync pytest
       - run: uv run --no-sync pero-training --help
+
+  pero-ocr:
+    # The PERO OCR export, run by an unmodified pero-ocr in its own environment (docs/export.md).
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+        with:
+          enable-cache: true
+      - run: uv sync --locked --extra cpu
+      - run: |
+          uv venv --python 3.12 "$RUNNER_TEMP/pero-ocr"
+          VIRTUAL_ENV="$RUNNER_TEMP/pero-ocr" uv pip install "pero-ocr==0.8.0" "torch==2.13.*" torchvision \
+            --index-strategy unsafe-best-match --extra-index-url https://download.pytorch.org/whl/cpu
+      - run: PERO_OCR_PYTHON="$RUNNER_TEMP/pero-ocr/bin/python" uv run --no-sync pytest tests/test_export.py

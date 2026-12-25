@@ -6,7 +6,8 @@ target: trained CTC and Transformer encoder–decoder models are meant to be exp
 
 **Status: early development.** The package skeleton, configuration, shared data contracts, line
 data preparation from PAGE XML, sharded LMDB datasets with sampling and batching, augmentation,
-evaluation, the CTC baseline and the training loop exist so far. The plan and progress are tracked in the [roadmap issue #1](https://github.com/michal-hradis/pero_training/issues/1).
+evaluation, the CTC baseline, the training loop and the export of CTC models (inference bundles and PERO
+OCR engines) exist so far. The plan and progress are tracked in the [roadmap issue #1](https://github.com/michal-hradis/pero_training/issues/1).
 
 ## Installation (development)
 
@@ -32,9 +33,10 @@ uv run pero-training data stats datasets/mine --validate   # statistics and vali
 uv run pero-training data vocabulary datasets/mine --split train --output vocab.json
 uv run pero-training train -c my.yaml --output runs/first
 uv run pero-training evaluate model runs/first/checkpoints/best.pt datasets/mine --split test --output eval/
-```
 
-Export commands are added as they are implemented.
+# Export for PERO OCR (docs/export.md): ocr_engine.json + TorchScript, plus the native inference bundle.
+uv run pero-training model export runs/first/checkpoints/best.pt --format pero-ocr --output models/first
+```
 
 ## Documentation
 

@@ -90,9 +90,11 @@ orchestration.)
 # Score precomputed predictions: JSONL objects {"line_id": ..., "text": ..., "confidence": ...}
 pero-training evaluate predictions DATASET predictions.jsonl --output runs/eval-a --split test \
     [-c config.yaml] [-o evaluation.relaxed=true]
-# Evaluate a model checkpoint (model, preprocessing and normalization come from the checkpoint)
+# Evaluate a model (model, preprocessing and normalization come from the checkpoint or bundle; an
+# exported PERO engine, ocr_engine.json, runs in the engine's input layout). --preset selects native
+# inference or the PERO engine's layout with or without its width cap; see docs/export.md.
 pero-training evaluate model model.pt DATASET --output runs/eval-m --split test [--precision bf16] \
-    [--device cuda] [--max-pixels 2000000] [--workers 2]
+    [--preset native|pero-0.8.0|pero-unbounded] [--device cuda] [--max-pixels 2000000] [--workers 2]
 # Compare two evaluations (second − first); exit code 1 unless they used the same lines and normalization
 pero-training evaluate compare runs/eval-a runs/eval-b [--variant relaxed]
 ```

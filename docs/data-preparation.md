@@ -65,10 +65,13 @@ The vertical extent is set by the `crop` config section:
 | `margin_vertical` | 0.0 | extra rows stored above and below the crop, as a fraction of `height` (rounded to whole rows) |
 | `margin_horizontal` | 0.0 | extra columns stored at both ends, as a fraction of `height` (rounded) |
 | `min_width` | 4 | narrower crops are rejected |
+| `cropper` | `curved-arc@1` | the cropping algorithm and its version; recorded with the dataset and with models trained on it |
 
 The crop scale is the same horizontally and vertically, so crop width follows the line length. Areas
-outside the page replicate the nearest page pixel. The geometry matches PERO's cropper; pixel-exact parity
-with PERO's own implementation is not claimed here (see #9).
+outside the page replicate the nearest page pixel. In `line_height` mode the geometry is PERO's, but the
+implementation is not PERO's cropper. The two are compared in
+[export: page cropping in PERO OCR](export.md#page-cropping-in-pero-ocr), which also lists the PERO
+page-parser settings a model needs.
 
 **Margins.** Training-time geometric augmentation (#18) resamples a line as if the cropper had been given
 slightly different geometry (shifted or scaled vertically, slanted, wavy). It needs image content beyond

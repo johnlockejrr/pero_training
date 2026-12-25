@@ -81,6 +81,11 @@ class CropConfig(Section):
         description="Extra columns stored at both ends of each crop, as a fraction of height (rounded).",
     )
     min_width: int = Field(4, ge=1, description="Crops narrower than this are rejected.")
+    cropper: Literal["curved-arc@1"] = Field(
+        "curved-arc@1",
+        description="Cropping algorithm and version (pero_training/prepare/transform.py); recorded with "
+        "datasets and models. Not PERO OCR's cropper (see docs/export.md).",
+    )
 
 
 class GeometryAugmentation(Section):
