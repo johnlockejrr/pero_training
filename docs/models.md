@@ -103,6 +103,14 @@ stride 8 (64-128-256-256 channels, 3 rows left of a 48 px line), 4 encoder and 4
 3.2M, decoder 4.5M). It exports to PERO OCR's Transformer engine ([export](export.md)). Larger and
 modern variants, benchmarks and throughput measurements follow in #11 phase B.
 
+**Small datasets.** Trained from scratch on a few thousand lines (the 3,710 training lines of the Brno
+handwriting set), the reference model does not learn to read: the decoder learns to produce fluent text
+of the training transcriptions without looking at the image (CER ≈ 89% on training and validation
+lines). On rendered random strings, where text cannot be memorized, the same model and trainer reach
+1.5% CER on unseen lines after 3,000 steps. Encoder–decoders need much more data than CTC models, or a
+recipe that forces the encoder to align (an auxiliary CTC loss, a backbone initialized from a CTC model,
+pre-training); this is #11 phase B.
+
 ## Checkpoints
 
 `save_checkpoint(path, config, tokenizer, model, training=None)` writes one file with the resolved

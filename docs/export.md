@@ -261,7 +261,10 @@ What we check:
   `test_freshly_trained_encoder_decoder_runs_in_unmodified_pero_ocr` trains a small encoder–decoder,
   exports it and runs it in `TransformerEngineLineOCR` (`run_engine.py --transformer`): line by line and
   with the engine's batching its transcripts must equal native greedy decoding, and its logits for the
-  produced tokens the native decoder's (to 10⁻⁴).
+  produced tokens the native decoder's (to 10⁻⁴). On real data, with the small reference model: on the
+  705 Brno validation lines (a model trained from scratch on Brno) and 300 unseen rendered lines (a model
+  trained on rendered text, 1.52% CER both as `native` and as `pero-0.8.0`), PERO's engine on the GPU
+  and on the CPU, with its own batching, gave transcripts identical to native inference on every line.
 - **Width cap**: `test_width_cap_matches_the_engine` passes the engine a line wider than its cap. The
   engine's truncated logits must equal those of the `pero-0.8.0` recognizer, and `pero-unbounded` reads
   the whole line.
