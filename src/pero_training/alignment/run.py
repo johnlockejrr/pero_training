@@ -3,6 +3,8 @@ alignment set (`pero_training.data.alignments`), resumable after the last commit
 
 from __future__ import annotations
 
+import hashlib
+import json
 import logging
 import time
 from collections import Counter
@@ -26,6 +28,10 @@ logger = logging.getLogger("pero_training.alignment")
 TOO_WIDE = "too_wide"  # the line alone exceeds the batch limits
 
 
+def _digest(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()[:32]
+
+
 def _entry(line_id: str, line: LineAlignment) -> dict[str, Any]:
     return {"line_id": line_id, "alignment": alignment_to_dict(line.alignment), "report": line.report()}
 
@@ -41,6 +47,7 @@ def _stats(lines: list[LineAlignment], seconds: float) -> dict[str, Any]:
         "cer_lines": len(cers),
         "unsupported_units": sum(line.unsupported for line in lines),
         "dropped_spans": sum(line.dropped for line in lines),
+        "outside_units": sum(line.outside for line in lines),
         "seconds": round(seconds, 3),
     }
 
@@ -49,7 +56,7 @@ def summarize(chunks: list[dict[str, Any]]) -> dict[str, Any]:
     """Totals of the chunk statistics of a run."""
     statuses: Counter[str] = Counter()
     reasons: Counter[str] = Counter()
-    lines = cer_lines = unsupported = dropped = 0
+    lines = cer_lines = unsupported = dropped = outside = 0
     cer_sum = seconds = 0.0
     for chunk in chunks:
         lines += chunk["count"]
@@ -59,6 +66,7 @@ def summarize(chunks: list[dict[str, Any]]) -> dict[str, Any]:
         cer_lines += chunk["cer_lines"]
         unsupported += chunk["unsupported_units"]
         dropped += chunk["dropped_spans"]
+        outside += chunk["outside_units"]
         seconds += chunk["seconds"]
     return {
         "lines": lines,
@@ -67,6 +75,7 @@ def summarize(chunks: list[dict[str, Any]]) -> dict[str, Any]:
         "mean_line_cer": round(cer_sum / cer_lines, 4) if cer_lines else None,
         "unsupported_units": unsupported,
         "dropped_spans": dropped,
+        "outside_units": outside,
         "seconds": round(seconds, 2),
         "lines_per_second": round(lines / seconds, 1) if seconds else None,
     }
@@ -87,8 +96,9 @@ def align_dataset(
     progress: Callable[[int, int], None] | None = None,
 ) -> dict[str, Any]:
     """Align ``samples`` of ``dataset`` with ``frames`` into the alignment set ``output``; returns the
-    summary stored in its ``alignments.json``. ``selection`` describes how ``samples`` were chosen (it is
-    part of the settings that a resumed run must repeat)."""
+    summary stored in its ``alignments.json``. ``selection`` describes how ``samples`` were chosen. A
+    resumed run must repeat the settings: the model (provenance, characters), quality limits, batching
+    and chunking, and the exact samples in order (their digest)."""
     settings = settings or AlignmentSettings()
     aligner = CtcAligner(
         frames.characters, frames.normalization, frames.line_height, frames.provenance, settings
@@ -101,6 +111,7 @@ def align_dataset(
         {
             "aligner": aligner.provenance,
             "characters": len(frames.characters),
+            "characters_digest": _digest(json.dumps(list(frames.characters), ensure_ascii=False).encode()),
             "normalization": str(frames.normalization),
             "line_height": frames.line_height,
             "quality": {
@@ -111,8 +122,10 @@ def align_dataset(
             },
             "selection": selection or {},
             "lines": len(samples),
+            "samples_digest": _digest(np.ascontiguousarray(samples, dtype="<i8").tobytes()),
             "chunk_lines": chunk_lines,
             "max_pixels": max_pixels,
+            "max_samples": max_samples,
         },
         resume,
     )

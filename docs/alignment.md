@@ -43,11 +43,17 @@ transcription.
    neighbouring units is the middle of the frames between their emissions. The first span starts, and
    the last one ends, `--edge-margin` line heights (default 0.25) beyond their emissions, clipped to the
    crop, because models emit the first and last characters well inside their ink.
+
+   A unit that the path emits only in the padding around the line gets no span: the crop does not show
+   it. This happens to characters cut off by the crop, such as a closing quote beyond its end, and to
+   characters the image lacks that the one-error tolerance accepted. Its text stays uncovered, and the
+   line becomes `partial`. No span has zero width.
 4. **Confidence.** Each span's confidence is the mean probability of its labels over its emission
    frames (for a wildcard, that of the best text class).
 
 The result is an `Alignment` with source `ctc`. The `provenance` names the aligner version, the model's
-file name and a digest of its weights.
+file name and digests of its weights (the file the engine actually loads on the chosen device) and,
+for engines, of `ocr_engine.json`.
 
 CTC emissions are peaks, not glyph extents. A boundary is accurate to about half the gap between the
 neighbouring emissions, and a model may emit a character slightly before or after its ink. The spans
@@ -64,6 +70,7 @@ A line **fails** (status `failed`, no spans, with a reason in its report) when:
 | `unsupported_symbols` | more than `--max-unsupported` (default 0.1) of its units contain symbols the model lacks |
 | `recognition_mismatch` | the model's own greedy transcription differs from the normalized ground truth by a CER above `--max-cer` (default 0.3) and by more than one error |
 | `low_confidence` | every span was dropped by `--min-confidence` |
+| `outside_crop` | every unit was emitted outside the crop, or dropped as low-confidence |
 | `too_wide` | the line alone exceeds `--max-pixels` |
 
 The recognition check catches transcriptions that do not belong to the image, or are incomplete, and
@@ -77,8 +84,8 @@ A failed or partial line is still used by whole-line training. Window cropping a
 the spans that exist.
 
 Each line's report stores the reason, the model's greedy transcription, its CER, the forced path's mean
-log-probability per frame, the number of units with unsupported symbols and the number of dropped
-spans. `data align-preview` draws the spans over the crops, with each span's text below it; with
+log-probability per frame, the number of units with unsupported symbols, the number of dropped
+low-confidence spans and the number of units emitted outside the crop. `data align-preview` draws the spans over the crops, with each span's text below it; with
 `--status failed`, it shows failed lines with their reason, their transcription and the model's.
 
 ## Alignment sets
@@ -105,15 +112,25 @@ dataset.index.has_flags(IndexFlags.ALIGNED_SPANS)  # mask of the lines with usab
 
 - **Overlay.** Lines in the set carry the set's alignment instead of their own. Lines outside it, for
   example in splits that were not aligned, keep their own alignment, if they have one.
-- **Belonging.** The set records the dataset's content fingerprint and length, and refuses other
-  datasets. Every entry names its line ID, which is checked when the line is read, so a set never
-  attaches to the wrong lines of a rebuilt dataset with the same records in another order.
+- **Belonging.** Entries and index columns are keyed by sample position, so a set belongs to one
+  dataset in one order. It records the dataset's content fingerprint (which records), its length and
+  its order digest (a digest of the line-ID hashes in sample order). Opening a dataset with a set
+  checks all three, reading the `line_hash` index column once, and refuses another dataset or the same
+  records in another order before anything is overlaid. Every entry also names its line ID, which is
+  checked whenever a line is read.
 - **Resume.** Lines are aligned in chunks of `--chunk-lines` (default 10,000). Each chunk is committed
   in one LMDB transaction, so an interrupted run continues after the last committed chunk with
-  `--resume`. The settings (model, quality limits, selected splits, chunking) must be the same. The set
-  is finished, and becomes readable, when `alignments.json` is written.
+  `--resume`. The resumed run must have the same settings, otherwise it is refused:
+  - the dataset, including its order;
+  - the model (provenance and a digest of its characters) and the quality limits;
+  - the exact samples in order (a digest), batching (`--max-pixels`, `--max-samples`) and chunking.
+
+  The set is finished, and becomes readable, when `alignments.json` is written.
 - **Memory.** Neither the run nor the reader keeps the texts or the alignments of the dataset in memory.
-  The run holds one chunk of results; the reader looks up one line at a time.
+  The run holds one chunk of results; the reader looks up one line at a time. Forced alignment rejects
+  a target that cannot fit its frames before allocating anything, so a corrupted or exceptionally long
+  transcription fails alone (`too_few_frames`). It also splits a batch into groups whose
+  `[lines, frames, states]` tensors stay within a fixed budget.
 
 `Alignment.text_within(x_start, x_end)` returns the raw-text range shown completely by a crop interval:
 the text of the spans inside it, if that text has no gaps. This is the selection window cropping needs.
@@ -133,10 +150,14 @@ Both measurements used the PERO universal CTC model (2025-03-19) on one RTX 4090
     span; leave about that margin when cutting windows.
   - The edge margin covers the first and last unit's ink on 99.5% of the lines.
 - **Handwriting.** The dataset was the Brno development set: 4,415 lines, held out for this model.
-  - 4,398 lines aligned. 17 failed the recognition check; the inspected ones had transcriptions
-    missing a character or a number visible on the line, so rejecting them was correct.
+  - 4,232 lines aligned completely and 166 partially. 17 failed the recognition check; the inspected
+    ones had transcriptions missing a character or a number visible on the line, so rejecting them was
+    correct.
+  - The partial lines have 213 units emitted outside the crop, 184 of them at the end of the line,
+    mostly `.`, `“` and `,`. The inspected ones are cut off by the crop itself: the line polygon ends
+    before the last character, or starts after the first.
   - The mean greedy CER of the model was 4.2%.
-  - The run took 6.9 s, about 640 lines/s. Roughly half of the time is the model and half the forced
+  - The run took 7.2 s, about 620 lines/s. Roughly half of the time is the model and half the forced
     alignment.
 
 ## Limits

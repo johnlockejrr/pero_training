@@ -410,7 +410,8 @@ class LineDataset:
     """A finished sharded LMDB dataset: ``len()``, ``dataset[i]`` → :class:`LineRecord`.
 
     With ``alignments``, an alignment set of the dataset (`pero_training.data.alignments`) replaces the
-    alignments of its samples in records and in the index.
+    alignments of its samples in records and in the index; opening then also reads the ``line_hash``
+    index column once, to check that the set belongs to this dataset in this order.
 
     Opening reads only ``dataset.json``; index columns are memory-mapped on first use and shards are
     opened lazily, once per process (so a dataset object can be pickled and handed to DataLoader workers).
@@ -433,12 +434,11 @@ class LineDataset:
             )
         self.content_fingerprint: str | None = self.meta.get("content_fingerprint")
         self.alignments: AlignmentSet | None = None
-        overrides: dict[str, Path] = {}
-        if alignments is not None:
+        self.index = LineIndex(self.path / "index", int(self.meta["length"]))
+        if alignments is not None:  # checks the dataset's identity and order (reads one index column)
             self.alignments = AlignmentSet(alignments)
-            self.alignments.check_dataset(self.content_fingerprint, int(self.meta["length"]))
-            overrides = self.alignments.columns
-        self.index = LineIndex(self.path / "index", int(self.meta["length"]), overrides)
+            self.alignments.check_dataset(self.content_fingerprint, len(self.index), self.index)
+            self.index = LineIndex(self.path / "index", len(self.index), self.alignments.columns)
         self.sources: list[str | None] = self.meta["sources"]
         self.splits: list[str | None] = self.meta["splits"]
         self._shards = [str((self.path / s["file"]).resolve()) for s in self.meta["shards"]]

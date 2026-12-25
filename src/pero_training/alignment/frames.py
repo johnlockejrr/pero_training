@@ -78,7 +78,12 @@ class EngineFrames:
         checkpoint = Path(json.loads(path.read_text(encoding="utf-8"))["checkpoint"])
         if not checkpoint.is_absolute():
             checkpoint = path.parent / checkpoint
-        self.provenance = f"engine={path.parent.name} weights={file_digest([checkpoint])}"
+        if self.device.type == "cpu":  # the file the engine loads on the CPU
+            checkpoint = Path(f"{checkpoint}.cpu")
+        # The engine configuration (characters, height, ...) and the weights the engine loads.
+        self.provenance = (
+            f"engine={path.parent.name} config={file_digest([path])} weights={file_digest([checkpoint])}"
+        )
 
     def __call__(self, batch: LineBatch) -> CtcOutput:
         from pero_training.models.pero import LINE_PADDING, SUBSAMPLING

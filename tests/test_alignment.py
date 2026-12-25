@@ -243,6 +243,22 @@ def test_failed_and_partial_lines(synthetic: list[LineRecord]) -> None:
     assert result.reason is None and result.unsupported == 1
     assert result.alignment.spans[0].text_end == 1 and result.alignment.status is AlignmentStatus.ALIGNED
     assert align(unknown, AlignmentSettings(max_unsupported=0.0)).reason == FailureReason.UNSUPPORTED_SYMBOLS
+    # A character the image lacks (accepted by the one-error tolerance) that the path emits only in the
+    # padding left of the line gets no span: its text stays uncovered, never a zero-width span.
+    padded = CtcOutput(output.logits.clone(), output.lengths, output.stride, output.offset)
+    extra = next(n for n, c in enumerate(characters) if c not in record.text)
+    padded.logits[0, 0, extra] = 9.0  # frame 0 is centred 31 px left of the line
+    assert line_crop_x(batch, padded, 0) < 0
+    aligner = CtcAligner(characters, NFC, frames.line_height, "oracle")
+    (outside,) = aligner.align(padded, [characters[extra] + record.text], batch.placements)
+    assert outside.reason is None and outside.outside == 1 and outside.cer is not None
+    assert outside.alignment.status is AlignmentStatus.PARTIAL
+    assert outside.alignment.spans[0].text_start == 1
+    assert all(span.x_end > span.x_start for span in outside.alignment.spans)
+    assert outside.alignment.text_within(0, record.width)[0] == 1  # type: ignore[index]
+    lone = CtcAligner(characters, NFC, frames.line_height, "oracle", AlignmentSettings(max_cer=1000))
+    (failed,) = lone.align(padded, [characters[extra]], batch.placements)
+    assert failed.reason == FailureReason.OUTSIDE_CROP and not failed.alignment.spans
     # Low-confidence spans are dropped: their text stays uncovered (partial).
     shaky = CtcOutput(output.logits.clone(), output.lengths, output.stride, output.offset)
     blank = len(characters)
@@ -252,6 +268,36 @@ def test_failed_and_partial_lines(synthetic: list[LineRecord]) -> None:
     (partial,) = aligner.align(shaky, [record.text], batch.placements)
     assert partial.alignment.status is AlignmentStatus.PARTIAL and partial.dropped >= 1
     assert partial.alignment.spans[0].text_start > 0
+
+
+def line_crop_x(batch: LineBatch, output: CtcOutput, frame: int) -> float:
+    return float(batch.placements[0].slices[0].input_to_crop(output.frame_to_input_x(frame)))
+
+
+def test_infeasible_outliers_cost_nothing_and_leave_other_lines_intact(
+    synthetic: list[LineRecord],
+) -> None:
+    # A target far beyond its frames is rejected before the batched tensors are built: 2M labels
+    # would need terabytes as [lines, frames, states]. The other lines are aligned as without it.
+    torch.manual_seed(3)
+    log_probs = torch.randn(3, 50, 6).log_softmax(-1)
+    targets = [[0, 1, 2], [1] * 2_000_000, [3, 3, 4]]
+    paths = forced_align(log_probs, torch.tensor([50, 50, 40]), targets, 5)
+    assert paths[1] is None
+    assert paths[0] == forced_align(log_probs[:1], torch.tensor([50]), targets[:1], 5)[0]
+    assert paths[2] == forced_align(log_probs[2:, :40], torch.tensor([40]), targets[2:], 5)[0]
+    # Grouping by a memory budget does not change any path.
+    grouped = forced_align(log_probs, torch.tensor([50, 50, 40]), [[0, 1], [2], [3, 3, 4]], 5, max_elements=1)
+    assert grouped == forced_align(log_probs, torch.tensor([50, 50, 40]), [[0, 1], [2], [3, 3, 4]], 5)
+    # Through the aligner: the corrupted line fails, the others align.
+    frames = OracleFrames(synthetic[:3], _characters(synthetic))
+    aligner = CtcAligner(frames.characters, NFC, frames.line_height, "oracle")
+    batch = model_input(LineCollator(frames.line_height)(synthetic[:3]), "cpu")
+    texts = [synthetic[0].text, "a" * 1_000_000, synthetic[2].text]
+    results = aligner.align(frames(batch), texts, batch.placements)
+    assert [r.reason for r in results] == [None, FailureReason.TOO_FEW_FRAMES, None]
+    clean = aligner.align(frames(batch), batch.texts, batch.placements)
+    assert results[0] == clean[0] and results[2] == clean[2]
 
 
 def test_text_within_needs_complete_gap_free_text() -> None:
@@ -293,6 +339,14 @@ def test_alignment_sets_overlay_datasets_and_resume(tmp_path: Path, synthetic: l
         align_dataset(dataset, frames, tmp_path / "set", samples, chunk_lines=4)
     with pytest.raises(FileExistsError, match="settings differ"):
         align_dataset(dataset, frames, tmp_path / "set", samples, chunk_lines=5, resume=True)
+    # A resumed run must see the same dataset order, the same samples and the same batching.
+    swapped = _dataset(tmp_path / "swapped", [synthetic[1], synthetic[0], *synthetic[2:]])
+    with pytest.raises(FileExistsError, match="dataset_order"):
+        align_dataset(swapped, frames, tmp_path / "set", samples, chunk_lines=4, resume=True)
+    with pytest.raises(FileExistsError, match="samples_digest"):
+        align_dataset(dataset, frames, tmp_path / "set", samples[::-1].copy(), chunk_lines=4, resume=True)
+    with pytest.raises(FileExistsError, match="max_samples"):
+        align_dataset(dataset, frames, tmp_path / "set", samples, chunk_lines=4, resume=True, max_samples=7)
     resumed: list[int] = []
     summary = align_dataset(
         dataset,
@@ -323,7 +377,9 @@ def test_alignment_sets_overlay_datasets_and_resume(tmp_path: Path, synthetic: l
     assert pickle.loads(pickle.dumps(aligned))[3].alignment == aligned[3].alignment
 
 
-def test_alignment_sets_belong_to_one_dataset(tmp_path: Path, synthetic: list[LineRecord]) -> None:
+def test_alignment_sets_belong_to_one_dataset(
+    tmp_path: Path, synthetic: list[LineRecord], monkeypatch: pytest.MonkeyPatch
+) -> None:
     dataset = _dataset(tmp_path / "data", synthetic)
     frames = OracleFrames(synthetic, _characters(synthetic))
     align_dataset(dataset, frames, tmp_path / "set", np.arange(3))  # a subset: others keep their own
@@ -334,12 +390,17 @@ def test_alignment_sets_belong_to_one_dataset(tmp_path: Path, synthetic: list[Li
     other = _dataset(tmp_path / "other", synthetic[:-1])
     with pytest.raises(ValueError, match="another dataset"):
         LineDataset(other.path, alignments=tmp_path / "set")
-    # Entries name their line: a set whose samples do not match is detected when read.
+    # The same records in another order: refused before any overlay (the index is keyed by position) ...
     swapped = _dataset(tmp_path / "swapped", [synthetic[1], synthetic[0], *synthetic[2:]])
-    assert swapped.content_fingerprint == dataset.content_fingerprint  # same records, other order
+    assert swapped.content_fingerprint == dataset.content_fingerprint
+    with pytest.raises(ValueError, match="another order"):
+        LineDataset(swapped.path, alignments=tmp_path / "set")
+    # ... and entries still name their line, which is checked whenever a record is read.
+    monkeypatch.setattr(AlignmentSet, "check_dataset", lambda *args: None)
     reordered = LineDataset(swapped.path, alignments=tmp_path / "set")
     with pytest.raises(DatasetError, match="in the alignment set"):
         reordered[0]
+    monkeypatch.undo()
     with pytest.raises(FileNotFoundError, match="alignment set"):
         AlignmentSet(tmp_path / "missing")
     writer = AlignmentWriter(tmp_path / "set2", dataset, {})
@@ -470,7 +531,7 @@ def test_engine_frames_cover_each_line_and_its_padding(tmp_path: Path) -> None:
     export_pero_engine(tmp_path / "engine", config, tokenizer, model)
     dataset = _rendered_dataset(tmp_path / "data")
     frames = EngineFrames(tmp_path / "engine/ocr_engine.json")
-    assert frames.normalization is NFC and frames.provenance.startswith("engine=engine weights=")
+    assert frames.normalization is NFC and frames.provenance.startswith("engine=engine config=")
     batch = model_input(LineCollator(frames.line_height)(dataset.__getitems__(range(6))), "cpu")
     output = frames(batch)
     for row, width in enumerate(batch.context_widths().tolist()):
@@ -482,7 +543,13 @@ def test_engine_frames_cover_each_line_and_its_padding(tmp_path: Path) -> None:
     summary = align_dataset(
         dataset, frames, tmp_path / "set", np.arange(len(dataset)), AlignmentSettings(max_cer=1000)
     )
-    assert summary["statuses"] == {"aligned": len(dataset)}
+    # An untrained engine emits some units in the padding: those lines are partial, never degenerate.
+    assert sum(summary["statuses"].values()) == len(dataset) and "failed" not in summary["statuses"]
+    aligned = LineDataset(dataset.path, alignments=tmp_path / "set")
+    for sample in range(len(aligned)):
+        record = aligned[sample]
+        assert record.alignment is not None
+        assert all(0 <= s.x_start < s.x_end <= record.width for s in record.alignment.spans)
 
 
 # PERO OCR's own forced alignment ------------------------------------------------------------------------

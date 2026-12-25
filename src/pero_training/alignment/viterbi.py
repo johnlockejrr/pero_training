@@ -18,6 +18,7 @@ when pero-ocr is installed) up to the choice among equally probable paths.
 
 from __future__ import annotations
 
+import itertools
 from collections.abc import Sequence
 from dataclasses import dataclass
 
@@ -40,27 +41,86 @@ class AlignedPath:
     frames: int
 
 
+#: Default bound on the elements of the per-group tensors ``[lines, frames, states]`` (about 5 bytes
+#: each: emission scores and back pointers).
+MAX_ELEMENTS = 1 << 26
+
+
+def required_frames(target: Sequence[int]) -> int:
+    """Frames a target needs: one per label plus a blank between equal neighbours (never between
+    wildcards, which may be different characters)."""
+    repeats = sum(1 for a, b in itertools.pairwise(target) if a == b and a != WILDCARD)
+    return len(target) + repeats
+
+
 def forced_align(
-    log_probs: torch.Tensor, lengths: torch.Tensor, targets: Sequence[Sequence[int]], blank: int
+    log_probs: torch.Tensor,
+    lengths: torch.Tensor,
+    targets: Sequence[Sequence[int]],
+    blank: int,
+    max_elements: int = MAX_ELEMENTS,
 ) -> list[AlignedPath | None]:
     """Forced paths of ``targets`` (label lists; :data:`WILDCARD` allowed) through ``log_probs``
     ``[B, T, C]`` (log-softmax outputs; frames at or beyond ``lengths[b]`` are ignored). ``None`` for a
-    line whose target has no path (too few frames). Empty targets give the all-blank path."""
+    line whose target has no path (too few frames). Empty targets give the all-blank path.
+
+    Targets that cannot fit their frames (:func:`required_frames`) are rejected before any tensor is
+    allocated, so a corrupted or exceptionally long transcription costs nothing. The other lines are
+    aligned in groups whose ``[lines, frames, states]`` tensors stay within ``max_elements`` (a line
+    above it alone forms a group); a feasible target has at most as many labels as frames, so a line
+    never needs more than ``T × (2T + 1)`` elements."""
     batch, frames, classes = log_probs.shape
     if len(targets) != batch:
         raise ValueError(f"{len(targets)} targets for a batch of {batch}")
     if not 0 <= blank < classes:
         raise ValueError(f"blank {blank} outside {classes} classes")
+    for target in targets:
+        for label in target:
+            if label != WILDCARD and not (0 <= label < classes and label != blank):
+                raise ValueError(f"invalid label {label} (blank {blank}, {classes} classes)")
+    line_frames = lengths.clamp(max=frames).tolist()
+    results: list[AlignedPath | None] = [None] * batch
+    pending = []
+    for row, target in enumerate(targets):
+        if not target and line_frames[row] == 0:
+            results[row] = AlignedPath((), (), (), 0.0, 0)
+        elif line_frames[row] > 0 and required_frames(target) <= line_frames[row]:
+            pending.append(row)
+    # Group lines of similar cost so that padding to the group's largest line wastes little.
+    pending.sort(key=lambda r: (line_frames[r], len(targets[r])))
+    groups: list[list[int]] = []
+    for row in pending:
+        if groups:
+            candidate = [*groups[-1], row]
+            longest_frames = max(line_frames[r] for r in candidate)
+            states = 2 * max(len(targets[r]) for r in candidate) + 1
+            if len(candidate) * longest_frames * states <= max_elements:
+                groups[-1] = candidate
+                continue
+        groups.append([row])
+    for group in groups:
+        index = torch.tensor(group, device=log_probs.device)
+        paths = _align_group(
+            log_probs[index, : max(line_frames[r] for r in group)],
+            lengths.to(log_probs.device)[index],
+            [targets[r] for r in group],
+            blank,
+        )
+        for member, path in zip(group, paths, strict=True):
+            results[member] = path
+    return results
+
+
+def _align_group(
+    log_probs: torch.Tensor, lengths: torch.Tensor, targets: Sequence[Sequence[int]], blank: int
+) -> list[AlignedPath | None]:
+    batch, frames, classes = log_probs.shape
     device = log_probs.device
     log_probs = log_probs.float()
     lengths = lengths.to(device=device, dtype=torch.int64).clamp(max=frames)
     label_counts = torch.tensor([len(t) for t in targets], dtype=torch.int64, device=device)
     longest = max([0, *(len(t) for t in targets)])
     states = 2 * longest + 1
-    for target in targets:
-        for label in target:
-            if label != WILDCARD and not (0 <= label < classes and label != blank):
-                raise ValueError(f"invalid label {label} (blank {blank}, {classes} classes)")
 
     labels = torch.full((batch, max(longest, 1)), blank, dtype=torch.int64)
     for row, target in enumerate(targets):

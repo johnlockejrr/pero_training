@@ -28,8 +28,10 @@ model gives it, when more than ``max_unsupported`` of its units contain symbols 
 the model's own greedy transcription differs from the ground truth by a character error rate above
 ``max_cer`` and by more than one error (the transcription probably does not belong to the image, or the
 model cannot read it; one error is tolerated so that short lines are not rejected for it).
-Spans with a confidence below ``min_confidence`` are dropped (their text is left uncovered: status
-``partial``); a line left without spans fails.
+Spans with a confidence below ``min_confidence`` are dropped, and so are units that the path emits only
+in the padding around the line (outside the crop: the line does not show them, e.g. a character the
+transcription has but the image lacks, accepted by the one-error tolerance); their text is left
+uncovered (status ``partial``). A line left without spans fails. No span has zero width.
 """
 
 from __future__ import annotations
@@ -61,6 +63,7 @@ class FailureReason:
     UNSUPPORTED_SYMBOLS = "unsupported_symbols"
     RECOGNITION_MISMATCH = "recognition_mismatch"
     LOW_CONFIDENCE = "low_confidence"
+    OUTSIDE_CROP = "outside_crop"
 
 
 @dataclass(frozen=True, slots=True)
@@ -115,8 +118,8 @@ def text_units(raw: str, symbols: Callable[[str], int | None], policy: Normaliza
 class LineAlignment:
     """The alignment of one line and its diagnostics: the failure ``reason`` (None if not failed), the
     model's greedy transcription, its character error rate against the normalized ground truth, the
-    forced path's mean log-probability per frame, the number of units with unsupported symbols and of
-    dropped low-confidence spans."""
+    forced path's mean log-probability per frame, the number of units with unsupported symbols, of
+    dropped low-confidence spans and of units dropped because the path emits them outside the crop."""
 
     alignment: Alignment
     reason: str | None
@@ -125,6 +128,7 @@ class LineAlignment:
     path_score: float | None
     unsupported: int
     dropped: int
+    outside: int = 0
 
     def report(self) -> dict[str, object]:
         return {
@@ -134,6 +138,7 @@ class LineAlignment:
             "path_score": None if self.path_score is None else round(self.path_score, 4),
             "unsupported": self.unsupported,
             "dropped": self.dropped,
+            "outside": self.outside,
         }
 
 
@@ -235,24 +240,35 @@ class CtcAligner:
         width = float(line_slice.line_width)
 
         def crop_x(frame: float) -> float:
-            x = line_slice.input_to_crop(output.frame_to_input_x(frame))
-            return min(max(x, 0.0), width)
+            return float(line_slice.input_to_crop(output.frame_to_input_x(frame)))
 
         spans = []
-        dropped = 0
+        dropped = outside = 0
         for number, unit in enumerate(units):
             confidence = min(max(emissions[number][2], 0.0), 1.0)
             if confidence < settings.min_confidence:
                 dropped += 1
                 continue
-            x_start, x_end = crop_x(boundaries[number]), crop_x(boundaries[number + 1])
+            # A unit emitted only in the padding around the line (the path had to place text the line
+            # does not show) has no position in the crop: leave its text uncovered.
+            first, last = emissions[number][0], emissions[number][1]
+            if crop_x(last - 0.5) <= 0.0 or crop_x(first - 0.5) >= width:
+                outside += 1
+                continue
+            x_start = min(max(crop_x(boundaries[number]), 0.0), width)
+            x_end = min(max(crop_x(boundaries[number + 1]), 0.0), width)
+            if round(x_end, 3) <= round(x_start, 3):
+                outside += 1
+                continue
             spans.append(
                 AlignedSpan(unit.raw_start, unit.raw_end, round(x_start, 3), round(x_end, 3), confidence)
             )
         diagnostics["dropped"] = dropped
+        diagnostics["outside"] = outside
         if not spans:
-            return self._failed(FailureReason.LOW_CONFIDENCE, recognized, **diagnostics)
-        status = AlignmentStatus.PARTIAL if dropped else AlignmentStatus.ALIGNED
+            reason = FailureReason.OUTSIDE_CROP if outside else FailureReason.LOW_CONFIDENCE
+            return self._failed(reason, recognized, **diagnostics)
+        status = AlignmentStatus.PARTIAL if dropped or outside else AlignmentStatus.ALIGNED
         alignment = Alignment(AlignmentSource.CTC, status, tuple(spans), self.provenance)
         alignment.validate_for(text, line_slice.line_width)
         return LineAlignment(
@@ -263,4 +279,5 @@ class CtcAligner:
             float(diagnostics["path_score"]),  # type: ignore[arg-type]
             unsupported,
             dropped,
+            outside,
         )

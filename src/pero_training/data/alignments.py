@@ -17,13 +17,19 @@ values, so an interrupted run resumes after the last committed chunk.
 
 ``LineDataset(path, alignments=set_path)`` reads the dataset with the set: records of samples in the set
 carry the set's alignment instead of their own, and the index has the set's ``flags`` and ``alignment``
-columns (`select_samples(..., require=IndexFlags.ALIGNED_SPANS)` then selects aligned lines). The set must
-belong to the dataset: same content fingerprint and length, and every entry names the line ID of its
-sample (checked when it is read).
+columns (`select_samples(..., require=IndexFlags.ALIGNED_SPANS)` then selects aligned lines).
+
+Entries and index columns are keyed by sample position, so a set belongs to one dataset **in one
+order**: it records the dataset's content fingerprint (which records), its length and its order digest
+(:func:`order_digest`: which line is at which position). Opening a dataset with a set and resuming a
+run both check all three, so neither the index overlay nor a resumed run can attach to a dataset with
+the same records in another order. Every entry also names the line ID of its sample, checked when it is
+read.
 """
 
 from __future__ import annotations
 
+import hashlib
 import json
 import struct
 from collections.abc import Iterator, Sequence
@@ -53,6 +59,16 @@ def _key(prefix: bytes, number: int) -> bytes:
     return prefix + _KEY.pack(number)
 
 
+def order_digest(index: Any) -> str:
+    """Digest (hex, 32 characters) of a dataset's line-ID hashes in sample order: identifies which line
+    is at which position. Reads the ``line_hash`` index column (8 bytes per line) once."""
+    digest = hashlib.sha256()
+    column = index["line_hash"]
+    for start in range(0, len(column), 1 << 20):
+        digest.update(np.ascontiguousarray(column[start : start + (1 << 20)]).tobytes())
+    return digest.hexdigest()[:32]
+
+
 class AlignmentWriter:
     """Writes an alignment set for ``dataset`` (a `pero_training.data.lmdb.LineDataset`) into ``path``.
 
@@ -77,6 +93,7 @@ class AlignmentWriter:
                 "format_version": ALIGNMENTS_FORMAT_VERSION,
                 "dataset_fingerprint": fingerprint,
                 "dataset_length": len(dataset),
+                "dataset_order": order_digest(dataset.index),
                 **settings,
             },
             finished=META_FILE,
@@ -156,6 +173,7 @@ class AlignmentWriter:
                 "format_version": ALIGNMENTS_FORMAT_VERSION,
                 "dataset_fingerprint": self.settings["dataset_fingerprint"],
                 "dataset_length": self.settings["dataset_length"],
+                "dataset_order": self.settings["dataset_order"],
                 "entries": aligned,
                 "settings": self.settings,
                 **info,
@@ -185,12 +203,19 @@ class AlignmentSet:
         """Index columns of the set (for `pero_training.data.index.LineIndex` overrides)."""
         return {column: self.path / "index" for column in COLUMNS}
 
-    def check_dataset(self, fingerprint: str | None, length: int) -> None:
+    def check_dataset(self, fingerprint: str | None, length: int, index: Any) -> None:
+        """Raise ValueError unless the set belongs to the dataset with this content fingerprint, length
+        and index (its order digest)."""
         expected = (self.meta["dataset_fingerprint"], self.meta["dataset_length"])
         if (fingerprint, length) != expected:
             raise ValueError(
                 f"{self.path} belongs to another dataset (content fingerprint {expected[0]}, "
                 f"{expected[1]} lines; this one: {fingerprint}, {length} lines)"
+            )
+        if order_digest(index) != self.meta["dataset_order"]:
+            raise ValueError(
+                f"{self.path} belongs to a dataset with the same records in another order; "
+                "align this dataset again"
             )
 
     def entry(self, sample: int) -> dict[str, Any] | None:
