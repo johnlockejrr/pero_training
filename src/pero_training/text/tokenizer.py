@@ -95,8 +95,8 @@ class CharTokenizer:
     ) -> None:
         self.vocabulary = vocabulary
         self.layout = TokenLayout.for_kind(LayoutKind(layout), len(vocabulary))
-        self.normalization = normalization
-        self.unknown = unknown
+        self.normalization = normalization = NormalizationPolicy(normalization)  # also accepts strings
+        self.unknown = unknown = UnknownPolicy(unknown)
         self.unknown_symbol = unknown_symbol
         self._unknown_id: int | None = None
         if unknown is UnknownPolicy.REPLACE:

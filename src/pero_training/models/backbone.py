@@ -5,11 +5,13 @@ feature vector per column position. Token ``t`` covers input columns ``[s·t, s�
 stride ``s``, so it is centred at ``x = s·t + s/2`` and the context lengths follow from the samples'
 context widths (:func:`~pero_training.contracts.tokens_within`).
 
-Batch padding is masked: input columns and, after every convolution, feature columns beyond a
-sample's context width (at that resolution, rounded up) are set to zero, exactly what the convolutions'
-zero padding gives a line that is alone in its batch. A line's features therefore do not depend on the
-other lines of its batch, except for a column that is only partly inside its context. Inputs without
-padding (e.g. one line, or lines of equal width) are processed exactly as by an unmasked network.
+The input is padded internally to a multiple of the stride, so every frame covers whole columns and
+pooling never drops a partial one. Batch padding is masked: input columns and, after every convolution,
+feature columns beyond a sample's context width (at that resolution, rounded up) are set to zero,
+exactly what the convolutions' zero padding gives a line that is alone in its batch. A line's features
+therefore do not depend on the other lines of its batch (in eval mode; batch normalization and dropout
+in training mode do). Inputs whose width is a multiple of the stride and that need no padding are
+processed exactly as by an unmasked network (PERO's). A sample with context width 0 has no valid frames.
 """
 
 from __future__ import annotations
@@ -57,7 +59,12 @@ class VggBackbone(nn.Module):
             raise ValueError(
                 f"input height {images.shape[2]} is below the row downsampling {self.row_factor}"
             )
-        padded = bool((context_widths < images.shape[3]).any())  # usually a CPU tensor: no device sync
+        # Pad the tensor to a multiple of the stride (at least one stride): pooling then never drops a
+        # partial column, and a line computes the same columns alone as in a wider batch.
+        width = max(-(-images.shape[3] // self.stride), 1) * self.stride
+        if width != images.shape[3]:
+            images = nn.functional.pad(images, (0, width - images.shape[3]))
+        padded = bool((context_widths < width).any())  # usually a CPU tensor: no device sync
         widths = context_widths.to(images.device)
 
         def masked(x: torch.Tensor) -> torch.Tensor:

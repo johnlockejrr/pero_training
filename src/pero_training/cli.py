@@ -333,6 +333,12 @@ def _evaluate_model(args: argparse.Namespace) -> int:
         workers=args.workers,
         conditions={"checkpoint": str(Path(args.checkpoint).resolve()), "precision": args.precision},
     )
+    if not evaluation.lines:
+        sys.stderr.write(
+            f"error: no line was evaluated: all {len(samples)} selected lines exceed the batch limits "
+            "(raise --max-pixels)\n"
+        )
+        return 2
     _write_evaluation(args, config, dataset, evaluation, settings, ("excluded",))
     return 0
 
@@ -357,7 +363,7 @@ def _model_import_legacy(args: argparse.Namespace) -> int:
 
     from pero_training.models import build_ctc_model, save_checkpoint
     from pero_training.models.legacy import LEGACY_NET, import_legacy_state_dict
-    from pero_training.text.tokenizer import CharTokenizer, LayoutKind
+    from pero_training.text.tokenizer import LayoutKind, tokenizer_from_config
     from pero_training.text.vocabulary import Vocabulary, VocabularyError
 
     try:
@@ -371,7 +377,9 @@ def _model_import_legacy(args: argparse.Namespace) -> int:
             *args.override,
         ]
         config = load_config(args.config, overrides)
-        tokenizer = CharTokenizer(Vocabulary.from_pero_engine(args.engine), LayoutKind.CTC)
+        tokenizer = tokenizer_from_config(
+            Vocabulary.from_pero_engine(args.engine), LayoutKind.CTC, config.text
+        )
         model = build_ctc_model(config.model, tokenizer)
         import_legacy_state_dict(model, torch.load(args.weights, map_location="cpu", weights_only=True))
     except (OSError, KeyError, ValueError, VocabularyError, RuntimeError) as error:

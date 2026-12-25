@@ -20,10 +20,12 @@ Frame `t` covers input columns `[s·t, s·(t+1))` and is centred at `x = s·t + 
 `ceil((context_width − s/2) / s)` valid frames (`tokens_within`), at most the frames the network
 produces.
 
-**Batch padding** is masked: input columns and, after each convolution, feature columns beyond a
-sample's context width are zeroed, as the convolutions' zero padding would do for a line alone. A line is
-recognized the same in any batch (up to a column only partly inside its context), so results do not
-depend on batch limits. Inputs without padding are processed exactly as by PERO's network.
+**Batch padding** is masked: the input is padded to a multiple of the stride (at least one stride),
+and input columns and, after each convolution, feature columns beyond a sample's context width are
+zeroed, as the convolutions' zero padding would do for a line alone. In eval mode a line is recognized
+the same alone and in any batch, so results do not depend on batch limits. Inputs whose width is a
+multiple of the stride and that need no padding are processed exactly as by PERO's network. A sample
+with context width 0 has no valid frames and decodes to empty text.
 
 **Encoder** (`model.encoder`). `multiscale_rnn`: bidirectional LSTM (or GRU, `cell`) stacks of `layers`
 layers at `scales` temporal resolutions 1, 1/2, 1/4, … (max pooling by 2), upsampled by repetition and

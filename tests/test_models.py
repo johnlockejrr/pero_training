@@ -29,6 +29,7 @@ from pero_training.models.ctc import required_frames
 from pero_training.models.legacy import _legacy_layer_names, import_legacy_state_dict
 from pero_training.models.sequence import MultiscaleRecurrent
 from pero_training.testing.datasets import rendered_units
+from pero_training.text.normalization import NormalizationPolicy
 from pero_training.text.tokenizer import CharTokenizer, LayoutKind
 from pero_training.text.vocabulary import Vocabulary
 
@@ -72,17 +73,30 @@ def test_reference_architecture_size_and_stride() -> None:
     assert parameters == 17_102_144  # PERO's VGG_LSTM_B64_L17_S4_CB4 with 511 characters
 
 
-def test_a_line_is_recognized_independently_of_its_batch() -> None:
+@pytest.mark.parametrize("width", [1, 2, 3, 4, 5, 6, 7, 37, 38, 39, 40, 41, 42, 43, 99])
+def test_a_line_is_recognized_independently_of_its_batch(width: int) -> None:
     torch.manual_seed(0)
     model = build_ctc_model(tiny_config().model, tokenizer_for(["abc"])).eval()
-    line = torch.rand(1, 3, 32, 40)
-    batch = torch.rand(2, 3, 32, 100)
-    batch[0, :, :, :40] = line[0]
+    line = torch.rand(1, 3, 32, width)
+    batch = torch.rand(3, 3, 32, 101)  # padding filled with noise, not zeros
+    batch[0, :, :, :width] = line[0]
+    expected = -(-(width - 2) // 4) if width > 2 else 0  # frames centred at 4t + 2 inside the line
     with torch.no_grad():
-        alone = model(line, torch.tensor([40]))
-        together = model(batch, torch.tensor([40, 100]))
-    assert together.lengths.tolist() == [10, 25]
-    assert torch.allclose(alone.logits[0], together.logits[0, :10], atol=1e-5)
+        alone = model(line, torch.tensor([width]))
+        together = model(batch, torch.tensor([width, 101, 60]))
+    assert alone.lengths.tolist() == [expected] and together.lengths[0].item() == expected
+    assert torch.allclose(alone.logits[0, :expected], together.logits[0, :expected], atol=1e-5)
+    decoded = greedy_decode(alone)[0]
+    assert all(end <= expected for _, end in decoded.frames)
+
+
+def test_a_sample_without_context_has_no_frames() -> None:
+    model = build_ctc_model(tiny_config().model, tokenizer_for(["abc"])).eval()
+    with torch.no_grad():
+        output = model(torch.rand(2, 3, 32, 20), torch.tensor([0, 20]))
+    assert output.lengths.tolist() == [0, 5] and greedy_decode(output)[0].ids == ()
+    loss = ctc_loss(output, TargetBatch(torch.tensor([[0], [1]]), torch.tensor([1, 1]), 3))
+    assert loss.feasible.tolist() == [False, True] and torch.isfinite(loss.loss)
 
 
 @pytest.mark.parametrize("cell", ["lstm", "gru"])
@@ -183,6 +197,9 @@ def test_tiny_model_overfits_and_evaluates(rendered: LineDataset, tmp_path: Path
     assert main(["evaluate", "model", *args, "-o", "evaluation.examples=2"]) == 0
     metrics = json.loads((output / "metrics.json").read_text())
     assert metrics["metrics"]["diplomatic"]["overall"]["cer"] == 0.0
+    too_small = ["--output", str(tmp_path / "none"), "--max-pixels", "100"]
+    assert main(["evaluate", "model", *args[:2], *too_small, "--device", "cpu", "--workers", "0"]) == 2
+    assert not (tmp_path / "none").exists()
     assert metrics["timing"]["conditions"]["precision"] == "fp32"
 
 
@@ -202,6 +219,14 @@ def test_recognizer_and_checkpoint_errors(tmp_path: Path) -> None:
         load_checkpoint(path)
     with pytest.raises(CheckpointError, match="cannot read"):
         load_checkpoint(tmp_path / "missing.pt")
+    config = tiny_config()
+    with pytest.raises(CheckpointError, match="contradicts the text config"):
+        identity = CharTokenizer(Vocabulary(list("abc")), LayoutKind.CTC, NormalizationPolicy.IDENTITY)
+        save_checkpoint(path, config, identity, build_ctc_model(config.model, identity))
+    with pytest.raises(CheckpointError, match="classes"):
+        save_checkpoint(path, config, tokenizer_for(["ab"]), model)
+    with pytest.raises(CheckpointError, match="different model config"):
+        save_checkpoint(path, load_config(), tokenizer, model)
 
 
 def _legacy_state(model: torch.nn.Module) -> dict[str, torch.Tensor]:
@@ -253,9 +278,13 @@ def test_legacy_import(tmp_path: Path) -> None:
     )
     torch.save(state, weights)
     output = tmp_path / "imported.pt"
-    assert main(["model", "import-legacy", str(engine), str(weights), "--output", str(output)]) == 0
+    text = ["-o", "text.normalization=identity", "-o", "text.unknown=replace", "-o", "text.unknown_symbol=c"]
+    assert main(["model", "import-legacy", str(engine), str(weights), "--output", str(output), *text]) == 0
     loaded = load_checkpoint(output)
     assert loaded.config.preprocessing.line_height == 40 and loaded.config.crop.vertical_scale == 1.2
+    assert loaded.config.text.normalization == "identity"
+    assert (loaded.tokenizer.normalization, loaded.tokenizer.unknown) == ("identity", "replace")
+    assert loaded.tokenizer.encode("ax").ids == (0, 2)  # the unknown x becomes c
     assert loaded.tokenizer.vocabulary == vocabulary
     engine.write_text(json.dumps({"net_name": "OTHER", "characters": ["a"]}))
     assert main(["model", "import-legacy", str(engine), str(weights), "--output", str(output)]) == 2

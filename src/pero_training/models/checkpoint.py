@@ -40,7 +40,9 @@ def save_checkpoint(
     model: CtcModel,
     training: dict[str, Any] | None = None,
 ) -> None:
-    """Write a checkpoint atomically (temporary file, then rename)."""
+    """Write a checkpoint atomically (temporary file, then rename). The tokenizer must match the text
+    config (normalization, unknown-symbol handling) and the model's class count."""
+    check_consistency(config, tokenizer, model)
     target = Path(path)
     target.parent.mkdir(parents=True, exist_ok=True)
     data: dict[str, Any] = {
@@ -55,6 +57,23 @@ def save_checkpoint(
     temporary = target.with_name(target.name + ".tmp")
     torch.save(data, temporary)
     temporary.replace(target)
+
+
+def check_consistency(config: Config, tokenizer: CharTokenizer, model: CtcModel) -> None:
+    """Raise CheckpointError if the tokenizer contradicts ``config.text`` or the model, or the model was
+    built from another model config: a checkpoint must describe exactly what it contains."""
+    text = config.text
+    stored = (str(tokenizer.normalization), str(tokenizer.unknown), tokenizer.unknown_symbol)
+    expected = (text.normalization, text.unknown, text.unknown_symbol)
+    if stored != expected:
+        raise CheckpointError(
+            f"tokenizer (normalization, unknown, unknown_symbol) = {stored} contradicts the text config "
+            f"{expected}"
+        )
+    if tokenizer.layout.size != model.classes:
+        raise CheckpointError(f"tokenizer has {tokenizer.layout.size} classes, the model {model.classes}")
+    if model.config != config.model:
+        raise CheckpointError("the model was built from a different model config than the one saved")
 
 
 def load_checkpoint(path: str | Path, map_location: str | torch.device = "cpu") -> LoadedModel:
@@ -76,5 +95,9 @@ def load_checkpoint(path: str | Path, map_location: str | torch.device = "cpu") 
     except (ConfigError, TokenizationError, KeyError) as error:
         raise CheckpointError(f"{path}: {error}") from None
     model = build_ctc_model(config.model, tokenizer)
+    try:
+        check_consistency(config, tokenizer, model)
+    except CheckpointError as error:
+        raise CheckpointError(f"{path}: {error}") from None
     model.load_state_dict(data["model"])
     return LoadedModel(config, tokenizer, model.to(map_location), data.get("training"))
