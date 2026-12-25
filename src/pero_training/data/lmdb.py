@@ -43,6 +43,7 @@ import lmdb
 import numpy as np
 
 from pero_training.contracts import LineRecord
+from pero_training.data.alignments import AlignmentSet
 from pero_training.data.index import INDEX_DTYPE, LineIndex, StringTable, index_row, write_columns
 from pero_training.data.records import RECORD_FORMAT_VERSION, decode_image, record_from_metadata
 from pero_training.data.writing import DatasetError, PreparedRecord, prepare_output, write_json_atomic
@@ -408,12 +409,15 @@ def _check_unique_ids(index: LineIndex, shards: list[Path]) -> None:
 class LineDataset:
     """A finished sharded LMDB dataset: ``len()``, ``dataset[i]`` → :class:`LineRecord`.
 
+    With ``alignments``, an alignment set of the dataset (`pero_training.data.alignments`) replaces the
+    alignments of its samples in records and in the index.
+
     Opening reads only ``dataset.json``; index columns are memory-mapped on first use and shards are
     opened lazily, once per process (so a dataset object can be pickled and handed to DataLoader workers).
     Nothing is read or decoded at startup and no per-record Python objects are kept.
     """
 
-    def __init__(self, path: str | Path) -> None:
+    def __init__(self, path: str | Path, alignments: str | Path | None = None) -> None:
         self.path = Path(path)
         meta_path = self.path / "dataset.json"
         if not meta_path.exists():
@@ -427,8 +431,14 @@ class LineDataset:
                 f"{self.path}: unsupported LMDB dataset version {versions[0]!r} (records {versions[1]!r}); "
                 f"supported: {LMDB_FORMAT_VERSION} (records {RECORD_FORMAT_VERSION}); prepare it again"
             )
-        self.index = LineIndex(self.path / "index", int(self.meta["length"]))
         self.content_fingerprint: str | None = self.meta.get("content_fingerprint")
+        self.alignments: AlignmentSet | None = None
+        overrides: dict[str, Path] = {}
+        if alignments is not None:
+            self.alignments = AlignmentSet(alignments)
+            self.alignments.check_dataset(self.content_fingerprint, int(self.meta["length"]))
+            overrides = self.alignments.columns
+        self.index = LineIndex(self.path / "index", int(self.meta["length"]), overrides)
         self.sources: list[str | None] = self.meta["sources"]
         self.splits: list[str | None] = self.meta["splits"]
         self._shards = [str((self.path / s["file"]).resolve()) for s in self.meta["shards"]]
@@ -448,7 +458,17 @@ class LineDataset:
             value = txn.get(_key(_RECORD, key))
         if value is None:
             raise DatasetError(f"{self.path}: record {key} of shard {shard} is missing")
-        return decode_record(value)
+        metadata, image = decode_record(value)
+        if self.alignments is not None:
+            entry = self.alignments.entry(sample)
+            if entry is not None:
+                if entry["line_id"] != metadata["line_id"]:
+                    raise DatasetError(
+                        f"{self.alignments.path}: sample {sample} is line {entry['line_id']!r} in the "
+                        f"alignment set but {metadata['line_id']!r} in the dataset"
+                    )
+                metadata["alignment"] = entry["alignment"]
+        return metadata, image
 
     def metadata(self, sample: int) -> dict[str, Any]:
         return self.raw(sample)[0]
@@ -480,7 +500,8 @@ class LineDataset:
 
     def close(self) -> None:
         """Close the shard handles of this dataset in this process (they reopen on the next read)."""
-        for path in self._shards:
+        paths = [*self._shards, *([self.alignments._lmdb] if self.alignments is not None else [])]
+        for path in paths:
             env = _READERS.pop(path, None)
             if env is not None:
                 env.close()

@@ -6,6 +6,8 @@
   splits, problem reports, restart and the directory dataset format.
 - [Datasets, sampling and batching](datasets.md): the sharded LMDB format and its index, samplers for
   training and evaluation under DDP, dynamic batching, statistics, validation and benchmarks.
+- [Offline alignment](alignment.md): forced alignment of transcriptions to line crops with a CTC model
+  (`data align`), quality checks, alignment sets stored next to datasets, previews and measured accuracy.
 - [Augmentation](augmentation.md): training-time geometric (CPU) and pixel (device) augmentation,
   presets, seeding and the `data augment-preview` collage.
 - [Evaluation](evaluation.md): CER/WER definitions, the evaluator, result files, prediction files,

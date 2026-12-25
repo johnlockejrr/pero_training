@@ -16,6 +16,7 @@ Conventions used throughout:
 from __future__ import annotations
 
 import enum
+import itertools
 import math
 from collections.abc import Sequence
 from dataclasses import dataclass, field, replace
@@ -116,6 +117,19 @@ class Alignment:
     def spans_within(self, x_start: float, x_end: float) -> tuple[AlignedSpan, ...]:
         """Spans that lie completely inside the horizontal interval ``[x_start, x_end]``."""
         return tuple(s for s in self.spans if s.x_start >= x_start and s.x_end <= x_end)
+
+    def text_within(self, x_start: float, x_end: float) -> tuple[int, int] | None:
+        """The raw-text range ``[start, end)`` shown completely by the interval ``[x_start, x_end]``: the
+        text of the spans inside it (:meth:`spans_within`). None if no span lies inside, or if the text
+        of those spans is not one gap-free range (uncovered text between them, whose position is
+        unknown, or a span outside the interval between them in text order)."""
+        inside = self.spans_within(x_start, x_end)
+        if not inside:
+            return None
+        for previous, current in itertools.pairwise(inside):
+            if previous.text_end != current.text_start:
+                return None
+        return inside[0].text_start, inside[-1].text_end
 
 
 # ---------------------------------------------------------------------------------------------------------

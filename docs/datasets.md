@@ -76,8 +76,9 @@ The uniqueness check sorts the line-ID hashes, so no set of IDs is held in memor
 actual IDs of any equal hashes. A duplicate is reported and leaves the dataset unfinished. Directory
 datasets detect duplicates earlier, while writing.
 
-**Immutability.** A finished dataset is never modified. Enriched data, such as offline alignments (#19),
-goes into a new dataset version.
+**Immutability.** A finished dataset is never modified. Offline alignments go into a separate
+alignment set that is read together with the dataset (`LineDataset(path, alignments=...)`, see
+[alignment](alignment.md#alignment-sets)); other enriched data goes into a new dataset version.
 
 **Content fingerprint.** `dataset.json` carries `content_fingerprint`: the sum (modulo 2^256) of the
 SHA-256 digests of all stored record values (metadata and encoded image). It identifies the records, not

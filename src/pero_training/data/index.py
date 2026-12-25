@@ -110,23 +110,30 @@ class StringTable:
         return number
 
 
+ALIGNMENT_FLAGS = IndexFlags.ALIGNMENT | IndexFlags.ALIGNED_SPANS | IndexFlags.FULLY_ALIGNED
+
+
+def alignment_columns(alignment: Mapping[str, Any] | None) -> tuple[IndexFlags, int]:
+    """The alignment flags and the ``alignment`` column value of a serialized alignment (or None)."""
+    flags = IndexFlags(0)
+    if alignment is None:
+        return flags, 0
+    flags |= IndexFlags.ALIGNMENT
+    status = AlignmentStatus(alignment["status"])
+    if status is not AlignmentStatus.FAILED:
+        flags |= IndexFlags.ALIGNED_SPANS
+    if status is AlignmentStatus.ALIGNED:
+        flags |= IndexFlags.FULLY_ALIGNED
+    return flags, 1 + ALIGNMENT_SOURCES.index(AlignmentSource(alignment["source"]))
+
+
 def index_row(
     metadata: Mapping[str, Any], shard: int, key: int, sources: StringTable, splits: StringTable
 ) -> tuple[Any, ...]:
     """The index row of a record, given its metadata (see `pero_training.data.records.record_metadata`)."""
-    flags = IndexFlags(0)
+    flags, alignment_code = alignment_columns(metadata.get("alignment"))
     if metadata.get("geometry") is not None:
         flags |= IndexFlags.GEOMETRY
-    alignment = metadata.get("alignment")
-    alignment_code = 0
-    if alignment is not None:
-        flags |= IndexFlags.ALIGNMENT
-        status = AlignmentStatus(alignment["status"])
-        if status is not AlignmentStatus.FAILED:
-            flags |= IndexFlags.ALIGNED_SPANS
-        if status is AlignmentStatus.ALIGNED:
-            flags |= IndexFlags.FULLY_ALIGNED
-        alignment_code = 1 + ALIGNMENT_SOURCES.index(AlignmentSource(alignment["source"]))
     reading_order = metadata.get("reading_order")
     page_number = metadata.get("page_number")
     region = metadata.get("region_id")
@@ -157,9 +164,11 @@ class LineIndex:
     """Read-only, memory-mapped columns of a dataset index. Columns are mapped on first access; mapped
     pages are shared between processes through the page cache, so workers add little memory."""
 
-    def __init__(self, path: str | Path, length: int) -> None:
+    def __init__(self, path: str | Path, length: int, overrides: Mapping[str, Path] | None = None) -> None:
         self.path = Path(path)
         self.length = length
+        #: Columns read from other directories (an alignment set's ``flags`` and ``alignment``).
+        self.overrides = dict(overrides or {})
         self._columns: dict[str, np.ndarray] = {}
 
     def __len__(self) -> int:
@@ -170,14 +179,14 @@ class LineIndex:
             raise KeyError(f"unknown index column {column!r}")
         array = self._columns.get(column)
         if array is None:
-            array = np.load(self.path / f"{column}.npy", mmap_mode="r")
+            array = np.load(self.overrides.get(column, self.path) / f"{column}.npy", mmap_mode="r")
             if array.shape != (self.length,) or array.dtype != INDEX_DTYPE[column]:
                 raise ValueError(f"index column {column} has shape {array.shape} and type {array.dtype}")
             self._columns[column] = array
         return array
 
     def __getstate__(self) -> dict[str, Any]:
-        return {"path": self.path, "length": self.length, "_columns": {}}
+        return {"path": self.path, "length": self.length, "overrides": self.overrides, "_columns": {}}
 
     def row(self, sample: int) -> dict[str, int]:
         return {column: int(self[column][sample]) for column in COLUMNS}

@@ -151,11 +151,16 @@ def _data_stats(args: argparse.Namespace) -> int:
     from pero_training.data.stats import dataset_stats, validate_dataset
 
     try:
-        dataset = LineDataset(args.dataset)
+        dataset = LineDataset(args.dataset, alignments=args.alignments)
     except (FileNotFoundError, ValueError) as error:
         sys.stderr.write(f"error: {error}\n")
         return 2
     result: dict[str, object] = dataset_stats(dataset, args.line_height)
+    if dataset.alignments is not None:
+        meta = dataset.alignments.meta
+        alignment_set: dict[str, object] = {"path": str(dataset.alignments.path)}
+        alignment_set.update({key: meta[key] for key in ("entries", "summary") if key in meta})
+        result["alignment_set"] = alignment_set
     problems = 0
     if args.validate:
         logger = logging.getLogger("pero_training.data")
@@ -164,6 +169,89 @@ def _data_stats(args: argparse.Namespace) -> int:
         problems = validation["problems"]
     sys.stdout.write(json.dumps(result, ensure_ascii=False, indent=2) + "\n")
     return 1 if problems else 0
+
+
+def _data_align(args: argparse.Namespace) -> int:
+    import torch
+
+    from pero_training.alignment.ctc import AlignmentSettings
+    from pero_training.alignment.frames import load_frames
+    from pero_training.alignment.run import align_dataset
+    from pero_training.data.lmdb import LineDataset
+    from pero_training.data.writing import DatasetError
+    from pero_training.models.checkpoint import CheckpointError
+
+    device = torch.device(args.device or ("cuda" if torch.cuda.is_available() else "cpu"))
+    logger = logging.getLogger("pero_training.alignment")
+    try:
+        dataset = LineDataset(args.dataset)
+        samples = _selected_samples(dataset, args.split)
+        settings = AlignmentSettings(
+            max_cer=args.max_cer,
+            max_unsupported=args.max_unsupported,
+            min_confidence=args.min_confidence,
+            edge_margin=args.edge_margin,
+        )
+        frames = load_frames(args.model, device)
+        summary = align_dataset(
+            dataset,
+            frames,
+            args.output,
+            samples,
+            settings,
+            max_pixels=args.max_pixels,
+            max_samples=args.max_samples,
+            chunk_lines=args.chunk_lines,
+            workers=args.workers,
+            resume=args.resume,
+            selection={"splits": sorted(args.split)},
+            progress=lambda done, total: logger.info("%d / %d lines aligned", done, total),
+        )
+    except (FileNotFoundError, FileExistsError, ValueError, DatasetError, CheckpointError) as error:
+        sys.stderr.write(f"error: {error}\n")
+        return 2
+    sys.stdout.write(json.dumps(summary, ensure_ascii=False, indent=2) + "\n")
+    return 0
+
+
+def _data_align_preview(args: argparse.Namespace) -> int:
+    import cv2
+    import numpy as np
+
+    from pero_training.alignment.preview import render_preview
+    from pero_training.contracts import AlignmentStatus
+    from pero_training.data.lmdb import LineDataset
+
+    try:
+        dataset = LineDataset(args.dataset, alignments=args.alignments)
+        samples = _selected_samples(dataset, args.split)
+    except (FileNotFoundError, ValueError) as error:
+        sys.stderr.write(f"error: {error}\n")
+        return 2
+    assert dataset.alignments is not None
+    if args.status:
+        entries = {
+            sample: entry
+            for sample, entry in dataset.alignments.entries()
+            if entry["alignment"]["status"] in args.status
+        }
+        samples = samples[np.isin(samples, np.fromiter(entries, dtype=np.int64, count=len(entries)))]
+    if len(samples) == 0:
+        sys.stderr.write("error: no lines selected\n")
+        return 2
+    rng = np.random.default_rng(args.seed)
+    chosen = np.sort(rng.choice(samples, size=min(args.lines, len(samples)), replace=False))
+    lines = []
+    for sample in chosen.tolist():
+        entry = dataset.alignments.entry(sample)
+        lines.append((dataset[sample], None if entry is None else entry["report"]))
+    collage = render_preview(lines, args.line_height, args.font, args.scale)
+    if not cv2.imwrite(args.output, collage):
+        sys.stderr.write(f"error: cannot write {args.output}\n")
+        return 2
+    statuses = [str(AlignmentStatus(s)) for s in args.status]
+    sys.stdout.write(json.dumps({"output": args.output, "lines": len(chosen), "status": statuses}) + "\n")
+    return 0
 
 
 def _data_benchmark(args: argparse.Namespace) -> int:
@@ -743,7 +831,7 @@ def _add_evaluate_commands(commands: argparse._SubParsersAction[argparse.Argumen
 
 
 def _add_data_commands(commands: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
-    data = commands.add_parser("data", help="convert, inspect, validate and benchmark datasets")
+    data = commands.add_parser("data", help="convert, inspect, align, validate and benchmark datasets")
     data_commands = data.add_subparsers(dest="data_command", required=True, metavar="COMMAND")
     convert = data_commands.add_parser("convert", help="convert a directory dataset to sharded LMDB")
     convert.add_argument("source", help="finished directory dataset")
@@ -770,10 +858,71 @@ def _add_data_commands(commands: argparse._SubParsersAction[argparse.ArgumentPar
     stats = data_commands.add_parser("stats", help="statistics of an LMDB dataset (from its index)")
     stats.add_argument("dataset")
     stats.add_argument("--line-height", type=int, default=48, help="model input height for input widths")
+    stats.add_argument("--alignments", help="read the dataset with this alignment set (data align)")
     stats.add_argument(
         "--validate", action="store_true", help="also read and check every record (exit code 1 on problems)"
     )
     stats.set_defaults(handler=_data_stats)
+    align = data_commands.add_parser(
+        "align",
+        help="align transcriptions to line crops with a CTC model into an alignment set",
+        description="Forced alignment of the ground-truth transcriptions of an LMDB dataset with a CTC "
+        "model: an exported PERO OCR CTC engine (ocr_engine.json) or a CTC checkpoint/bundle of this "
+        "package. The alignments go into a new alignment set directory (the dataset is not changed); "
+        "read the dataset with it via LineDataset(path, alignments=...). See docs/alignment.md.",
+    )
+    align.add_argument("dataset", help="LMDB dataset directory")
+    align.add_argument("--model", required=True, help="ocr_engine.json, CTC checkpoint or bundle")
+    align.add_argument("--output", required=True, help="alignment set directory to write")
+    align.add_argument("--split", action="append", default=[], help="only these splits (repeatable)")
+    align.add_argument("--device", help="default: cuda if available")
+    align.add_argument("--resume", action="store_true", help="continue an interrupted run")
+    align.add_argument(
+        "--max-cer",
+        type=float,
+        default=0.3,
+        help="fail lines whose greedy transcription has a higher CER against the text (default 0.3)",
+    )
+    align.add_argument(
+        "--max-unsupported",
+        type=float,
+        default=0.1,
+        help="fail lines with more units containing symbols the model lacks (fraction, default 0.1)",
+    )
+    align.add_argument(
+        "--min-confidence", type=float, default=0.0, help="drop spans with a lower confidence (default 0)"
+    )
+    align.add_argument(
+        "--edge-margin",
+        type=float,
+        default=0.25,
+        help="extend the first and last span by this many line heights (default 0.25)",
+    )
+    align.add_argument("--max-pixels", type=int, default=4_000_000, help="input pixels per batch")
+    align.add_argument("--max-samples", type=int, default=128, help="lines per batch")
+    align.add_argument("--chunk-lines", type=int, default=10_000, help="lines per committed chunk")
+    align.add_argument("--workers", type=int, default=2, help="data loading workers (default 2)")
+    align.set_defaults(handler=_data_align)
+    align_preview = data_commands.add_parser(
+        "align-preview", help="render lines with their alignment spans (PNG/JPEG collage)"
+    )
+    align_preview.add_argument("dataset", help="LMDB dataset directory")
+    align_preview.add_argument("--alignments", required=True, help="alignment set directory")
+    align_preview.add_argument("--output", required=True, help="image file to write, e.g. preview.png")
+    align_preview.add_argument("--lines", type=int, default=12, help="number of random lines (default 12)")
+    align_preview.add_argument(
+        "--status",
+        action="append",
+        default=[],
+        choices=["aligned", "partial", "failed"],
+        help="only lines of the set with this status (repeatable)",
+    )
+    align_preview.add_argument("--split", action="append", default=[], help="only these splits")
+    align_preview.add_argument("--seed", type=int, default=0)
+    align_preview.add_argument("--line-height", type=int, default=48, help="row height (default 48)")
+    align_preview.add_argument("--scale", type=float, default=1.5, help="enlargement (default 1.5)")
+    align_preview.add_argument("--font", help="TrueType font for the texts (default: a Unicode font found)")
+    align_preview.set_defaults(handler=_data_align_preview)
     bench = data_commands.add_parser("benchmark", help="measure loading of training batches")
     bench.add_argument("dataset")
     bench.add_argument("--batches", type=int, default=200)

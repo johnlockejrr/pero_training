@@ -28,6 +28,8 @@ uv run pero-training config check -o run.seed=1          # defaults with an over
 # Crop lines from PAGE XML pages into a dataset (see docs/data-preparation.md).
 uv run pero-training prepare page-xml pages/ --images images/ --output datasets/mine --split train=0.9,test=0.1
 uv run pero-training data stats datasets/mine --validate   # statistics and validation (docs/datasets.md)
+# Optional: align transcriptions to the crops with a CTC model (docs/alignment.md).
+uv run pero-training data align datasets/mine --model ocr_engine.json --output datasets/mine-alignments
 
 # Train (docs/training.md) and evaluate (docs/evaluation.md).
 uv run pero-training data vocabulary datasets/mine --split train --output vocab.json
