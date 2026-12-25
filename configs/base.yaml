@@ -73,3 +73,31 @@ model:                 # see docs/models.md; the defaults are PERO's VGG_LSTM_B6
     final_layers: 1
     dropout: 0.0
   output_kernel: 3
+data:                  # training data; see docs/training.md
+  datasets: []         # e.g. - {name: brno, path: /data/brno, weight: 1.0, train_splits: [train], validation_splits: [val]}
+  max_samples: 32      # lines per batch
+  max_pixels: null     # padded pixels per batch (line_height x width)
+  max_target_length: null
+  validation_max_pixels: null  # default: max_pixels
+  validation_lines: null       # validate on a fixed random subset of this many lines
+  workers: 4           # loader processes per rank
+  pool_size: 2048      # samples sorted by width together; keep well below the number of lines
+  block_size: 1
+  replacement: false
+training:              # see docs/training.md; steps are optimizer steps
+  steps: 100000
+  accumulate: 1        # batches per step and rank
+  clip_norm: 5.0
+  optimizer: {lr: 0.0003, weight_decay: 0.01, betas: [0.9, 0.999], eps: 1.0e-08}
+  schedule: {type: cosine, warmup_steps: 1000, min_lr_ratio: 0.1}  # constant | cosine | linear
+  precision: auto      # auto | 32-true | bf16-mixed
+  accelerator: auto    # auto | cpu | cuda
+  devices: 1           # > 1 runs DDP
+  num_nodes: 1
+  vocabulary: null     # JSON list of symbols or ocr_engine.json; not needed with --init
+  log_every: 100
+  eval_every: 5000
+  checkpoint_every: 5000
+  max_skipped_steps: 100
+  tf32: true
+  clearml: {enabled: false, project: pero_training, task: null, offline: false}

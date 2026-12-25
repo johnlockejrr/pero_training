@@ -1,0 +1,465 @@
+"""The training loop: Lightning Fabric for devices, DDP, precision and backward; everything else explicit.
+
+A run directory contains ``config.yaml`` (the resolved config), ``run.json`` (environment, data and
+tokenizer fingerprints, one entry per session), ``log.jsonl``, ``checkpoints/latest.pt`` and
+``checkpoints/best.pt`` and ``validation/step_XXXXXXXX/`` (evaluation results). See docs/training.md.
+
+* **Steps** are optimizer steps; each consumes ``training.accumulate`` batches on every rank. A step
+  without an update (no feasible line, non-finite gradient; see :mod:`pero_training.training.step`) is
+  counted as skipped and repeated with new data; it does not advance the step or the learning rate.
+* **Resume** (``resume=True``) restores the model, the optimizer, the step counters and the data
+  position from ``checkpoints/latest.pt``: the batch stream continues where it stopped and random
+  augmentation, dropout and sampling are reproduced (dropout is reseeded every step from the seed, the
+  rank and the step number). Resuming with another world size continues training but not the same stream.
+* **Warm start** (``init``) takes only the weights, tokenizer, model, preprocessing and text settings of a
+  checkpoint; optimizer, schedule and data start fresh.
+"""
+
+from __future__ import annotations
+
+import dataclasses
+import hashlib
+import json
+import math
+import os
+import platform
+import sys
+import time
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+import torch
+
+from pero_training.augment import PixelAugmenter, model_input
+from pero_training.config import Config, dump_config
+from pero_training.evaluation import EvaluationSettings, evaluate_recognizer, gather, summarize
+from pero_training.models import CtcRecognizer, build_ctc_model, load_checkpoint, save_checkpoint
+from pero_training.text.normalization import NormalizationPolicy
+from pero_training.text.tokenizer import CharTokenizer
+from pero_training.training.data import (
+    RunData,
+    new_tokenizer,
+    open_mixture,
+    select_run_data,
+    training_loader,
+    validation_limits,
+)
+from pero_training.training.report import ClearMLReporter, LocalReporter, NullReporter, Reporters
+from pero_training.training.step import CtcObjective, learning_rate, optimizer_step
+
+
+class TrainingError(RuntimeError):
+    pass
+
+
+@dataclass
+class TrainingState:
+    step: int = 0  # optimizer updates
+    attempts: int = 0  # attempted steps
+    batches: int = 0  # batches consumed per rank (the data position)
+    skipped: int = 0
+    consecutive_skipped: int = 0
+    best_cer: float | None = None
+    best_step: int | None = None
+    world_size: int = 1
+
+
+def make_fabric(config: Config) -> Any:
+    """A Fabric for ``config.training`` (not launched)."""
+    from lightning_fabric import Fabric
+
+    training = config.training
+    precision = training.precision
+    cuda = training.accelerator == "cuda" or (training.accelerator == "auto" and torch.cuda.is_available())
+    if precision == "auto":
+        precision = "bf16-mixed" if cuda and torch.cuda.is_bf16_supported() else "32-true"
+    distributed = training.devices * training.num_nodes > 1
+    return Fabric(
+        accelerator="cuda" if cuda else "cpu",
+        devices=training.devices,
+        num_nodes=training.num_nodes,
+        strategy="ddp" if distributed else "auto",
+        precision=precision,
+    )
+
+
+def tokenizer_fingerprint(tokenizer: CharTokenizer) -> str:
+    return hashlib.sha256(json.dumps(tokenizer.to_dict(), sort_keys=True).encode()).hexdigest()[:16]
+
+
+def environment(fabric: Any) -> dict[str, Any]:
+    from importlib.metadata import version
+
+    import pero_training
+
+    device = fabric.device
+    return {
+        "time": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
+        "command": sys.argv,
+        "python": platform.python_version(),
+        "torch": torch.__version__,
+        "lightning_fabric": version("lightning-fabric"),
+        "pero_training": pero_training.__version__,
+        "cuda": torch.version.cuda,
+        "device": torch.cuda.get_device_name(device) if device.type == "cuda" else "cpu",
+        "world_size": fabric.world_size,
+        "precision": str(fabric.strategy.precision.precision),
+        "allocator": os.environ.get("PYTORCH_CUDA_ALLOC_CONF"),
+    }
+
+
+def _parameter_groups(model: torch.nn.Module, weight_decay: float) -> list[dict[str, Any]]:
+    """Weight decay for weight matrices and kernels only, not for biases and normalization parameters."""
+    decay = [p for p in model.parameters() if p.requires_grad and p.ndim >= 2]
+    other = [p for p in model.parameters() if p.requires_grad and p.ndim < 2]
+    return [{"params": decay, "weight_decay": weight_decay}, {"params": other, "weight_decay": 0.0}]
+
+
+class Trainer:
+    """Train a CTC model with ``config`` into ``output`` (see the module docs). ``fabric`` must be
+    launched; every rank constructs a Trainer and calls :meth:`fit`."""
+
+    def __init__(
+        self,
+        config: Config,
+        output: str | Path,
+        fabric: Any,
+        init: str | Path | None = None,
+        resume: bool = False,
+    ) -> None:
+        self.fabric = fabric
+        self.output = Path(output)
+        self.rank, self.world_size = fabric.global_rank, fabric.world_size
+        self.device = fabric.device
+        latest = self.output / "checkpoints" / "latest.pt"
+        if resume and not latest.exists():
+            raise TrainingError(f"cannot resume: {latest} does not exist")
+        if not resume and latest.exists():
+            raise TrainingError(f"{self.output} already contains a run (use --resume to continue it)")
+        if resume and init is not None:
+            raise TrainingError("--resume and --init are exclusive")
+
+        self.state = TrainingState(world_size=self.world_size)
+        stored = None
+        if resume or init is not None:
+            stored = load_checkpoint(latest if resume else Path(init), "cpu")  # type: ignore[arg-type]
+            fixed = ("model", "text", "preprocessing")  # the checkpoint determines what the weights mean
+            if init is not None:
+                config = config.model_copy(update={k: getattr(stored.config, k) for k in fixed})
+            changed = [k for k in fixed if getattr(config, k) != getattr(stored.config, k)]
+            if changed:
+                raise TrainingError(f"cannot resume with changed config section(s) {changed}")
+            tokenizer = stored.tokenizer
+            model = stored.model
+        else:
+            tokenizer = new_tokenizer(config)
+            torch.manual_seed(config.run.seed)
+            model = build_ctc_model(config.model, tokenizer)
+        self.config, self.tokenizer, self.model = config, tokenizer, model
+        training = config.training
+        if self.device.type == "cuda" and training.tf32:
+            torch.set_float32_matmul_precision("high")  # TF32 matmuls; cuDNN convolutions use TF32 by default
+
+        self.data: RunData = select_run_data(config, open_mixture(config))
+        optimizer = torch.optim.AdamW(
+            _parameter_groups(model, training.optimizer.weight_decay),
+            lr=training.optimizer.lr,
+            betas=training.optimizer.betas,
+            eps=training.optimizer.eps,
+        )
+        if resume:
+            assert stored is not None and stored.training is not None
+            saved = stored.training
+            optimizer.load_state_dict(saved["optimizer"])
+            self.state = TrainingState(**saved["state"])
+            if saved["data_fingerprint"] != self.data.mixture.fingerprint():
+                raise TrainingError("cannot resume: the training data changed (dataset fingerprints differ)")
+            if self.state.world_size != self.world_size:
+                fabric.print(
+                    f"warning: resuming with world size {self.world_size} (was {self.state.world_size}); "
+                    "the data stream does not continue exactly"
+                )
+                self.state.world_size = self.world_size
+        self.train_model, self.optimizer = fabric.setup(model, optimizer)
+        self.objective = CtcObjective(tokenizer)
+        pixel = config.augmentation.pixel
+        device_ops = [
+            n for n in type(pixel).model_fields if n != "jpeg" and getattr(pixel, n).probability > 0
+        ]
+        self.pixel_augmenter = PixelAugmenter(pixel) if device_ops else None
+        variants = ("diplomatic", "relaxed") if config.evaluation.relaxed else ("diplomatic",)
+        self.settings = EvaluationSettings(NormalizationPolicy(config.text.normalization), variants)
+        self.reporter: Any = NullReporter()
+        if fabric.is_global_zero:
+            self._write_run_info(init, resume)
+            reporters: list[Any] = [LocalReporter(self.output)]
+            if training.clearml.enabled:
+                name = training.clearml.task or config.run.name or self.output.resolve().name
+                reporters.append(ClearMLReporter(training.clearml, name, config.model_dump(mode="json")))
+            self.reporter = Reporters(reporters)
+
+    # Run information and checkpoints -----------------------------------------------------------------
+
+    def _write_run_info(self, init: str | Path | None, resume: bool) -> None:
+        self.output.mkdir(parents=True, exist_ok=True)
+        (self.output / "config.yaml").write_text(dump_config(self.config), encoding="utf-8")
+        path = self.output / "run.json"
+        info = json.loads(path.read_text(encoding="utf-8")) if resume and path.exists() else {"sessions": []}
+        info["sessions"].append(
+            {
+                "environment": environment(self.fabric),
+                "seed": self.config.run.seed,
+                "start_step": self.state.step,
+                "resumed": resume,
+                "init": str(Path(init).resolve()) if init is not None else None,
+                "data": self.data.describe(),
+                "tokenizer": {
+                    "fingerprint": tokenizer_fingerprint(self.tokenizer),
+                    "size": self.tokenizer.layout.size,
+                },
+                "parameters": sum(p.numel() for p in self.model.parameters()),
+            }
+        )
+        temporary = path.with_name("run.json.tmp")
+        temporary.write_text(json.dumps(info, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+        temporary.replace(path)
+
+    def save(self, name: str) -> Path:
+        """Write ``checkpoints/<name>`` on the global-zero rank (atomically); all ranks wait for it."""
+        path = self.output / "checkpoints" / name
+        if self.fabric.is_global_zero:
+            save_checkpoint(
+                path,
+                self.config,
+                self.tokenizer,
+                self.model,
+                training={
+                    "state": dataclasses.asdict(self.state),
+                    "optimizer": self.optimizer.state_dict(),
+                    "data_fingerprint": self.data.mixture.fingerprint(),
+                    "tokenizer_fingerprint": tokenizer_fingerprint(self.tokenizer),
+                },
+            )
+            self.reporter.text(f"[checkpoint] step {self.state.step} {path}")
+        self.fabric.barrier()
+        return path
+
+    # Validation ---------------------------------------------------------------------------------------
+
+    def validate(self) -> dict[str, Any] | None:
+        """Evaluate the model on the validation lines (disjoint parts per rank, gathered without
+        duplicates) with the shared evaluator. Runs the underlying model, not the DDP wrapper, so ranks
+        with different numbers of batches (or none) need no collectives in the forward pass."""
+        if len(self.data.validation) == 0:
+            return None
+        bf16 = "bf16" in str(self.fabric.strategy.precision.precision)
+        recognizer = CtcRecognizer(self.model, self.tokenizer, torch.bfloat16 if bf16 else None)
+        try:
+            evaluation = evaluate_recognizer(
+                self.data.mixture,
+                recognizer,
+                self.data.validation,
+                validation_limits(self.config),
+                self.device,
+                self.config.preprocessing.channel_order,
+                self.settings,
+                workers=self.config.data.workers,
+                rank=self.rank,
+                world_size=self.world_size,
+            )
+        finally:
+            self.model.train()
+        evaluation = gather(evaluation)
+        if not evaluation.lines:
+            raise TrainingError(
+                f"validation evaluated no line: all {len(self.data.validation)} lines exceed the batch "
+                "limits (raise data.validation_max_pixels)"
+            )
+        summary = summarize(evaluation, self.settings)
+        if self.fabric.is_global_zero:
+            self._write_validation(summary, evaluation)
+        return summary
+
+    def _write_validation(self, summary: dict[str, Any], evaluation: Any) -> None:
+        import cv2
+
+        from pero_training.evaluation.report import render_examples, worst_lines, write_results
+
+        directory = self.output / "validation" / f"step_{self.state.step:08d}"
+        write_results(directory, summary, evaluation, self.settings)
+        overall = summary["metrics"]["diplomatic"]["overall"]
+        values = {k: overall[k] for k in ("cer", "wer", "line_accuracy")}
+        values.update(evaluated=summary["evaluated"], too_large=summary["excluded"].get("too_large", 0))
+        self.reporter.scalars(self.state.step, "validation", values)
+        if self.config.evaluation.examples:
+            lines = worst_lines(evaluation, self.config.evaluation.examples)
+            if lines:
+                collage = render_examples(
+                    self.data.mixture, lines, self.settings, self.config.preprocessing.line_height
+                )
+                cv2.imwrite(str(directory / "examples.png"), collage)
+                self.reporter.image(self.state.step, "validation/examples", directory / "examples.png")
+
+    # Training -----------------------------------------------------------------------------------------
+
+    def _seed_step(self) -> None:
+        """Reseed dropout (the global torch generators) from the seed, the rank and the attempt number."""
+        entropy = [self.config.run.seed, 5, self.rank, self.state.attempts]
+        torch.manual_seed(
+            int(np.random.SeedSequence(entropy).generate_state(1, np.uint64)[0] >> np.uint64(1))
+        )
+
+    def fit(self) -> dict[str, Any]:
+        """Train until ``training.steps``; returns the final state and the last validation metrics."""
+        config, training, fabric = self.config, self.config.training, self.fabric
+        accumulate = training.accumulate
+        cuda = self.device.type == "cuda"
+        loader = training_loader(
+            config, self.data, self.rank, self.world_size, self.state.batches, pin_memory=cuda
+        )
+        batches = iter(loader)
+        self.train_model.train()
+        self.reporter.text(
+            f"training {sum(p.numel() for p in self.model.parameters()):,} parameters on {self.world_size} "
+            f"process(es), {fabric.strategy.precision.precision}; {len(self.data.train):,} training lines "
+            f"({self.data.too_large} too large, skipped), {len(self.data.validation):,} validation lines; "
+            f"from step {self.state.step} of {training.steps}"
+        )
+        interval = _Interval(self.device)
+        last_summary: dict[str, Any] | None = None
+        last_validated = last_saved = -1
+        while self.state.step < training.steps:
+            self._seed_step()
+            microbatches = []
+            for _ in range(accumulate):
+                waited = time.perf_counter()
+                batch = next(batches)
+                interval.data_wait += time.perf_counter() - waited
+                interval.count(batch)
+                microbatches.append(model_input(batch, self.device, self.pixel_augmenter))
+            lr = learning_rate(
+                self.state.step,
+                training.steps,
+                training.optimizer.lr,
+                training.schedule.type,
+                training.schedule.warmup_steps,
+                training.schedule.min_lr_ratio,
+            )
+            result = optimizer_step(
+                fabric, self.train_model, self.optimizer, self.objective, microbatches, lr, training.clip_norm
+            )
+            self.state.attempts += 1
+            self.state.batches += accumulate
+            interval.add(result, lr)
+            if not result.updated:
+                self.state.skipped += 1
+                self.state.consecutive_skipped += 1
+                if self.state.consecutive_skipped >= training.max_skipped_steps:
+                    self.save("latest.pt")
+                    raise TrainingError(
+                        f"{self.state.consecutive_skipped} consecutive steps without an update "
+                        f"(last reason: {result.skipped}); stopped at step {self.state.step}"
+                    )
+                continue
+            self.state.consecutive_skipped = 0
+            self.state.step += 1
+            step, final = self.state.step, self.state.step == training.steps
+            if step % training.log_every == 0 or final:
+                self.reporter.scalars(step, "train", interval.report(fabric))
+                interval = _Interval(self.device)
+            if step % training.eval_every == 0 or final:
+                summary = self.validate()
+                last_validated = step
+                if summary is not None:
+                    last_summary = summary
+                    cer = summary["metrics"]["diplomatic"]["overall"]["cer"]
+                    if self.state.best_cer is None or cer < self.state.best_cer:
+                        self.state.best_cer, self.state.best_step = cer, step
+                        self.save("best.pt")
+            if step % training.checkpoint_every == 0 or final:
+                self.save("latest.pt")
+                last_saved = step
+        if last_saved != self.state.step:  # resumed at the end: nothing was trained
+            self.save("latest.pt")
+        if last_validated != self.state.step:
+            last_summary = self.validate()
+        result_summary = {
+            "state": dataclasses.asdict(self.state),
+            "output": str(self.output),
+            "validation": None
+            if last_summary is None
+            else {
+                k: last_summary["metrics"]["diplomatic"]["overall"][k]
+                for k in ("cer", "wer", "line_accuracy")
+            },
+        }
+        self.reporter.close()
+        return result_summary
+
+
+class _Interval:
+    """Throughput, loss and memory statistics between two log lines."""
+
+    def __init__(self, device: torch.device) -> None:
+        self.device = device
+        self.start = time.perf_counter()
+        self.data_wait = 0.0
+        self.lines = self.pixels = 0
+        self.steps = self.updates = self.feasible = self.excluded = self.tokens = 0
+        self.loss_sum = self.grad_norm_sum = self.lr = 0.0
+        self.loss_lines = 0
+        if device.type == "cuda":
+            torch.cuda.reset_peak_memory_stats(device)
+
+    def count(self, batch: Any) -> None:
+        self.lines += batch.batch_size
+        self.pixels += int(batch.images.shape[2]) * sum(p.context_width for p in batch.placements)
+
+    def add(self, result: Any, lr: float) -> None:
+        self.steps += 1
+        self.feasible += result.feasible
+        self.excluded += result.excluded
+        self.tokens += result.tokens
+        if result.updated:
+            self.updates += 1
+            self.loss_sum += result.loss * result.feasible
+            self.loss_lines += result.feasible
+            self.grad_norm_sum += result.grad_norm
+            self.lr = lr
+
+    def report(self, fabric: Any) -> dict[str, float]:
+        """All-reduced values (a collective: every rank must call it at the same step)."""
+        elapsed = time.perf_counter() - self.start
+        cuda = self.device.type == "cuda"
+        allocated = torch.cuda.max_memory_allocated(self.device) / 2**30 if cuda else 0.0
+        reserved = torch.cuda.max_memory_reserved(self.device) / 2**30 if cuda else 0.0
+        sums = fabric.all_reduce(
+            torch.tensor([self.lines, self.pixels], dtype=torch.float64, device=fabric.device),
+            reduce_op="sum",
+        ).tolist()
+        maxima = fabric.all_reduce(
+            torch.tensor(
+                [self.data_wait / elapsed, allocated, reserved], dtype=torch.float64, device=fabric.device
+            ),
+            reduce_op="max",
+        ).tolist()
+        loss = self.loss_sum / self.loss_lines if self.loss_lines else math.nan
+        values: dict[str, float] = {
+            "loss": loss,
+            "lr": self.lr,
+            "grad_norm": self.grad_norm_sum / self.updates if self.updates else math.nan,
+            "feasible": self.feasible,
+            "excluded": self.excluded,
+            "skipped": self.steps - self.updates,
+            "lines_per_s": round(sums[0] / elapsed, 1),
+            "pixels_per_s": round(sums[1] / elapsed),
+            "tokens_per_s": round(self.tokens / elapsed, 1),
+            "seconds_per_step": round(elapsed / self.steps, 4),
+            "data_wait": round(maxima[0], 4),
+        }
+        if cuda:
+            values["peak_allocated_gb"] = round(maxima[1], 2)
+            values["peak_reserved_gb"] = round(maxima[2], 2)
+        return values

@@ -1,0 +1,156 @@
+"""One optimizer step over accumulated microbatches on all ranks, with exact loss normalization.
+
+The objective of a step is the mean of the per-line losses over all *feasible* lines of the step: every
+microbatch of every rank. A microbatch contributes the sum of its per-line terms (``total``) and its
+feasible count; gradients of the sums are accumulated locally, averaged over ranks by DDP (on the last
+microbatch only) and then multiplied by ``world_size / global feasible count``. The result equals the
+gradient of a single-process mean over the same lines, whatever the batch sizes, the number of excluded
+lines on each rank or the split into microbatches (tested against a single-process reference).
+
+Steps without any feasible line anywhere, and steps with a non-finite gradient norm, do not update the
+model: the optimizer (including AdamW weight decay and moments) and the learning-rate step are left
+untouched. All ranks take the same decision because it is based on all-reduced counts and on the
+synchronized gradients. Every rank runs the same number of forward/backward passes and collectives in
+every step, also when its batches have no feasible line or no valid frame.
+"""
+
+from __future__ import annotations
+
+import math
+from collections.abc import Sequence
+from dataclasses import dataclass
+from typing import Any, Protocol
+
+import torch
+from torch import nn
+
+from pero_training.contracts import LineBatch
+from pero_training.models.ctc import ctc_loss
+from pero_training.text.tokenizer import CharTokenizer
+
+
+@dataclass(frozen=True, slots=True)
+class ObjectiveOutput:
+    """``total``: sum of the per-line loss terms of a microbatch (with a gradient path, also when zero);
+    ``feasible`` / ``excluded``: lines in / out of the loss; ``tokens``: target tokens of feasible lines."""
+
+    total: torch.Tensor
+    feasible: int
+    excluded: int
+    tokens: int
+
+
+class Objective(Protocol):
+    def __call__(self, model: nn.Module, batch: LineBatch) -> ObjectiveOutput: ...
+
+
+class CtcObjective:
+    """Length-normalized CTC loss of a :class:`~pero_training.models.CtcModel` (see ``ctc_loss``)."""
+
+    def __init__(self, tokenizer: CharTokenizer) -> None:
+        self.tokenizer = tokenizer
+
+    def __call__(self, model: nn.Module, batch: LineBatch) -> ObjectiveOutput:
+        targets = self.tokenizer.targets(batch.texts)
+        output = model(batch.images, batch.context_widths().to(batch.images.device))
+        loss = ctc_loss(output, targets)
+        total = loss.total
+        if int(output.lengths.max()) == 0:
+            # No sample has a valid frame, so the recurrent layers did not run. Keep every parameter in
+            # the graph (with zero gradient) so that DDP's gradient reduction sees all of them.
+            total = total + 0.0 * sum(p.sum() for p in model.parameters() if p.requires_grad)
+        feasible = loss.feasible.cpu()
+        return ObjectiveOutput(
+            total,
+            feasible=int(feasible.sum()),
+            excluded=int((~feasible).sum()),
+            tokens=int(targets.lengths[feasible].sum()),
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class StepResult:
+    """Outcome of one step, identical on all ranks (counts are global). ``loss`` is the step objective
+    (NaN when nothing was feasible); ``updated`` says whether the optimizer stepped; ``skipped`` gives
+    the reason when not (``"no_feasible_lines"`` or ``"non_finite_gradient"``)."""
+
+    loss: float
+    feasible: int
+    excluded: int
+    tokens: int
+    grad_norm: float
+    updated: bool
+    skipped: str | None = None
+
+
+def optimizer_step(
+    fabric: Any,
+    model: nn.Module,
+    optimizer: torch.optim.Optimizer,
+    objective: Objective,
+    microbatches: Sequence[LineBatch],
+    lr: float,
+    clip_norm: float | None = None,
+) -> StepResult:
+    """Forward/backward ``microbatches`` (already on the device), then update the model unless the step
+    has no feasible line or a non-finite gradient. ``model`` and ``optimizer`` are set up by ``fabric``."""
+    loss_sum = torch.zeros((), dtype=torch.float64, device=fabric.device)  # stays on the device
+    local = torch.zeros(3, dtype=torch.float64)  # feasible, excluded, tokens
+    for number, batch in enumerate(microbatches):
+        last = number == len(microbatches) - 1
+        with fabric.no_backward_sync(model, enabled=not last):
+            output = objective(model, batch)
+            fabric.backward(output.total)
+        loss_sum += output.total.detach().double()
+        local += torch.tensor([output.feasible, output.excluded, output.tokens], dtype=torch.float64)
+    reduced = torch.cat([loss_sum[None], local.to(fabric.device)])
+    summed = fabric.all_reduce(reduced, reduce_op="sum").cpu()
+    step_loss_sum = float(summed[0])
+    feasible, excluded, tokens = (int(v) for v in summed[1:].tolist())
+    parameters = [p for p in model.parameters() if p.grad is not None]
+    if feasible == 0:
+        optimizer.zero_grad(set_to_none=True)
+        return StepResult(
+            math.nan, feasible, excluded, tokens, grad_norm=0.0, updated=False, skipped="no_feasible_lines"
+        )
+    # DDP averaged the gradients of the local sums over ranks; make them the gradient of the global mean.
+    torch._foreach_mul_([p.grad for p in parameters], fabric.world_size / feasible)  # type: ignore[misc]
+    if clip_norm is not None:
+        norm = fabric.clip_gradients(model, optimizer, max_norm=clip_norm, error_if_nonfinite=False)
+    else:
+        norm = torch.nn.utils.clip_grad_norm_(parameters, math.inf)
+    grad_norm = float(norm)
+    loss = step_loss_sum / feasible
+    if not math.isfinite(grad_norm):
+        optimizer.zero_grad(set_to_none=True)
+        return StepResult(
+            loss,
+            feasible,
+            excluded,
+            tokens,
+            grad_norm=grad_norm,
+            updated=False,
+            skipped="non_finite_gradient",
+        )
+    for group in optimizer.param_groups:
+        group["lr"] = lr
+    optimizer.step()
+    optimizer.zero_grad(set_to_none=True)
+    return StepResult(loss, feasible, excluded, tokens, grad_norm=grad_norm, updated=True)
+
+
+def learning_rate(step: int, steps: int, peak: float, kind: str, warmup: int, min_ratio: float) -> float:
+    """Learning rate of optimizer step ``step`` (0-based): linear warmup to ``peak`` over ``warmup`` steps,
+    then constant, or cosine/linear decay to ``min_ratio * peak`` at ``steps``."""
+    if warmup and step < warmup:
+        return peak * (step + 1) / warmup
+    if kind == "constant":
+        return peak
+    progress = min(max((step - warmup) / max(steps - warmup, 1), 0.0), 1.0)
+    if kind == "cosine":
+        factor = 0.5 * (1.0 + math.cos(math.pi * progress))
+    elif kind == "linear":
+        factor = 1.0 - progress
+    else:
+        raise ValueError(f"unknown schedule {kind!r}")
+    return peak * (min_ratio + (1.0 - min_ratio) * factor)

@@ -27,7 +27,7 @@ from pero_training.models.sequence import build_encoder
 from pero_training.text.tokenizer import CharTokenizer, LayoutKind
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass(slots=True)  # not frozen: Lightning Fabric converts the tensors of module outputs in place
 class CtcOutput:
     """``logits`` ``[B, T, C]`` (blank = ``C - 1``) with valid frame ``lengths`` ``[B]`` and the frame
     positions: frame ``t`` is centred at input x ``offset + t * stride``."""
@@ -88,10 +88,13 @@ def required_frames(ids: torch.Tensor, lengths: torch.Tensor) -> torch.Tensor:
 @dataclass(frozen=True, slots=True)
 class CtcLoss:
     """``loss``: mean over the feasible samples of their CTC loss divided by target length (≥ 1); 0 with
-    a gradient path if no sample is feasible. ``feasible``: bool ``[B]``."""
+    a gradient path if no sample is feasible. ``total``: the sum of the same per-sample terms (the
+    numerator of ``loss``; training normalizes it by the feasible count of a whole optimizer step).
+    ``feasible``: bool ``[B]``."""
 
     loss: torch.Tensor
     feasible: torch.Tensor
+    total: torch.Tensor
 
     @property
     def excluded(self) -> int:
@@ -116,8 +119,8 @@ def ctc_loss(output: CtcOutput, targets: TargetBatch) -> CtcLoss:
         )
     weights = feasible.to(per_sample.device).float()
     normalized = per_sample / targets.lengths.to(per_sample.device).clamp(min=1)
-    loss = (normalized * weights).sum() / weights.sum().clamp(min=1)
-    return CtcLoss(loss, feasible)
+    total = (normalized * weights).sum()
+    return CtcLoss(total / weights.sum().clamp(min=1), feasible, total)
 
 
 @dataclass(frozen=True, slots=True)

@@ -1,0 +1,161 @@
+"""Training and validation data of a run: the dataset mixture, sample selection, sampling and loaders."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+import torch
+
+from pero_training.augment import RecordAugmenter
+from pero_training.config import Config
+from pero_training.data.batching import BatchLimits, DynamicBatchSampler, LineCollator, line_loader
+from pero_training.data.lmdb import LineDataset
+from pero_training.data.mixture import DatasetMixture
+from pero_training.data.sampling import TrainingSampler, _rng
+from pero_training.text.tokenizer import CharTokenizer, LayoutKind, tokenizer_from_config
+from pero_training.text.vocabulary import Vocabulary, VocabularyError
+
+
+def open_mixture(config: Config) -> DatasetMixture:
+    if not config.data.datasets:
+        raise ValueError("no training data: configure data.datasets")
+    return DatasetMixture({entry.name: LineDataset(entry.path) for entry in config.data.datasets})
+
+
+def load_vocabulary(path: str | Path) -> Vocabulary:
+    """A vocabulary from a JSON list of symbols or a PERO ``ocr_engine.json``."""
+    import json
+
+    try:
+        data = json.loads(Path(path).read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as error:
+        raise VocabularyError(f"cannot read vocabulary {path}: {error}") from None
+    if isinstance(data, dict):
+        return Vocabulary.from_pero_engine(path)
+    return Vocabulary.from_json(data)
+
+
+def new_tokenizer(config: Config) -> CharTokenizer:
+    if config.training.vocabulary is None:
+        raise ValueError("training from scratch needs training.vocabulary (or --init CHECKPOINT)")
+    return tokenizer_from_config(load_vocabulary(config.training.vocabulary), LayoutKind.CTC, config.text)
+
+
+def training_limits(config: Config) -> BatchLimits:
+    data = config.data
+    return BatchLimits(
+        line_height=config.preprocessing.line_height,
+        max_samples=data.max_samples,
+        max_pixels=data.max_pixels,
+        max_target_length=data.max_target_length,
+        normalization=config.text.normalization,
+        width_factor=config.augmentation.geometry.width_factor,
+    )
+
+
+def validation_limits(config: Config) -> BatchLimits:
+    data = config.data
+    return BatchLimits(
+        line_height=config.preprocessing.line_height,
+        max_samples=data.max_samples,
+        max_pixels=data.validation_max_pixels or data.max_pixels,
+        normalization=config.text.normalization,
+    )
+
+
+@dataclass
+class RunData:
+    """Selected samples of a run. ``train`` excludes lines that cannot fit a training batch alone
+    (counted in ``too_large``); ``validation`` is evaluated by the shared evaluator, which reports its own
+    exclusions."""
+
+    mixture: DatasetMixture
+    train: np.ndarray
+    validation: np.ndarray
+    too_large: int
+
+    def describe(self) -> dict[str, Any]:
+        datasets = self.mixture.index["dataset"]
+        return {
+            "fingerprint": self.mixture.fingerprint(),
+            "datasets": {
+                name: {
+                    "path": str(dataset.path.resolve()),
+                    "lines": len(dataset),
+                    "train": int((datasets[self.train] == number).sum()),
+                    "validation": int((datasets[self.validation] == number).sum()),
+                }
+                for number, (name, dataset) in enumerate(
+                    zip(self.mixture.names, self.mixture.datasets, strict=True)
+                )
+            },
+            "train_too_large": self.too_large,
+        }
+
+
+def select_run_data(config: Config, mixture: DatasetMixture) -> RunData:
+    entries = config.data.datasets
+    train = mixture.select({e.name: e.train_splits for e in entries if e.weight > 0})
+    if len(train) == 0:
+        raise ValueError("no training lines selected (check train_splits and weights)")
+    fits = training_limits(config).fits_alone(mixture.index, train)  # type: ignore[arg-type]
+    too_large = int((~fits).sum())
+    train = train[fits]
+    if len(train) == 0:
+        raise ValueError(f"none of the {too_large} training lines fits the batch limits (data.max_*)")
+    validation = mixture.select({e.name: e.validation_splits for e in entries})
+    overlap = np.intersect1d(train, validation)
+    if len(overlap):
+        raise ValueError(f"{len(overlap)} lines are selected for both training and validation")
+    lines = config.data.validation_lines
+    if lines is not None and lines < len(validation):
+        chosen = _rng(config.run.seed, 4).choice(len(validation), size=lines, replace=False)
+        validation = np.sort(validation[chosen])
+    return RunData(mixture, train, validation, too_large)
+
+
+def training_sampler(config: Config, data: RunData, rank: int, world_size: int) -> TrainingSampler:
+    """Draws datasets with their configured weights; within a dataset, per pass or with replacement."""
+    weights = {number: entry.weight for number, entry in enumerate(config.data.datasets)}
+    groups = data.mixture.index["dataset"][data.train].astype(np.int64)
+    present = set(np.unique(groups).tolist())
+    weights = {g: w for g, w in weights.items() if g in present}
+    return TrainingSampler(
+        data.train,
+        seed=config.run.seed,
+        rank=rank,
+        world_size=world_size,
+        groups=groups,
+        weights=weights,
+        replacement=config.data.replacement,
+        block_size=config.data.block_size,
+    )
+
+
+def training_loader(
+    config: Config, data: RunData, rank: int, world_size: int, start: int, pin_memory: bool
+) -> torch.utils.data.DataLoader[Any]:
+    """The endless batch stream of ``rank``, from batch number ``start`` (resume): deterministic given
+    the seed, the rank and the world size; augmentation seeds follow the batch numbers."""
+    sampler = DynamicBatchSampler(
+        data.mixture.index,  # type: ignore[arg-type]
+        training_sampler(config, data, rank, world_size),
+        training_limits(config),
+        pool_size=config.data.pool_size,
+        shuffle=True,
+        seed=config.run.seed,
+        rank=rank,
+        start=start,
+    )
+    augmentation = config.augmentation
+    active = augmentation.geometry.probability > 0 or augmentation.pixel.jpeg.probability > 0
+    collate = LineCollator(
+        config.preprocessing.line_height,
+        config.preprocessing.channel_order,
+        augment=RecordAugmenter(augmentation) if active else None,
+        seed=config.run.seed,
+    )
+    return line_loader(data.mixture, sampler, collate, workers=config.data.workers, pin_memory=pin_memory)
