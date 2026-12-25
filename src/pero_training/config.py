@@ -377,8 +377,23 @@ class DatasetEntry(Section):
     name: str = Field(min_length=1, pattern=r"^[^/]+$", description="Qualifies line IDs and sources.")
     path: Path
     weight: float = Field(1.0, ge=0, description="Relative probability of drawing from this dataset.")
+    source_weights: dict[str, float] | None = Field(
+        None,
+        description="Relative probabilities of the sources within this dataset (by the source names stored "
+        "in the dataset); every source with training lines must be listed. Default: lines are drawn "
+        "uniformly from the whole dataset.",
+    )
     train_splits: tuple[str, ...] = Field(("train",), description="Splits used for training (may be empty).")
     validation_splits: tuple[str, ...] = Field((), description="Splits used for validation (may be empty).")
+
+    @model_validator(mode="after")
+    def _valid_source_weights(self) -> DatasetEntry:
+        if self.source_weights is not None:
+            if any(w < 0 for w in self.source_weights.values()):
+                raise ValueError("source weights must not be negative")
+            if not any(w > 0 for w in self.source_weights.values()):
+                raise ValueError("at least one source weight must be positive")
+        return self
 
 
 class DataConfig(Section):

@@ -145,3 +145,33 @@ def test_run_data_errors(two: DatasetMixture, tmp_path: Path) -> None:
     assert np.array_equal(
         subset.validation, select_run_data(_config(tmp_path, "data.validation_lines=3"), two).validation
     )
+
+
+def test_source_weights_within_a_dataset(two: DatasetMixture, tmp_path: Path) -> None:
+    from pero_training.training.data import sampling_groups
+
+    datasets = (
+        f"data.datasets=[{{name: first, path: {tmp_path / 'first'}, weight: 1,"
+        f" source_weights: {{a: 3, b: 1}}}}, {{name: second, path: {tmp_path / 'second'}, weight: 1}}]"
+    )
+    config = load_config(None, [datasets, "data.max_samples=4"])
+    data = select_run_data(config, two)
+    groups, weights = sampling_groups(config, data)
+    assert weights == {1: 1.0, 2: 0.75, 3: 0.25}  # second as one group; first/a and first/b
+    draws = np.array(list(itertools.islice(iter(training_sampler(config, data, 0, 1)), 8000)))
+    names = np.array(two.sources)[two.index["source"][draws]]
+    shares = {name: float((names == name).mean()) for name in ("first/a", "first/b", "second/a")}
+    assert shares == pytest.approx({"first/a": 0.375, "first/b": 0.125, "second/a": 0.5}, abs=0.02)
+    # Without source weights, the dataset is one group (the previous behaviour, same stream).
+    plain = _config(tmp_path)
+    groups, weights = sampling_groups(plain, select_run_data(plain, two))
+    assert weights == {0: 3.0, 1: 1.0} and set(np.unique(groups).tolist()) == {0, 1}
+    for weights_text, message in (("{a: 1}", "no source weight"), ("{a: 1, b: 1, c: 1}", "without training")):
+        bad = load_config(
+            None,
+            [f"data.datasets=[{{name: first, path: {tmp_path / 'first'}, source_weights: {weights_text}}}]"],
+        )
+        with pytest.raises(ValueError, match=message):
+            select_run_data(bad, two)
+    with pytest.raises(Exception, match="positive"):
+        load_config(None, ["data.datasets=[{name: first, path: x, source_weights: {a: 0}}]"])

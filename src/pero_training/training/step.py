@@ -8,16 +8,18 @@ gradient of a single-process mean over the same lines, whatever the batch sizes,
 lines on each rank or the split into microbatches (tested against a single-process reference).
 
 Steps without any feasible line anywhere, and steps with a non-finite gradient norm, do not update the
-model: the optimizer (including AdamW weight decay and moments) and the learning-rate step are left
-untouched. All ranks take the same decision because it is based on all-reduced counts and on the
-synchronized gradients. Every rank runs the same number of forward/backward passes and collectives in
-every step, also when its batches have no feasible line or no valid frame.
+model: parameters, mutable buffers (BatchNorm running statistics, which the forward passes changed; they
+are restored from a snapshot), the optimizer (including AdamW weight decay and moments) and the
+learning-rate step are left untouched. All ranks take the same decision because it is based on
+all-reduced counts and on the synchronized gradients. Every rank runs the same number of
+forward/backward passes and collectives in every step, also when its batches have no feasible line or
+no valid frame.
 """
 
 from __future__ import annotations
 
 import math
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from typing import Any, Protocol
 
@@ -91,13 +93,26 @@ def optimizer_step(
     microbatches: Sequence[LineBatch],
     lr: float,
     clip_norm: float | None = None,
+    prepare: Callable[[LineBatch], LineBatch] | None = None,
 ) -> StepResult:
-    """Forward/backward ``microbatches`` (already on the device), then update the model unless the step
-    has no feasible line or a non-finite gradient. ``model`` and ``optimizer`` are set up by ``fabric``."""
+    """Forward/backward ``microbatches``, then update the model unless the step has no feasible line or a
+    non-finite gradient. ``prepare`` moves a microbatch to the device (and augments it) just before its
+    forward pass, so only one microbatch is on the device at a time; without it, microbatches must already
+    be there. ``model`` and ``optimizer`` are set up by ``fabric``."""
+    buffers = list(model.buffers())
+    snapshot = [b.detach().clone() for b in buffers]
+
+    def restore() -> None:
+        with torch.no_grad():
+            for buffer, saved in zip(buffers, snapshot, strict=True):
+                buffer.copy_(saved)
+
     loss_sum = torch.zeros((), dtype=torch.float64, device=fabric.device)  # stays on the device
     local = torch.zeros(3, dtype=torch.float64)  # feasible, excluded, tokens
     for number, batch in enumerate(microbatches):
         last = number == len(microbatches) - 1
+        if prepare is not None:
+            batch = prepare(batch)
         with fabric.no_backward_sync(model, enabled=not last):
             output = objective(model, batch)
             fabric.backward(output.total)
@@ -109,6 +124,7 @@ def optimizer_step(
     feasible, excluded, tokens = (int(v) for v in summed[1:].tolist())
     parameters = [p for p in model.parameters() if p.grad is not None]
     if feasible == 0:
+        restore()
         optimizer.zero_grad(set_to_none=True)
         return StepResult(
             math.nan, feasible, excluded, tokens, grad_norm=0.0, updated=False, skipped="no_feasible_lines"
@@ -122,6 +138,7 @@ def optimizer_step(
     grad_norm = float(norm)
     loss = step_loss_sum / feasible
     if not math.isfinite(grad_norm):
+        restore()
         optimizer.zero_grad(set_to_none=True)
         return StepResult(
             loss,

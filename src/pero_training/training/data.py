@@ -114,15 +114,60 @@ def select_run_data(config: Config, mixture: DatasetMixture) -> RunData:
     if lines is not None and lines < len(validation):
         chosen = _rng(config.run.seed, 4).choice(len(validation), size=lines, replace=False)
         validation = np.sort(validation[chosen])
-    return RunData(mixture, train, validation, too_large)
+    data = RunData(mixture, train, validation, too_large)
+    sampling_groups(config, data)  # validate the weights now, not when the loader starts
+    return data
+
+
+def sampling_groups(config: Config, data: RunData) -> tuple[np.ndarray, dict[int, float]]:
+    """Sampling groups of the training lines and their weights for :class:`TrainingSampler`.
+
+    A dataset without ``source_weights`` is one group with its ``weight`` (group ID = dataset number).
+    A dataset with ``source_weights`` has one group per source, with weight
+    ``weight * source_weight / (sum of the source weights of the dataset)`` (group ID = number of datasets +
+    mixture source ID). So a line comes from dataset ``d`` with probability ``weight[d] / Σ weight``, and,
+    within ``d``, from source ``s`` with probability ``source_weight[s] / Σ source_weight[d]``. Every source
+    of such a dataset that has training lines must have a weight; weights of sources without training lines
+    are errors (typos).
+    """
+    mixture = data.mixture
+    datasets = mixture.index["dataset"][data.train].astype(np.int64)
+    sources = mixture.index["source"][data.train].astype(np.int64)
+    groups = datasets.copy()
+    weights: dict[int, float] = {}
+    offset = len(mixture.datasets)
+    for number, entry in enumerate(config.data.datasets):
+        mine = datasets == number
+        if not mine.any():
+            continue
+        if entry.source_weights is None:
+            weights[number] = entry.weight
+            continue
+        local_names = mixture.datasets[number].sources
+        first = int(mixture._source_maps[number][0]) if len(local_names) else 0
+        present = {local_names[int(s) - first] for s in np.unique(sources[mine])}
+        missing = sorted(str(s) for s in present if s is None or s not in entry.source_weights)
+        if missing:
+            raise ValueError(f"dataset {entry.name!r}: no source weight for source(s) {missing}")
+        unknown = sorted(set(entry.source_weights) - {s for s in present if s is not None})
+        if unknown:
+            raise ValueError(
+                f"dataset {entry.name!r}: source weights for sources without training lines {unknown}"
+            )
+        total = sum(entry.source_weights[str(s)] for s in present)
+        if total <= 0:
+            raise ValueError(f"dataset {entry.name!r}: the source weights of its training lines are all zero")
+        groups[mine] = offset + sources[mine]
+        for source in present:
+            group = offset + first + local_names.index(source)
+            weights[group] = entry.weight * entry.source_weights[str(source)] / total
+    return groups, weights
 
 
 def training_sampler(config: Config, data: RunData, rank: int, world_size: int) -> TrainingSampler:
-    """Draws datasets with their configured weights; within a dataset, per pass or with replacement."""
-    weights = {number: entry.weight for number, entry in enumerate(config.data.datasets)}
-    groups = data.mixture.index["dataset"][data.train].astype(np.int64)
-    present = set(np.unique(groups).tolist())
-    weights = {g: w for g, w in weights.items() if g in present}
+    """Draws groups (datasets, or sources within datasets; see :func:`sampling_groups`) with their
+    weights; within a group, per pass or with replacement."""
+    groups, weights = sampling_groups(config, data)
     return TrainingSampler(
         data.train,
         seed=config.run.seed,

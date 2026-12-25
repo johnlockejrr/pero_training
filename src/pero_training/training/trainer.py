@@ -33,7 +33,7 @@ import numpy as np
 import torch
 
 from pero_training.augment import PixelAugmenter, model_input
-from pero_training.config import Config, dump_config
+from pero_training.config import Config, _leaves, dump_config
 from pero_training.evaluation import EvaluationSettings, evaluate_recognizer, gather, summarize
 from pero_training.models import CtcRecognizer, build_ctc_model, load_checkpoint, save_checkpoint
 from pero_training.text.normalization import NormalizationPolicy
@@ -64,6 +64,50 @@ class TrainingState:
     best_cer: float | None = None
     best_step: int | None = None
     world_size: int = 1
+
+
+#: Settings a resumed run may change (dotted prefixes): the step budget, reporting and checkpoint
+#: intervals, loading workers, devices (with a warning: the stream does not continue exactly), reporting
+#: services and dataset locations (their contents are verified by fingerprint). Everything else defines
+#: the data stream, the objective, the optimizer or the validation and must stay as stored.
+RESUMABLE = (
+    "run.name",
+    "run.output_dir",
+    "training.steps",
+    "training.log_every",
+    "training.eval_every",
+    "training.checkpoint_every",
+    "training.max_skipped_steps",
+    "training.devices",
+    "training.num_nodes",
+    "training.tf32",
+    "training.clearml",
+    "training.vocabulary",
+    "data.workers",
+    "evaluation.examples",
+    "data.datasets.*.path",
+)
+
+
+def _flatten(config: Config) -> dict[str, Any]:
+    data = config.model_dump(mode="json")
+    datasets = data["data"].pop("datasets")
+    flat = _leaves(data)
+    flat["data.datasets"] = [d["name"] for d in datasets]  # names and order
+    for entry in datasets:
+        for key, value in entry.items():
+            flat[f"data.datasets.*.{key}" if key == "path" else f"data.datasets.{entry['name']}.{key}"] = (
+                value
+            )
+    return flat
+
+
+def resume_changes(stored: Config, new: Config) -> list[str]:
+    """Dotted keys whose values differ between the stored config of a run and the config it is resumed
+    with, except :data:`RESUMABLE` ones."""
+    old, current = _flatten(stored), _flatten(new)
+    changed = sorted(k for k in old.keys() | current.keys() if old.get(k) != current.get(k))
+    return [k for k in changed if not any(k == p or k.startswith(p + ".") for p in RESUMABLE)]
 
 
 def make_fabric(config: Config) -> Any:
@@ -145,12 +189,16 @@ class Trainer:
         stored = None
         if resume or init is not None:
             stored = load_checkpoint(latest if resume else Path(init), "cpu")  # type: ignore[arg-type]
-            fixed = ("model", "text", "preprocessing")  # the checkpoint determines what the weights mean
-            if init is not None:
+            if init is not None:  # the checkpoint determines what the weights mean
+                fixed = ("model", "text", "preprocessing")
                 config = config.model_copy(update={k: getattr(stored.config, k) for k in fixed})
-            changed = [k for k in fixed if getattr(config, k) != getattr(stored.config, k)]
-            if changed:
-                raise TrainingError(f"cannot resume with changed config section(s) {changed}")
+            else:
+                changed = resume_changes(stored.config, config)
+                if changed:
+                    raise TrainingError(
+                        f"cannot resume with changed settings {changed}; a resumed run continues the same "
+                        f"data stream, objective and optimizer (allowed changes: {', '.join(RESUMABLE)})"
+                    )
             tokenizer = stored.tokenizer
             model = stored.model
         else:
@@ -172,7 +220,6 @@ class Trainer:
         if resume:
             assert stored is not None and stored.training is not None
             saved = stored.training
-            optimizer.load_state_dict(saved["optimizer"])
             self.state = TrainingState(**saved["state"])
             if saved["data_fingerprint"] != self.data.mixture.fingerprint():
                 raise TrainingError("cannot resume: the training data changed (dataset fingerprints differ)")
@@ -183,6 +230,8 @@ class Trainer:
                 )
                 self.state.world_size = self.world_size
         self.train_model, self.optimizer = fabric.setup(model, optimizer)
+        if resume:  # after setup: the state is moved to the device of the (now placed) parameters
+            self.optimizer.load_state_dict(saved["optimizer"])
         self.objective = CtcObjective(tokenizer)
         pixel = config.augmentation.pixel
         device_ops = [
@@ -254,6 +303,7 @@ class Trainer:
         with different numbers of batches (or none) need no collectives in the forward pass."""
         if len(self.data.validation) == 0:
             return None
+        self.synchronize_buffers()
         bf16 = "bf16" in str(self.fabric.strategy.precision.precision)
         recognizer = CtcRecognizer(self.model, self.tokenizer, torch.bfloat16 if bf16 else None)
         try:
@@ -281,6 +331,14 @@ class Trainer:
         if self.fabric.is_global_zero:
             self._write_validation(summary, evaluation)
         return summary
+
+    def synchronize_buffers(self) -> None:
+        """Copy the buffers (BatchNorm running statistics) of rank 0 to all ranks. DDP broadcasts them at
+        the start of each training forward, so after the last one they differ between ranks; validation
+        and the saved checkpoint must use the same model on every rank (collective)."""
+        if self.world_size > 1 and torch.distributed.is_initialized():
+            for buffer in self.model.buffers():
+                torch.distributed.broadcast(buffer.data, src=0)
 
     def _write_validation(self, summary: dict[str, Any], evaluation: Any) -> None:
         import cv2
@@ -311,8 +369,10 @@ class Trainer:
             int(np.random.SeedSequence(entropy).generate_state(1, np.uint64)[0] >> np.uint64(1))
         )
 
-    def fit(self) -> dict[str, Any]:
-        """Train until ``training.steps``; returns the final state and the last validation metrics."""
+    def fit(self, until: int | None = None) -> dict[str, Any]:
+        """Train until ``training.steps`` (or stop after step ``until``, writing ``latest.pt``, e.g. for
+        time-limited jobs; resume continues the same run); returns the final state and the last
+        validation metrics."""
         config, training, fabric = self.config, self.config.training, self.fabric
         accumulate = training.accumulate
         cuda = self.device.type == "cuda"
@@ -330,7 +390,8 @@ class Trainer:
         interval = _Interval(self.device)
         last_summary: dict[str, Any] | None = None
         last_validated = last_saved = -1
-        while self.state.step < training.steps:
+        end = training.steps if until is None else min(until, training.steps)
+        while self.state.step < end:
             self._seed_step()
             microbatches = []
             for _ in range(accumulate):
@@ -338,7 +399,7 @@ class Trainer:
                 batch = next(batches)
                 interval.data_wait += time.perf_counter() - waited
                 interval.count(batch)
-                microbatches.append(model_input(batch, self.device, self.pixel_augmenter))
+                microbatches.append(batch)
             lr = learning_rate(
                 self.state.step,
                 training.steps,
@@ -348,7 +409,14 @@ class Trainer:
                 training.schedule.min_lr_ratio,
             )
             result = optimizer_step(
-                fabric, self.train_model, self.optimizer, self.objective, microbatches, lr, training.clip_norm
+                fabric,
+                self.train_model,
+                self.optimizer,
+                self.objective,
+                microbatches,
+                lr,
+                training.clip_norm,
+                prepare=lambda batch: model_input(batch, self.device, self.pixel_augmenter),
             )
             self.state.attempts += 1
             self.state.batches += accumulate
@@ -381,11 +449,13 @@ class Trainer:
             if step % training.checkpoint_every == 0 or final:
                 self.save("latest.pt")
                 last_saved = step
-        if last_saved != self.state.step:  # resumed at the end: nothing was trained
+        if last_saved != self.state.step:  # stopped early, or resumed at the end
             self.save("latest.pt")
-        if last_validated != self.state.step:
+        finished = self.state.step >= training.steps
+        if finished and last_validated != self.state.step:
             last_summary = self.validate()
         result_summary = {
+            "finished": finished,
             "state": dataclasses.asdict(self.state),
             "output": str(self.output),
             "validation": None

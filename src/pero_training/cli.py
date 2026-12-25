@@ -415,7 +415,7 @@ def _train(args: argparse.Namespace) -> int:
     fabric.launch()
     try:
         trainer = Trainer(config, output, fabric, init=args.init, resume=bool(args.resume))
-        result = trainer.fit()
+        result = trainer.fit(until=args.until)
     except (OSError, ValueError, TrainingError, CheckpointError, VocabularyError, TokenizationError) as error:
         sys.stderr.write(f"error: {error}\n")
         return 2
@@ -425,34 +425,52 @@ def _train(args: argparse.Namespace) -> int:
 
 
 def _data_vocabulary(args: argparse.Namespace) -> int:
+    from collections import Counter
+
     from pero_training.data.lmdb import LineDataset
-    from pero_training.text.normalization import NormalizationPolicy
+    from pero_training.text.normalization import NormalizationPolicy, normalize
     from pero_training.text.vocabulary import Vocabulary, describe_symbol
 
     config = load_config(args.config, args.override)
     policy = NormalizationPolicy(config.text.normalization)
-    texts: list[str] = []
+    counts: Counter[str] = Counter()  # one pass over the metadata; no texts are kept, no images decoded
+    lines = 0
     try:
         for path in args.datasets:
             dataset = LineDataset(path)
-            samples = _selected_samples(dataset, args.split)
-            texts.extend(dataset.metadata(int(s))["text"] for s in samples)
+            for sample in _selected_samples(dataset, args.split).tolist():
+                counts.update(normalize(dataset.metadata(sample)["text"], policy))
+                lines += 1
     except (OSError, ValueError) as error:
         sys.stderr.write(f"error: {error}\n")
         return 2
-    vocabulary = Vocabulary.build(texts, policy, min_count=args.min_count)
+    vocabulary = Vocabulary.from_counts(counts, min_count=args.min_count)
     Path(args.output).write_text(
         json.dumps(vocabulary.to_json(), ensure_ascii=False, indent=0) + "\n", encoding="utf-8"
     )
-    rare = Vocabulary.build(texts, policy, min_count=1)
-    dropped = [describe_symbol(s) for s in rare if s not in vocabulary]
+    dropped = [describe_symbol(s) for s in sorted(counts) if s not in vocabulary]
     sys.stdout.write(
         json.dumps(
-            {"output": args.output, "symbols": len(vocabulary), "lines": len(texts), "dropped": dropped},
+            {"output": args.output, "symbols": len(vocabulary), "lines": lines, "dropped": dropped},
             ensure_ascii=False,
         )
         + "\n"
     )
+    return 0
+
+
+def _data_fingerprint(args: argparse.Namespace) -> int:
+    from pero_training.data.lmdb import add_content_fingerprint
+    from pero_training.data.writing import DatasetError
+
+    results = {}
+    try:
+        for path in args.datasets:
+            results[path] = add_content_fingerprint(path)
+    except (OSError, ValueError, DatasetError) as error:
+        sys.stderr.write(f"error: {error}\n")
+        return 2
+    sys.stdout.write(json.dumps(results) + "\n")
     return 0
 
 
@@ -472,6 +490,12 @@ def _add_train_command(commands: argparse._SubParsersAction[argparse.ArgumentPar
         "--init", metavar="CHECKPOINT", help="start from the weights and tokenizer of a checkpoint"
     )
     train.add_argument("--resume", metavar="RUN_DIR", help="continue a run from its latest checkpoint")
+    train.add_argument(
+        "--until",
+        type=int,
+        metavar="STEP",
+        help="stop after this step and write latest.pt (e.g. time-limited jobs); --resume continues",
+    )
     train.set_defaults(handler=_train)
 
 
@@ -549,6 +573,12 @@ def _add_data_commands(commands: argparse._SubParsersAction[argparse.ArgumentPar
     vocabulary.add_argument("-c", "--config", help="config (its text.normalization is used)")
     vocabulary.add_argument("-o", "--override", action="append", default=[], metavar="KEY=VALUE")
     vocabulary.set_defaults(handler=_data_vocabulary)
+    fingerprint = data_commands.add_parser(
+        "fingerprint",
+        help="add the content fingerprint to LMDB datasets finished without one (verify it otherwise)",
+    )
+    fingerprint.add_argument("datasets", nargs="+", help="LMDB dataset directories")
+    fingerprint.set_defaults(handler=_data_fingerprint)
     stats = data_commands.add_parser("stats", help="statistics of an LMDB dataset (from its index)")
     stats.add_argument("dataset")
     stats.add_argument("--line-height", type=int, default=48, help="model input height for input widths")

@@ -20,7 +20,6 @@ from __future__ import annotations
 
 import dataclasses
 import hashlib
-import json
 from collections.abc import Mapping, Sequence
 from typing import Any
 
@@ -151,12 +150,18 @@ class DatasetMixture:
         return np.concatenate(parts) if parts else np.zeros(0, dtype=np.int64)
 
     def fingerprint(self) -> str:
-        """Identifies the member datasets by name and content description (``dataset.json``, which lists
-        shards, lengths and preparation settings), not by path: moving a dataset keeps the fingerprint."""
+        """Identifies the member datasets by name and content fingerprint (see
+        `pero_training.data.lmdb`), not by path: moving or copying a dataset keeps the fingerprint, a
+        rebuilt dataset with different records changes it. Datasets finished without a content
+        fingerprint are an error (add one with ``pero-training data fingerprint``)."""
         digest = hashlib.sha256()
         for name, dataset in zip(self.names, self.datasets, strict=True):
-            digest.update(name.encode() + b"\0")
-            digest.update(json.dumps(dataset.meta, sort_keys=True).encode() + b"\0")
+            if dataset.content_fingerprint is None:
+                raise ValueError(
+                    f"dataset {name!r} ({dataset.path}) has no content fingerprint; add it once with "
+                    f"`pero-training data fingerprint {dataset.path}`"
+                )
+            digest.update(f"{name}\0{dataset.content_fingerprint}\0".encode())
         return digest.hexdigest()[:16]
 
     def close(self) -> None:

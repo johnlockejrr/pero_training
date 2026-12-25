@@ -46,10 +46,18 @@ training:
   dataset (the metrics do not).
 - **Splits** are chosen per dataset: `train_splits` (default `[train]`) and `validation_splits`
   (default none). Unknown split names are errors; a line selected for both is an error.
-- **Weights** are per dataset: a training sample comes from dataset `d` with probability
-  `weight[d] / Σ weight`, regardless of dataset sizes. Within a dataset, samples are drawn without
-  replacement, one permutation per pass, partitioned between ranks (`data.replacement: true` draws with
-  replacement). A dataset with weight 0 is not trained on, but may still be validated.
+- **Weights**: a training sample comes from dataset `d` with probability `weight[d] / Σ weight`,
+  regardless of dataset sizes. Optional `source_weights` (by the source names stored in the dataset)
+  split a dataset further: within `d`, a sample comes from source `s` with probability
+  `source_weights[s] / Σ source_weights` (sources of `d` with training lines). Every such source must be
+  listed, and weights of sources without training lines are errors. Without `source_weights` the dataset
+  is drawn from as a whole. Within a dataset (or source), samples are drawn without replacement, one
+  permutation per pass, partitioned between ranks (`data.replacement: true` draws with replacement). A
+  dataset with weight 0 is not trained on, but may still be validated. There are no per-line weights.
+
+  ```yaml
+  - {name: archive, path: /data/archive, weight: 2.0, source_weights: {letters: 3, registers: 1}}
+  ```
 - **Batches** are formed by [dynamic batching](datasets.md): pools of `data.pool_size` samples sorted by
   width, cut by `max_samples`, `max_pixels` and `max_target_length` (padded sizes) and emitted in random
   order. The pixel limit includes the headroom of geometric augmentation. Lines that cannot fit a batch
@@ -80,8 +88,9 @@ single-process reference). Future objectives (multi-objective, window crops) pro
 
 Lines that cannot be aligned to their frames are **excluded** and counted (`excluded` in the log).
 A step **does not update** the model when no line is feasible on any rank (`no_feasible_lines`) or when
-the gradient norm is not finite (`non_finite_gradient`): optimizer state, AdamW weight decay and the
-learning-rate step are left untouched, and the step is repeated with new data. All ranks take the same
+the gradient norm is not finite (`non_finite_gradient`): parameters, buffers (BatchNorm running
+statistics changed by the forward passes are restored from a snapshot taken before the step), optimizer
+state, AdamW weight decay and the learning-rate step are left untouched, and the step is repeated with new data. All ranks take the same
 decision, because it is based on all-reduced counts and synchronized gradients, and all ranks run the
 same forward/backward passes and collectives in every step, also when their batches have no feasible
 line or no valid frame. Training stops with an error (after writing `latest.pt`) after
@@ -125,13 +134,30 @@ fingerprints.
 ## Resume, warm start and reproducibility
 
 `--resume RUN_DIR` restores the model, the optimizer, the step counters and the data position from
-`latest.pt`, using the run's `config.yaml` (with `-o` overrides, e.g. a longer `training.steps`). The batch
-stream of each rank continues where it stopped (consumed batches are skipped using the index only, without
-reading records); record and pixel augmentation are seeded by batch number and dropout is reseeded every
-step from the seed, the rank and the step number. On the CPU a resumed run is bit-identical to an
-uninterrupted one (tested); on GPUs nondeterministic kernels may cause small differences. Resuming refuses
-changed training data (dataset fingerprints: names and `dataset.json` contents, not paths). Resuming with
-another world size works but does not continue the same stream.
+`latest.pt`, using the run's `config.yaml`. The batch stream of each rank continues where it stopped
+(consumed batches are skipped using the index only, without reading records); record and pixel
+augmentation are seeded by batch number and dropout is reseeded every step from the seed, the rank and
+the step number. On the CPU an interrupted and resumed run is bit-identical to an uninterrupted one with
+the same budget (tested with the interruption in the learning-rate decay); on GPUs nondeterministic
+kernels may cause small differences. `train --until STEP` stops after a step and writes `latest.pt`
+(e.g. for time-limited jobs); `--resume` continues the same run.
+
+A resumed run continues the same data stream, objective, optimizer and validation, so `-o` overrides on
+resume are limited to:
+
+- the step budget `training.steps`. Extending it continues training, but the learning-rate schedule
+  is defined over the budget: from the resumed step on, the decay follows the new budget, so the result is
+  not identical to a run started with the longer budget;
+- intervals and limits: `training.log_every`, `eval_every`, `checkpoint_every`, `max_skipped_steps`;
+- resources and services: `data.workers`, `training.devices`, `training.num_nodes`, `training.tf32`,
+  `training.clearml`, `evaluation.examples`, `run.name`, `run.output_dir`, `training.vocabulary`;
+- dataset locations (`data.datasets[].path`): the contents are verified by the datasets' content
+  fingerprints (see [datasets](datasets.md)), so moved or copied datasets resume and rebuilt datasets
+  with different records are refused.
+
+Any other change (seed, splits, weights, batching, augmentation, optimizer, schedule, precision,
+validation subset, model, text) is an error naming the changed keys; start a new run (with `--init`) for
+those. Resuming with another world size works with a warning, but does not continue the same stream.
 
 `--init CHECKPOINT` is a warm start (fine-tuning): it takes the weights, the tokenizer and the `model`,
 `text` and `preprocessing` sections of the checkpoint (they define what the weights mean); optimizer,
@@ -141,8 +167,13 @@ schedule and data position start fresh.
 
 `training.devices: N` (and `training.num_nodes`) runs DDP: `pero-training train` launches its own
 processes on one node (tested with two CPU processes; multi-GPU and multi-node runs, for which Fabric
-also accepts `torchrun` or cluster launchers, have not been tested yet). Fabric's automatic sampler replacement is not used: each rank builds its own sampler
-(see [datasets](datasets.md)). Only rank 0 reports and writes files.
+also accepts `torchrun` or cluster launchers, have not been tested yet, see #30). Fabric's automatic
+sampler replacement is not used: each rank builds its own sampler (see [datasets](datasets.md)). Only
+rank 0 reports and writes files.
+
+DDP broadcasts BatchNorm running statistics from rank 0 at the start of each training forward pass, so
+after the last one the ranks' statistics differ. Before validation (and so before checkpoints written
+after it) the buffers of rank 0 are copied to all ranks: every rank validates the model that is saved.
 
 ## Reporting
 

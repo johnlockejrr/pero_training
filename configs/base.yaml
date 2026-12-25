@@ -75,6 +75,7 @@ model:                 # see docs/models.md; the defaults are PERO's VGG_LSTM_B6
   output_kernel: 3
 data:                  # training data; see docs/training.md
   datasets: []         # e.g. - {name: brno, path: /data/brno, weight: 1.0, train_splits: [train], validation_splits: [val]}
+                       # optional per dataset: source_weights: {source_a: 3, source_b: 1}
   max_samples: 32      # lines per batch
   max_pixels: null     # padded pixels per batch (line_height x width)
   max_target_length: null

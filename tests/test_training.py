@@ -6,6 +6,8 @@ from __future__ import annotations
 import dataclasses
 import json
 import math
+import re
+import shutil
 import sys
 from pathlib import Path
 from typing import Any
@@ -19,8 +21,9 @@ from pero_training.augment import model_input
 from pero_training.cli import main
 from pero_training.config import Config, load_config
 from pero_training.data.batching import LineCollator
-from pero_training.data.lmdb import ShardedLmdbWriter, write_units
-from pero_training.models import build_ctc_model, load_checkpoint
+from pero_training.data.lmdb import LineDataset, ShardedLmdbWriter, write_units
+from pero_training.evaluation import evaluate_recognizer
+from pero_training.models import CtcRecognizer, build_ctc_model, load_checkpoint
 from pero_training.testing.datasets import rendered_units
 from pero_training.text.tokenizer import CharTokenizer, LayoutKind
 from pero_training.text.vocabulary import Vocabulary
@@ -31,6 +34,7 @@ from pero_training.training import (
     learning_rate,
     optimizer_step,
 )
+from pero_training.training.data import open_mixture, select_run_data, validation_limits
 from pero_training.training.report import ClearMLReporter, LocalReporter
 
 ALPHABET = "abcdeklmnorstx"
@@ -199,6 +203,43 @@ def test_step_without_feasible_lines_does_not_update() -> None:
     assert all(p.grad is None for p in model.parameters())
 
 
+class _NanObjective:
+    """CTC objective whose loss (and so every gradient) is NaN."""
+
+    def __init__(self) -> None:
+        self.objective = CtcObjective(_tokenizer())
+
+    def __call__(self, model: torch.nn.Module, batch: Any) -> Any:
+        output = self.objective(model, batch)
+        return dataclasses.replace(output, total=output.total * float("nan"))
+
+
+@pytest.mark.parametrize("failure", ["no_feasible_lines", "non_finite_gradient"])
+def test_skipped_step_restores_buffers_after_an_update(failure: str) -> None:
+    torch.manual_seed(0)
+    config = load_config(None, [*TINY, "model.backbone.dropout=0"])  # with batch normalization
+    model = build_ctc_model(config.model, _tokenizer())
+    fabric = Fabric(accelerator="cpu", devices=1)
+    optimizer = torch.optim.AdamW(model.parameters(), lr=0.1, weight_decay=0.5)
+    model, optimizer = fabric.setup(model, optimizer)
+    objective = CtcObjective(_tokenizer())
+    assert optimizer_step(fabric, model, optimizer, objective, [_lines(TEXTS)], 0.1).updated
+    state = {k: v.clone() for k, v in model.state_dict().items()}
+    moments = {k: v["exp_avg"].clone() for k, v in optimizer.state_dict()["state"].items()}
+    if failure == "no_feasible_lines":
+        result = optimizer_step(fabric, model, optimizer, objective, [_lines([INFEASIBLE, INFEASIBLE])], 0.1)
+    else:
+        result = optimizer_step(fabric, model, optimizer, _NanObjective(), [_lines(TEXTS[:4])], 0.1)
+    assert not result.updated and result.skipped == failure
+    after = model.state_dict()
+    assert any("running_mean" in k for k in after)
+    for key, value in state.items():  # parameters and BatchNorm buffers (statistics, batch counts)
+        assert torch.equal(value, after[key]), key
+    for key, saved in moments.items():
+        assert torch.equal(saved, optimizer.state_dict()["state"][key]["exp_avg"])
+        assert optimizer.state_dict()["state"][key]["step"] == 1
+
+
 def test_zero_frame_batch_keeps_all_parameters_in_the_graph() -> None:
     model = _model()
     batch = _lines([""], width=1)  # one column: no valid frame, the recurrent layers do not run
@@ -216,12 +257,21 @@ def _fit(config: Config, output: Path, **kwargs: Any) -> dict[str, Any]:
     return Trainer(config, output, fabric, **kwargs).fit()
 
 
-def test_resume_reproduces_an_uninterrupted_run(data_root: Path, tmp_path: Path) -> None:
+def test_interrupted_and_resumed_run_equals_an_uninterrupted_run(data_root: Path, tmp_path: Path) -> None:
     # Augmentation (record and device) and dropout are on: their seeds must be reproduced after resume.
-    overrides = ("augmentation.preset=handwriting", "model.backbone.dropout=0.2", "training.accumulate=2")
+    # The interruption (step 3) is after the warmup (2 steps), in the cosine decay; the budget and the
+    # learning-rate schedule are the same in both runs.
+    overrides = (
+        "augmentation.preset=handwriting",
+        "model.backbone.dropout=0.2",
+        "training.accumulate=2",
+        "training.checkpoint_every=4",
+    )
     straight = _fit(run_config(data_root, *overrides), tmp_path / "straight")
-    assert straight["state"]["step"] == 6 and straight["validation"] is not None
-    _fit(run_config(data_root, *overrides, "training.steps=3"), tmp_path / "resumed")
+    assert straight["finished"] and straight["state"]["step"] == 6 and straight["validation"] is not None
+    fabric = Fabric(accelerator="cpu", devices=1)
+    stopped = Trainer(run_config(data_root, *overrides), tmp_path / "resumed", fabric).fit(until=3)
+    assert not stopped["finished"] and stopped["state"]["step"] == 3 and stopped["validation"] is not None
     with pytest.raises(TrainingError, match="already contains a run"):
         _fit(run_config(data_root, *overrides), tmp_path / "resumed")
     resumed = _fit(run_config(data_root, *overrides), tmp_path / "resumed", resume=True)
@@ -232,11 +282,14 @@ def test_resume_reproduces_an_uninterrupted_run(data_root: Path, tmp_path: Path)
         assert torch.equal(value, second["model"][key]), key
     for key, state in first["training"]["optimizer"]["state"].items():
         assert torch.equal(state["exp_avg"], second["training"]["optimizer"]["state"][key]["exp_avg"])
+    straight_lr = [e["lr"] for e in _log(tmp_path / "straight") if e["group"] == "train"]
+    resumed_lr = [e["lr"] for e in _log(tmp_path / "resumed") if e["group"] == "train"]
+    assert resumed_lr == straight_lr and straight_lr[0] > straight_lr[-1]  # decaying, identically
     # Run files: config, sessions, log, validation results, best checkpoint.
     run = json.loads((tmp_path / "resumed/run.json").read_text())
     assert [s["start_step"] for s in run["sessions"]] == [0, 3] and run["sessions"][1]["resumed"]
     assert run["sessions"][0]["data"]["fingerprint"] == first["training"]["data_fingerprint"]
-    log = [json.loads(line) for line in (tmp_path / "straight/log.jsonl").read_text().splitlines()]
+    log = _log(tmp_path / "straight")
     assert [e["step"] for e in log if e["group"] == "train"] == [2, 4, 6]
     assert [e["step"] for e in log if e["group"] == "validation"] == [3, 6]
     metrics = json.loads((tmp_path / "straight/validation/step_00000006/metrics.json").read_text())
@@ -248,20 +301,61 @@ def test_resume_reproduces_an_uninterrupted_run(data_root: Path, tmp_path: Path)
     assert best.training is not None and best.training["state"]["best_step"] in (3, 6)
 
 
-def test_resume_refuses_changed_data(data_root: Path, tmp_path: Path) -> None:
+def _log(run: Path) -> list[dict[str, Any]]:
+    return [json.loads(line) for line in (run / "log.jsonl").read_text().splitlines()]
+
+
+@pytest.mark.parametrize(
+    ("override", "key"),
+    [
+        ("training.optimizer.lr=0.01", "training.optimizer.lr"),
+        ("training.schedule.warmup_steps=5", "training.schedule.warmup_steps"),
+        ("training.accumulate=2", "training.accumulate"),
+        ("run.seed=3", "run.seed"),
+        ("data.max_samples=3", "data.max_samples"),
+        ("data.validation_lines=2", "data.validation_lines"),
+        ("model.encoder.hidden=32", "model.encoder.hidden"),
+        ("augmentation.preset=printed", "augmentation.preset"),
+    ],
+)
+def test_resume_rejects_stream_objective_and_optimizer_changes(
+    data_root: Path, tmp_path: Path, override: str, key: str
+) -> None:
     _fit(run_config(data_root, "training.steps=2"), tmp_path / "run")
-    renamed = run_config(data_root, "training.steps=4").model_dump()
+    with pytest.raises(TrainingError, match=re.escape(key)):
+        _fit(run_config(data_root, "training.steps=4", override), tmp_path / "run", resume=True)
+
+
+def test_resume_allows_budget_reporting_and_location_changes(data_root: Path, tmp_path: Path) -> None:
+    _fit(run_config(data_root, "training.steps=2"), tmp_path / "run")
+    moved = tmp_path / "moved_a"
+    shutil.copytree(data_root / "a", moved)
+    config = run_config(data_root, "training.steps=4", "training.log_every=1", "data.workers=1").model_dump()
+    config["data"]["datasets"][0]["path"] = str(moved)  # same contents elsewhere
+    result = _fit(Config.model_validate(config), tmp_path / "run", resume=True)
+    assert result["state"]["step"] == 4
+    # Weights and splits per dataset are part of the stream.
+    reweighted = run_config(data_root, "training.steps=6").model_dump()
+    reweighted["data"]["datasets"][1]["weight"] = 2.0
+    with pytest.raises(TrainingError, match=re.escape("data.datasets.b.weight")):
+        _fit(Config.model_validate(reweighted), tmp_path / "run", resume=True)
+    renamed = run_config(data_root, "training.steps=6").model_dump()
     renamed["data"]["datasets"][1]["name"] = "c"
-    with pytest.raises(TrainingError, match="training data changed"):
+    with pytest.raises(TrainingError, match=re.escape("data.datasets")):
         _fit(Config.model_validate(renamed), tmp_path / "run", resume=True)
+    # A dataset rebuilt with other contents at the configured location is refused by its fingerprint.
+    rebuilt = tmp_path / "rebuilt_b"
+    _write(
+        rebuilt,
+        rendered_units(24, height=24, seed=5, split="train", name="tr")
+        + rendered_units(3, height=24, seed=11, split="val", name="va"),
+    )
+    changed = run_config(data_root, "training.steps=6").model_dump()
+    changed["data"]["datasets"][1]["path"] = str(rebuilt)
+    with pytest.raises(TrainingError, match="training data changed"):
+        _fit(Config.model_validate(changed), tmp_path / "run", resume=True)
     with pytest.raises(TrainingError, match="cannot resume"):
         _fit(run_config(data_root), tmp_path / "missing", resume=True)
-    with pytest.raises(TrainingError, match=r"changed config section\(s\) \['model'\]"):
-        _fit(
-            run_config(data_root, "training.steps=4", "model.encoder.hidden=32"),
-            tmp_path / "run",
-            resume=True,
-        )
 
 
 def test_warm_start_takes_model_and_tokenizer_from_the_checkpoint(data_root: Path, tmp_path: Path) -> None:
@@ -310,6 +404,34 @@ def test_ddp_training_with_an_empty_validation_partition(data_root: Path, tmp_pa
     assert all(e["lines_per_s"] > 0 for e in log if e["group"] == "train")
 
 
+def test_ddp_validation_uses_the_saved_model(data_root: Path, tmp_path: Path) -> None:
+    # BatchNorm is on, so the ranks' running statistics diverge in training; validation (both ranks
+    # evaluate lines) must evaluate exactly the model of the saved checkpoint.
+    config = run_config(data_root, "training.steps=3", "training.eval_every=3", "training.log_every=3")
+    fabric = Fabric(accelerator="cpu", devices=2, strategy="ddp_spawn")
+    fabric.launch(_ddp_fit, config, tmp_path / "ddp")
+    metrics = json.loads((tmp_path / "ddp/validation/step_00000003/metrics.json").read_text())
+    assert [r["lines"] for r in metrics["timing"]["ranks"]] == [3, 3]
+    lines = [
+        json.loads(x)
+        for x in (tmp_path / "ddp/validation/step_00000003/lines.jsonl").read_text().splitlines()
+    ]
+    loaded = load_checkpoint(tmp_path / "ddp/checkpoints/latest.pt")
+    data = select_run_data(loaded.config, open_mixture(loaded.config))
+    evaluation = evaluate_recognizer(
+        data.mixture,
+        CtcRecognizer(loaded.model, loaded.tokenizer),
+        data.validation,
+        validation_limits(loaded.config),
+        channel_order=loaded.config.preprocessing.channel_order,
+    )
+    independent = {line.line_id: line for line in evaluation.lines}
+    assert sorted(independent) == sorted(line["line_id"] for line in lines)
+    for line in lines:
+        assert line["prediction"] == independent[line["line_id"]].prediction
+        assert line["confidence"] == pytest.approx(independent[line["line_id"]].confidence, abs=1e-6)
+
+
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a CUDA GPU")
 def test_gpu_bf16_training_smoke(data_root: Path, tmp_path: Path) -> None:
     config = run_config(data_root, "training.accelerator=cuda", "training.precision=bf16-mixed")
@@ -321,6 +443,11 @@ def test_gpu_bf16_training_smoke(data_root: Path, tmp_path: Path) -> None:
     assert all(
         math.isfinite(e["loss"]) and e["peak_reserved_gb"] >= e["peak_allocated_gb"] > 0 for e in train
     )
+    # Interrupt and resume on the GPU: the optimizer state must follow the parameters to the device.
+    stopped = Trainer(config, tmp_path / "gpu_resume", fabric).fit(until=3)
+    assert not stopped["finished"]
+    resumed = Trainer(config, tmp_path / "gpu_resume", fabric, resume=True).fit()
+    assert resumed["finished"] and resumed["state"]["step"] == 6 and resumed["state"]["skipped"] == 0
 
 
 # CLI and reporters -----------------------------------------------------------------------------------------
@@ -334,7 +461,8 @@ def test_cli_train_resume_and_vocabulary(
         main(["data", "vocabulary", str(data_root / "a"), str(data_root / "b"), "--output", str(vocabulary)])
         == 0
     )
-    assert set(json.loads(vocabulary.read_text())) <= set(ALPHABET + " ")
+    texts = [LineDataset(data_root / n).metadata(i)["text"] for n in "ab" for i in range(27)]
+    assert json.loads(vocabulary.read_text()) == Vocabulary.build(texts).to_json()  # streamed, same result
     config = run_config(data_root, f"training.vocabulary={vocabulary}", "training.steps=2")
     path = tmp_path / "config.yaml"
     path.write_text(json.dumps(config.model_dump(mode="json")), encoding="utf-8")  # JSON is YAML
