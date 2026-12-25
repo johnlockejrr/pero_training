@@ -390,6 +390,115 @@ def _model_import_legacy(args: argparse.Namespace) -> int:
     return 0
 
 
+def _train(args: argparse.Namespace) -> int:
+    from pero_training.models.checkpoint import CheckpointError
+    from pero_training.text.tokenizer import TokenizationError
+    from pero_training.text.vocabulary import VocabularyError
+    from pero_training.training import Trainer, TrainingError, make_fabric
+
+    if args.resume:
+        if args.config or args.output or args.init:
+            sys.stderr.write("error: --resume takes the config and output from the run directory\n")
+            return 2
+        output = Path(args.resume)
+        config = load_config(output / "config.yaml", args.override)
+    else:
+        if not args.config:
+            sys.stderr.write("error: give a config (-c) or --resume RUN_DIR\n")
+            return 2
+        config = load_config(args.config, args.override)
+        output = Path(args.output) if args.output else config.run.output_dir  # type: ignore[assignment]
+        if output is None:
+            sys.stderr.write("error: give --output or run.output_dir\n")
+            return 2
+    fabric = make_fabric(config)
+    fabric.launch()
+    try:
+        trainer = Trainer(config, output, fabric, init=args.init, resume=bool(args.resume))
+        result = trainer.fit(until=args.until)
+    except (OSError, ValueError, TrainingError, CheckpointError, VocabularyError, TokenizationError) as error:
+        sys.stderr.write(f"error: {error}\n")
+        return 2
+    if fabric.is_global_zero:
+        sys.stdout.write(json.dumps(result) + "\n")
+    return 0
+
+
+def _data_vocabulary(args: argparse.Namespace) -> int:
+    from collections import Counter
+
+    from pero_training.data.lmdb import LineDataset
+    from pero_training.text.normalization import NormalizationPolicy, normalize
+    from pero_training.text.vocabulary import Vocabulary, describe_symbol
+
+    config = load_config(args.config, args.override)
+    policy = NormalizationPolicy(config.text.normalization)
+    counts: Counter[str] = Counter()  # one pass over the metadata; no texts are kept, no images decoded
+    lines = 0
+    try:
+        for path in args.datasets:
+            dataset = LineDataset(path)
+            for sample in _selected_samples(dataset, args.split).tolist():
+                counts.update(normalize(dataset.metadata(sample)["text"], policy))
+                lines += 1
+    except (OSError, ValueError) as error:
+        sys.stderr.write(f"error: {error}\n")
+        return 2
+    vocabulary = Vocabulary.from_counts(counts, min_count=args.min_count)
+    Path(args.output).write_text(
+        json.dumps(vocabulary.to_json(), ensure_ascii=False, indent=0) + "\n", encoding="utf-8"
+    )
+    dropped = [describe_symbol(s) for s in sorted(counts) if s not in vocabulary]
+    sys.stdout.write(
+        json.dumps(
+            {"output": args.output, "symbols": len(vocabulary), "lines": lines, "dropped": dropped},
+            ensure_ascii=False,
+        )
+        + "\n"
+    )
+    return 0
+
+
+def _data_fingerprint(args: argparse.Namespace) -> int:
+    from pero_training.data.lmdb import add_content_fingerprint
+    from pero_training.data.writing import DatasetError
+
+    results = {}
+    try:
+        for path in args.datasets:
+            results[path] = add_content_fingerprint(path)
+    except (OSError, ValueError, DatasetError) as error:
+        sys.stderr.write(f"error: {error}\n")
+        return 2
+    sys.stdout.write(json.dumps(results) + "\n")
+    return 0
+
+
+def _add_train_command(commands: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
+    train = commands.add_parser(
+        "train",
+        help="train a model (see docs/training.md)",
+        description="Train from scratch (-c CONFIG), warm-start from a checkpoint (--init) or resume a run "
+        "(--resume RUN_DIR). Multi-GPU runs (training.devices > 1) launch their own processes.",
+    )
+    train.add_argument("-c", "--config", help="YAML config file")
+    train.add_argument(
+        "-o", "--override", action="append", default=[], metavar="KEY=VALUE", help="override a config value"
+    )
+    train.add_argument("--output", help="run directory (default: run.output_dir)")
+    train.add_argument(
+        "--init", metavar="CHECKPOINT", help="start from the weights and tokenizer of a checkpoint"
+    )
+    train.add_argument("--resume", metavar="RUN_DIR", help="continue a run from its latest checkpoint")
+    train.add_argument(
+        "--until",
+        type=int,
+        metavar="STEP",
+        help="stop after this step and write latest.pt (e.g. time-limited jobs); --resume continues",
+    )
+    train.set_defaults(handler=_train)
+
+
 def _add_model_commands(commands: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
     model = commands.add_parser("model", help="model checkpoints")
     model_commands = model.add_subparsers(dest="model_command", required=True, metavar="COMMAND")
@@ -454,6 +563,22 @@ def _add_data_commands(commands: argparse._SubParsersAction[argparse.ArgumentPar
     convert.add_argument("--shard-mb", type=int, default=4096, help="shard size in MiB (default 4096)")
     convert.add_argument("--resume", action="store_true", help="continue an interrupted conversion")
     convert.set_defaults(handler=_data_convert)
+    vocabulary = data_commands.add_parser(
+        "vocabulary", help="build a vocabulary (JSON list of symbols) from the texts of LMDB datasets"
+    )
+    vocabulary.add_argument("datasets", nargs="+", help="LMDB dataset directories")
+    vocabulary.add_argument("--output", required=True, help="output JSON file")
+    vocabulary.add_argument("--split", action="append", default=[], help="only these splits (repeatable)")
+    vocabulary.add_argument("--min-count", type=int, default=1, help="drop symbols seen fewer times")
+    vocabulary.add_argument("-c", "--config", help="config (its text.normalization is used)")
+    vocabulary.add_argument("-o", "--override", action="append", default=[], metavar="KEY=VALUE")
+    vocabulary.set_defaults(handler=_data_vocabulary)
+    fingerprint = data_commands.add_parser(
+        "fingerprint",
+        help="add the content fingerprint to LMDB datasets finished without one (verify it otherwise)",
+    )
+    fingerprint.add_argument("datasets", nargs="+", help="LMDB dataset directories")
+    fingerprint.set_defaults(handler=_data_fingerprint)
     stats = data_commands.add_parser("stats", help="statistics of an LMDB dataset (from its index)")
     stats.add_argument("dataset")
     stats.add_argument("--line-height", type=int, default=48, help="model input height for input widths")
@@ -585,6 +710,7 @@ def build_parser() -> argparse.ArgumentParser:
     _add_data_commands(commands)
     _add_evaluate_commands(commands)
     _add_model_commands(commands)
+    _add_train_command(commands)
     return parser
 
 

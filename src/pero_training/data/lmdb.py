@@ -18,10 +18,18 @@ rows and an entry naming the unit, so a unit is either completely committed or a
 preparation resumes after the last committed unit without any repair. The index and ``dataset.json`` are
 written when the writer is closed; a dataset without ``dataset.json`` is unfinished and cannot be read.
 Finished datasets are immutable: alignments added later go into a new dataset version.
+
+``dataset.json`` carries a **content fingerprint**: the sum (modulo 2^256) of the SHA-256 digests of all
+stored record values (metadata and encoded image), so it identifies the records regardless of their order,
+of the shard layout and of where the dataset is stored. Each unit entry stores the digest of its records,
+which are combined when the dataset is finished; nothing is rehashed when the dataset is opened. Datasets
+finished before fingerprints existed get one with :func:`add_content_fingerprint`
+(``pero-training data fingerprint``).
 """
 
 from __future__ import annotations
 
+import hashlib
 import itertools
 import json
 import os
@@ -63,6 +71,18 @@ def decode_record(value: bytes) -> tuple[dict[str, Any], bytes]:
     (length,) = _LENGTH.unpack_from(value)
     end = _LENGTH.size + length
     return json.loads(value[_LENGTH.size : end]), value[end:]
+
+
+_DIGEST_MODULUS = 1 << 256
+
+
+def record_digest(value: bytes) -> int:
+    return int.from_bytes(hashlib.sha256(value).digest(), "big")
+
+
+def fingerprint_of(digest_sum: int) -> str:
+    """The content fingerprint (hex) of a sum of record digests."""
+    return f"{digest_sum % _DIGEST_MODULUS:064x}"[:32]
 
 
 def _shard_name(number: int) -> str:
@@ -202,13 +222,21 @@ class ShardedLmdbWriter:
             ],
             dtype=INDEX_DTYPE,
         )
-        entry = {"unit": unit, "first": self._records, "count": len(records), "stats": stats}
+        values = [encode_record(metadata, image) for metadata, image in records]
+        digest = sum(record_digest(value) for value in values) % _DIGEST_MODULUS
+        entry = {
+            "unit": unit,
+            "first": self._records,
+            "count": len(records),
+            "stats": stats,
+            "digest": f"{digest:064x}",
+        }
         tables = {"sources": sources.values, "splits": splits.values}
         while True:
             try:
                 with self._env.begin(write=True) as txn:
-                    for n, (metadata, image) in enumerate(records):
-                        txn.put(_key(_RECORD, self._records + n), encode_record(metadata, image))
+                    for n, value in enumerate(values):
+                        txn.put(_key(_RECORD, self._records + n), value)
                     txn.put(_key(_UNIT, self._units), json.dumps(entry, ensure_ascii=False).encode())
                     txn.put(_key(_ROWS, self._units), rows.tobytes())
                     txn.put(_TABLES, json.dumps(tables, ensure_ascii=False).encode())
@@ -245,10 +273,17 @@ class ShardedLmdbWriter:
             empty.unlink()
             Path(f"{empty}-lock").unlink(missing_ok=True)
         counts = []
+        digest_sum = 0
         for shard in shards:
             env = _open_shard(shard, readonly=True)
             try:
-                counts.append(sum(entry["count"] for entry, _ in _shard_units(env)))
+                entries = [entry for entry, _ in _shard_units(env)]
+                counts.append(sum(entry["count"] for entry in entries))
+                for entry in entries:
+                    if "digest" in entry:
+                        digest_sum += int(entry["digest"], 16)
+                    else:  # committed by a writer version without unit digests
+                        digest_sum += _range_digest(env, entry["first"], entry["count"])
             finally:
                 env.close()
         length = sum(counts)
@@ -284,10 +319,56 @@ class ShardedLmdbWriter:
             ],
             "sources": self._sources.values,
             "splits": self._splits.values,
+            "content_fingerprint": fingerprint_of(digest_sum),
             "settings": self.settings,
             **info,
         }
         write_json_atomic(self.path / "dataset.json", meta)
+
+
+def _range_digest(env: lmdb.Environment, first: int, count: int) -> int:
+    with env.begin() as txn:
+        total = 0
+        for key in range(first, first + count):
+            value = txn.get(_key(_RECORD, key))
+            if value is None:
+                raise DatasetError(f"record {key} is missing")
+            total += record_digest(value)
+        return total
+
+
+def compute_content_fingerprint(path: str | Path) -> str:
+    """The content fingerprint of a finished dataset, computed by reading every record value once."""
+    dataset = LineDataset(path)
+    total = 0
+    for shard in range(len(dataset._shards)):
+        with dataset._env(shard).begin() as txn:
+            cursor = txn.cursor()
+            if not cursor.set_range(_RECORD):
+                continue
+            for key, value in cursor:
+                if not key.startswith(_RECORD):
+                    break
+                total += record_digest(value)
+    dataset.close()
+    return fingerprint_of(total)
+
+
+def add_content_fingerprint(path: str | Path) -> str:
+    """Compute the content fingerprint of a dataset finished without one and store it in
+    ``dataset.json``. A dataset that already has a fingerprint is verified instead (DatasetError if the
+    records no longer match it)."""
+    meta_path = Path(path) / "dataset.json"
+    meta = json.loads(meta_path.read_text(encoding="utf-8"))
+    fingerprint = compute_content_fingerprint(path)
+    stored = meta.get("content_fingerprint")
+    if stored is not None:
+        if stored != fingerprint:
+            raise DatasetError(f"{path}: the records do not match the stored content fingerprint")
+        return fingerprint
+    meta["content_fingerprint"] = fingerprint
+    write_json_atomic(meta_path, meta)
+    return fingerprint
 
 
 def _check_unique_ids(index: LineIndex, shards: list[Path]) -> None:
@@ -347,6 +428,7 @@ class LineDataset:
                 f"supported: {LMDB_FORMAT_VERSION} (records {RECORD_FORMAT_VERSION}); prepare it again"
             )
         self.index = LineIndex(self.path / "index", int(self.meta["length"]))
+        self.content_fingerprint: str | None = self.meta.get("content_fingerprint")
         self.sources: list[str | None] = self.meta["sources"]
         self.splits: list[str | None] = self.meta["splits"]
         self._shards = [str((self.path / s["file"]).resolve()) for s in self.meta["shards"]]

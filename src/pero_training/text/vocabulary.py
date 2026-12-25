@@ -10,7 +10,7 @@ from __future__ import annotations
 import json
 import unicodedata
 from collections import Counter
-from collections.abc import Iterable, Iterator
+from collections.abc import Iterable, Iterator, Mapping
 from pathlib import Path
 from typing import Any
 
@@ -69,8 +69,15 @@ class Vocabulary:
         """Deterministic vocabulary of the normalized texts: symbols seen at least ``min_count`` times
         plus ``extra_symbols``, sorted by code point (independent of text order and of hash seeds)."""
         counts: Counter[str] = Counter()
-        for text in texts:
+        for text in texts:  # streamed: texts are not kept
             counts.update(normalize(text, policy))
+        return cls.from_counts(counts, min_count, extra_symbols)
+
+    @classmethod
+    def from_counts(
+        cls, counts: Mapping[str, int], min_count: int = 1, extra_symbols: Iterable[str] = ()
+    ) -> Vocabulary:
+        """The vocabulary of :meth:`build` from symbol counts of normalized texts."""
         symbols = {symbol for symbol, count in counts.items() if count >= min_count}
         symbols.update(extra_symbols)
         return cls(sorted(symbols))

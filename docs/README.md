@@ -12,6 +12,8 @@
   comparing runs, throughput and DDP.
 - [Models](models.md): the CTC baseline (VGG backbone, multiscale recurrent encoder), loss, decoding,
   checkpoints and the import of PERO `VGG_LSTM_B64_L17_S4_CB4` weights.
+- [Training](training.md): the step loop, dataset mixtures, loss normalization across microbatches and
+  ranks, validation, checkpoints, resume and warm start, DDP, reporting (ClearML) and measured throughput.
 - [Data contracts](design/contracts.md): line records, alignments, batches, visual sequences, coordinate
   frames and text offsets shared by all components.
 - [Text](design/text.md): normalization with offset maps, vocabularies, tokenization and special tokens.

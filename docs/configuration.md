@@ -34,8 +34,10 @@ artifacts.
 | `augmentation` | Training-time augmentation (`preset`, `geometry`, `pixel`); see [augmentation](augmentation.md). |
 | `evaluation` | OCR evaluation (`relaxed` scores, number of `examples`); see [evaluation](evaluation.md). |
 | `model` | Recognition model (`backbone`, `encoder`, `output_kernel`); see [models](models.md). |
+| `data` | Training data: the dataset mixture (`datasets` with name, path, weight and splits), batch limits, validation subset and loading; see [training](training.md). |
+| `training` | The training loop: steps, accumulation, optimizer, schedule, clipping, precision, devices, vocabulary, log/eval/checkpoint intervals, ClearML; see [training](training.md). |
 
-Further sections (data, training, export) are added with the features that use them.
+Further sections (export) are added with the features that use them.
 
 ## Preprocessing contract
 

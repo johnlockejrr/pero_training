@@ -63,9 +63,11 @@ def rendered_units(
     height: int = 32,
     seed: int = 0,
     split: str | None = None,
+    name: str = "rendered",
 ) -> list[tuple[str, list[PreparedRecord], dict[str, Any]]]:
-    """One unit of ``lines`` records showing random words from ``alphabet`` rendered with an OpenCV font
-    (dark text on light background), for training tests that need readable images."""
+    """One unit ``name`` of ``lines`` records showing random words from ``alphabet`` rendered with an
+    OpenCV font (dark text on light background), for training tests that need readable images. Line IDs
+    are ``<name>/lNNN``."""
     import cv2
 
     rng = np.random.default_rng(seed)
@@ -80,9 +82,9 @@ def rendered_units(
         (width, _), _ = cv2.getTextSize(text, cv2.FONT_HERSHEY_SIMPLEX, scale, 2)
         image = np.full((height, width + 8, 3), 235, dtype=np.uint8)
         cv2.putText(image, text, (4, int(height * 0.72)), cv2.FONT_HERSHEY_SIMPLEX, scale, (20, 20, 20), 2)
-        record = LineRecord(f"rendered/l{number:03d}", image, text, source="rendered", split=split)
+        record = LineRecord(f"{name}/l{number:03d}", image, text, source="rendered", split=split)
         records.append((record_metadata(record), encode_image(image, "png")))
-    return [("rendered", records, {"written": len(records)})]
+    return [(name, records, {"written": len(records)})]
 
 
 def synthetic_units(

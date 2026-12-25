@@ -371,6 +371,114 @@ class ModelConfig(Section):
         return self
 
 
+class DatasetEntry(Section):
+    """One prepared LMDB dataset of a training mixture (see pero_training/data/mixture.py)."""
+
+    name: str = Field(min_length=1, pattern=r"^[^/]+$", description="Qualifies line IDs and sources.")
+    path: Path
+    weight: float = Field(1.0, ge=0, description="Relative probability of drawing from this dataset.")
+    source_weights: dict[str, float] | None = Field(
+        None,
+        description="Relative probabilities of the sources within this dataset (by the source names stored "
+        "in the dataset); every source with training lines must be listed. Default: lines are drawn "
+        "uniformly from the whole dataset.",
+    )
+    train_splits: tuple[str, ...] = Field(("train",), description="Splits used for training (may be empty).")
+    validation_splits: tuple[str, ...] = Field((), description="Splits used for validation (may be empty).")
+
+    @model_validator(mode="after")
+    def _valid_source_weights(self) -> DatasetEntry:
+        if self.source_weights is not None:
+            if any(w < 0 for w in self.source_weights.values()):
+                raise ValueError("source weights must not be negative")
+            if not any(w > 0 for w in self.source_weights.values()):
+                raise ValueError("at least one source weight must be positive")
+        return self
+
+
+class DataConfig(Section):
+    """Training and validation data: a weighted mixture of prepared datasets, batch limits and loading
+    (see docs/training.md). Batch limits refer to padded model-input sizes."""
+
+    datasets: tuple[DatasetEntry, ...] = ()
+    max_samples: int = Field(32, gt=0, description="Lines per batch.")
+    max_pixels: int | None = Field(None, gt=0, description="Padded pixels per batch (line_height x width).")
+    max_target_length: int | None = Field(None, gt=0, description="Padded target tokens per batch.")
+    validation_max_pixels: int | None = Field(
+        None, gt=0, description="Pixel limit of validation batches (default: max_pixels)."
+    )
+    validation_lines: int | None = Field(
+        None, gt=0, description="Validate on a fixed random subset of this many lines (default: all)."
+    )
+    workers: int = Field(4, ge=0, description="Loader worker processes per rank.")
+    pool_size: int = Field(2048, gt=0, description="Samples sorted by width together when forming batches.")
+    block_size: int = Field(1, gt=0, description="Shuffle blocks of consecutive samples (read locality).")
+    replacement: bool = Field(False, description="Draw samples with replacement instead of per-pass.")
+
+    @model_validator(mode="after")
+    def _unique_names(self) -> DataConfig:
+        names = [d.name for d in self.datasets]
+        if len(set(names)) != len(names):
+            raise ValueError(f"dataset names must be unique, got {names}")
+        return self
+
+
+class OptimizerConfig(Section):
+    """AdamW."""
+
+    lr: float = Field(3e-4, gt=0, description="Peak learning rate.")
+    weight_decay: float = Field(0.01, ge=0)
+    betas: tuple[float, float] = (0.9, 0.999)
+    eps: float = Field(1e-8, gt=0)
+
+
+class ScheduleConfig(Section):
+    """Learning rate schedule over optimizer steps: linear warmup from 0, then constant, cosine or linear
+    decay to ``min_lr_ratio * lr`` at ``training.steps``."""
+
+    type: Literal["constant", "cosine", "linear"] = "cosine"
+    warmup_steps: int = Field(1000, ge=0)
+    min_lr_ratio: float = Field(0.1, ge=0, le=1)
+
+
+class ClearMLConfig(Section):
+    """Optional ClearML reporting (``pip install pero-training[clearml]``); never required."""
+
+    enabled: bool = False
+    project: str = "pero_training"
+    task: str | None = Field(None, description="Task name (default: run.name or the output directory name).")
+    offline: bool = Field(False, description="Record locally without a server (ClearML offline mode).")
+
+
+class TrainingConfig(Section):
+    """The training loop (see pero_training/training and docs/training.md). Steps are optimizer steps;
+    each consumes ``accumulate`` batches on every rank."""
+
+    steps: int = Field(100_000, gt=0)
+    accumulate: int = Field(1, gt=0, description="Batches per optimizer step and rank.")
+    clip_norm: float | None = Field(5.0, gt=0, description="Gradient norm clipping (null = off).")
+    optimizer: OptimizerConfig = OptimizerConfig()
+    schedule: ScheduleConfig = ScheduleConfig()
+    precision: Literal["auto", "32-true", "bf16-mixed"] = Field(
+        "auto", description="auto: bf16-mixed on GPUs supporting it, otherwise 32-true."
+    )
+    accelerator: Literal["auto", "cpu", "cuda"] = "auto"
+    devices: int = Field(1, gt=0, description="Processes (GPUs) on this node; more than 1 runs DDP.")
+    num_nodes: int = Field(1, gt=0)
+    vocabulary: Path | None = Field(
+        None,
+        description="JSON list of symbols or a PERO ocr_engine.json; not needed with --init.",
+    )
+    log_every: int = Field(100, gt=0, description="Steps between log lines (and reporter scalars).")
+    eval_every: int = Field(5000, gt=0, description="Steps between validations.")
+    checkpoint_every: int = Field(5000, gt=0, description="Steps between latest-checkpoint saves.")
+    max_skipped_steps: int = Field(
+        100, gt=0, description="Stop after this many consecutive steps without an optimizer update."
+    )
+    tf32: bool = Field(True, description="Allow TF32 matrix multiplications and convolutions on GPUs.")
+    clearml: ClearMLConfig = ClearMLConfig()
+
+
 class Config(Section):
     format_version: Literal[1] = CONFIG_FORMAT_VERSION
     run: RunConfig = RunConfig()
@@ -380,6 +488,8 @@ class Config(Section):
     augmentation: AugmentationConfig = AugmentationConfig()
     evaluation: EvaluationConfig = EvaluationConfig()
     model: ModelConfig = ModelConfig()
+    data: DataConfig = DataConfig()
+    training: TrainingConfig = TrainingConfig()
 
 
 def _format_validation_error(error: ValidationError, origin: str) -> str:

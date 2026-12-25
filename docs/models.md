@@ -38,7 +38,8 @@ blank `N` last, PERO's layout (see [text](design/text.md)).
 ## Loss and decoding
 
 `ctc_loss(output, targets)` runs in FP32 with autocast disabled. Each sample's loss is divided by its
-target length; the batch loss is the mean over feasible samples. A sample is **infeasible** when it has
+target length; the batch loss is the mean over feasible samples (`CtcLoss.loss`; `CtcLoss.total` is
+its numerator, which training normalizes over a whole step, see [training](training.md)). A sample is **infeasible** when it has
 fewer valid frames than its target needs (its length plus one blank between each pair of equal adjacent
 tokens), e.g. after horizontal narrowing by augmentation. Infeasible samples are excluded and counted
 (`CtcLoss.excluded`), never silently zeroed. An empty target is valid (all blanks). Unknown symbols are

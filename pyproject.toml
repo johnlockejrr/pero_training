@@ -12,6 +12,7 @@ classifiers = [
 ]
 dependencies = [
     "kornia>=0.7.3",
+    "lightning-fabric>=2.4",
     "lmdb>=1.4",
     "numpy>=1.26",
     "opencv-python-headless>=4.9",
@@ -28,6 +29,9 @@ dependencies = [
 # Installing the package with pip ignores them and takes torch from the configured index.
 cpu = ["torch>=2.5"]
 cu130 = ["torch>=2.5"]
+clearml = [
+    "clearml>=1.16",
+]
 
 [project.scripts]
 pero-training = "pero_training.cli:main"
@@ -83,7 +87,7 @@ strict = true
 plugins = ["pydantic.mypy"]
 
 [[tool.mypy.overrides]]
-module = ["scipy.*"]
+module = ["scipy.*", "clearml.*"]
 ignore_missing_imports = true
 
 [[tool.mypy.overrides]]

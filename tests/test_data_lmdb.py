@@ -281,3 +281,43 @@ def test_validation_detects_duplicate_and_missing_record_references(
     assert validation["problems"] == 2
     assert "sample 6: references the same record as sample 5" in validation["messages"][0]
     assert "record 6 of shard 0 is not referenced by any index row" in validation["messages"][1]
+
+
+def test_content_fingerprint_identifies_records(tmp_path: Path) -> None:
+    from pero_training.data.lmdb import add_content_fingerprint, compute_content_fingerprint
+    from pero_training.data.mixture import DatasetMixture
+
+    units = synthetic_units()
+    first = write_dataset(tmp_path / "first", units)
+    assert first.content_fingerprint is not None
+    assert compute_content_fingerprint(first.path) == first.content_fingerprint
+    # Another shard layout of the same records has the same fingerprint.
+    sharded = write_dataset(tmp_path / "sharded", units, shard_bytes=1)
+    assert len(sharded.meta["shards"]) > 1 and sharded.content_fingerprint == first.content_fingerprint
+    # A rebuild with one changed character: identical dataset.json except the fingerprint.
+    changed_units = [(u, [(dict(m), i) for m, i in records], s) for u, records, s in units]
+    metadata = changed_units[2][1][1][0]
+    metadata["text"] = "y" + metadata["text"][1:]
+    changed = write_dataset(tmp_path / "changed", changed_units)
+    assert changed.content_fingerprint != first.content_fingerprint
+    strip = {"content_fingerprint", "shards"}
+    assert {k: v for k, v in changed.meta.items() if k not in strip} == {
+        k: v for k, v in first.meta.items() if k not in strip
+    }
+    assert [s["records"] for s in changed.meta["shards"]] == [s["records"] for s in first.meta["shards"]]
+
+    # A dataset finished without a fingerprint cannot be trained on until one is added explicitly.
+    meta_path = first.path / "dataset.json"
+    meta = json.loads(meta_path.read_text())
+    expected = meta.pop("content_fingerprint")
+    meta_path.write_text(json.dumps(meta))
+    with pytest.raises(ValueError, match="data fingerprint"):
+        DatasetMixture({"first": LineDataset(first.path)}).fingerprint()
+    assert main(["data", "fingerprint", str(first.path)]) == 0
+    assert LineDataset(first.path).content_fingerprint == expected
+    assert add_content_fingerprint(first.path) == expected  # verified, unchanged
+    meta = json.loads(meta_path.read_text())
+    meta["content_fingerprint"] = "0" * 32
+    meta_path.write_text(json.dumps(meta))
+    with pytest.raises(DatasetError, match="do not match"):
+        add_content_fingerprint(first.path)

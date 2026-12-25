@@ -79,6 +79,17 @@ datasets detect duplicates earlier, while writing.
 **Immutability.** A finished dataset is never modified. Enriched data, such as offline alignments (#19),
 goes into a new dataset version.
 
+**Content fingerprint.** `dataset.json` carries `content_fingerprint`: the sum (modulo 2^256) of the
+SHA-256 digests of all stored record values (metadata and encoded image). It identifies the records, not
+their order, the shard layout or the location, so a moved or copied dataset keeps it, and a rebuild with
+any changed text or image gets another one, even if every other entry of `dataset.json` is equal. Each
+unit entry stores the digest of its records when it is committed, and the writer combines them at
+closing, so nothing is rehashed when a dataset is opened. Training records the fingerprints and refuses
+to resume on changed data ([training](training.md)). Datasets finished before fingerprints existed have
+none; training refuses them until `pero-training data fingerprint DATASET...` has read their records once
+and added it to `dataset.json` (the only change ever made to a finished dataset). On a dataset that has a
+fingerprint, the same command verifies it.
+
 **Legacy PERO data.** Legacy datasets are image-only LMDBs whose keys are the image names from a line
 list, plus that line list (`<image name> <transcription>`). Import them with
 `prepare lines --images-lmdb`. Line IDs are the image names without their extension, as for line lists
