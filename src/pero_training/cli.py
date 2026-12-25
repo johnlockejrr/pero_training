@@ -11,9 +11,15 @@ import json
 import logging
 import sys
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from pero_training import __version__
 from pero_training.config import ConfigError, dump_config, load_config
+
+if TYPE_CHECKING:
+    import numpy as np
+
+    from pero_training.data.lmdb import LineDataset
 
 
 def _config_check(args: argparse.Namespace) -> int:
@@ -190,12 +196,10 @@ def _data_augment_preview(args: argparse.Namespace) -> int:
     except (FileNotFoundError, ValueError) as error:
         sys.stderr.write(f"error: {error}\n")
         return 2
-    samples = np.arange(len(dataset))
-    if args.split:
-        wanted = [i for i, name in enumerate(dataset.splits) if name in args.split]
-        samples = samples[np.isin(dataset.index["split"], wanted)]
-    if len(samples) == 0:
-        sys.stderr.write("error: no lines to show\n")
+    try:
+        samples = _selected_samples(dataset, args.split)
+    except ValueError as error:
+        sys.stderr.write(f"error: {error}\n")
         return 2
     rng = np.random.default_rng(args.seed)
     chosen = np.sort(rng.choice(samples, size=min(args.lines, len(samples)), replace=False))
@@ -210,6 +214,98 @@ def _data_augment_preview(args: argparse.Namespace) -> int:
         json.dumps({"output": args.output, "lines": len(chosen), "shape": list(collage.shape)}) + "\n"
     )
     return 0
+
+
+def _selected_samples(dataset: LineDataset, splits: list[str]) -> np.ndarray:
+    """All samples of ``dataset``, or those of the named ``splits``. Unknown split names and an empty
+    selection are errors (ValueError)."""
+    import numpy as np
+
+    samples = np.arange(len(dataset))
+    if splits:
+        unknown = sorted(set(splits) - {name for name in dataset.splits if name is not None})
+        if unknown:
+            known = sorted(name for name in dataset.splits if name is not None)
+            raise ValueError(f"unknown split(s) {unknown}; the dataset has {known}")
+        wanted = [i for i, name in enumerate(dataset.splits) if name in splits]
+        samples = samples[np.isin(dataset.index["split"], wanted)]
+    if len(samples) == 0:
+        raise ValueError("no lines selected")
+    return samples
+
+
+def _evaluate_predictions(args: argparse.Namespace) -> int:
+    import cv2
+
+    from pero_training.augment.preview import load_font
+    from pero_training.data.lmdb import LineDataset
+    from pero_training.evaluation import EvaluationSettings, evaluate_predictions, summarize
+    from pero_training.evaluation.report import read_predictions, render_examples, worst_lines, write_results
+    from pero_training.text.normalization import NormalizationPolicy
+
+    config = load_config(args.config, args.override)
+    try:
+        if args.font and config.evaluation.examples:
+            load_font(12, args.font)  # fail before the evaluation, not after it
+        dataset = LineDataset(args.dataset)
+        predictions = read_predictions(args.predictions)
+        samples = _selected_samples(dataset, args.split)
+    except (OSError, ValueError) as error:
+        sys.stderr.write(f"error: {error}\n")
+        return 2
+    variants = ("diplomatic", "relaxed") if config.evaluation.relaxed else ("diplomatic",)
+    settings = EvaluationSettings(NormalizationPolicy(config.text.normalization), variants)
+    evaluation = evaluate_predictions(dataset, predictions, samples, settings)
+    summary = summarize(evaluation, settings)
+    summary.update({"dataset": str(Path(args.dataset).resolve()), "splits": args.split or None})
+    write_results(args.output, summary, evaluation, settings)
+    if config.evaluation.examples:
+        lines = worst_lines(evaluation, config.evaluation.examples)
+        collage = render_examples(dataset, lines, settings, config.preprocessing.line_height, args.font)
+        cv2.imwrite(str(Path(args.output) / "examples.png"), collage)
+    overall = summary["metrics"]["diplomatic"]["overall"]
+    brief = {k: summary[k] for k in ("evaluated", "missing_predictions", "unused_predictions", "fingerprint")}
+    sys.stdout.write(json.dumps({**brief, **{k: overall[k] for k in ("cer", "wer", "line_accuracy")}}) + "\n")
+    return 0
+
+
+def _evaluate_compare(args: argparse.Namespace) -> int:
+    from pero_training.evaluation.report import compare
+
+    try:
+        first, second = (
+            json.loads((Path(p) / "metrics.json").read_text(encoding="utf-8")) for p in args.runs
+        )
+        result = compare(first, second, args.variant)
+    except (OSError, ValueError) as error:
+        sys.stderr.write(f"error: {error}\n")
+        return 2
+    sys.stdout.write(json.dumps(result, indent=2) + "\n")
+    return 0 if result["comparable"] else 1
+
+
+def _add_evaluate_commands(commands: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
+    evaluate = commands.add_parser("evaluate", help="evaluate OCR results and compare evaluations")
+    evaluate_commands = evaluate.add_subparsers(dest="evaluate_command", required=True, metavar="COMMAND")
+    predictions = evaluate_commands.add_parser(
+        "predictions", help="score precomputed predictions (JSONL: line_id, text[, confidence])"
+    )
+    predictions.add_argument("dataset", help="LMDB dataset with the references")
+    predictions.add_argument("predictions", help="JSONL file of predictions")
+    predictions.add_argument("--output", required=True, help="directory for metrics.json, lines.jsonl, ...")
+    predictions.add_argument("--split", action="append", default=[], help="evaluate only these splits")
+    predictions.add_argument("-c", "--config", help="YAML config (text and evaluation sections)")
+    predictions.add_argument(
+        "-o", "--override", action="append", default=[], metavar="KEY=VALUE", help="override a config value"
+    )
+    predictions.add_argument("--font", help="TrueType font for examples.png")
+    predictions.set_defaults(handler=_evaluate_predictions)
+    comparison = evaluate_commands.add_parser(
+        "compare", help="compare two evaluation directories (exit code 1 if not on identical lines)"
+    )
+    comparison.add_argument("runs", nargs=2, help="two evaluation directories")
+    comparison.add_argument("--variant", default="diplomatic", choices=["diplomatic", "relaxed"])
+    comparison.set_defaults(handler=_evaluate_compare)
 
 
 def _add_data_commands(commands: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
@@ -350,6 +446,7 @@ def build_parser() -> argparse.ArgumentParser:
     _add_prepare_options(lines)
     lines.set_defaults(handler=_prepare)
     _add_data_commands(commands)
+    _add_evaluate_commands(commands)
     return parser
 
 
