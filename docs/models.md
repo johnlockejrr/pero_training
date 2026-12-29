@@ -54,9 +54,26 @@ cross-attention. Any encoder works natively; the PERO export needs `transformer`
 - **Reference model:** `configs/models/encoder_decoder_small.yaml`, stride 8, 4 + 4 layers of width 256, 10.0M
   parameters.
 
-**It does not yet read real handwriting when trained from scratch on a small set**, although it learns rendered
-text. The [cause is open](experiments/2026_12_25_encoder_decoder_from_scratch.md) and investigated in
-[#11](https://github.com/michal-hradis/pero_training/issues/11).
+### Auxiliary CTC loss
+
+**Use it when training from scratch, above all on little data:** `model.auxiliary_ctc: {weight: 0.3}` (off by default).
+Without it the model first learns to write plausible text that ignores the image, and on a small set it generalizes
+poorly even after that ([comparison](experiments/2026_12_29_auxiliary_ctc_loss.md)).
+
+- A CTC head on the encoder (a 1D convolution of width `model.output_kernel`) adds `weight` times the
+  [CTC loss](#ctc-loss-and-decoding) to the decoder's loss.
+- A line with too few visual tokens for its text gets no CTC term but keeps its decoder term.
+- The head is used only in training. Decoding and the PERO export ignore it.
+
+### Encoder from a CTC model
+
+`pero-training train --init-encoder CTC_CHECKPOINT` copies the backbone and the encoder of a trained CTC model into a
+new encoder–decoder.
+
+- `model.backbone`, `model.encoder` and `preprocessing` must be equal, dropout aside. Otherwise the error names every
+  difference.
+- The auxiliary head is copied too if characters and `output_kernel` are the same. The decoder starts from random weights.
+- The universal PERO model has a recurrent encoder, so a model built on it cannot be exported to PERO.
 
 ## Checkpoints
 

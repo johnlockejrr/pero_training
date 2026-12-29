@@ -4,9 +4,10 @@ One dated report per experiment. Guides link here for evidence; they do not repe
 
 | Report | Outcome |
 |---|---|
+| [2026-12-29 Auxiliary CTC loss](2026_12_29_auxiliary_ctc_loss.md) | Brno validation CER 40.4% → 10.6%, B-MOD 2.11% → 1.17%: the encoder–decoder learns to read from the start. |
 | [2026-12-29 PAGE glyph alignment on B-MOD](2026_12_29_page_glyph_alignment_on_bmod.md) | 515,400 lines prepared, none skipped; 15,897 of 15,898 injected glyph alignments recovered. |
 | [2026-12-25 CTC alignment accuracy](2026_12_25_ctc_alignment_accuracy.md) | Boundaries within 4 px for 95% of synthetic units; 4,398 of 4,415 Brno lines aligned. |
-| [2026-12-25 Encoder–decoder from scratch](2026_12_25_encoder_decoder_from_scratch.md) | 1.5% CER on rendered strings, but about 89% on Brno handwriting. Cause open. |
+| [2026-12-25 Encoder–decoder from scratch](2026_12_25_encoder_decoder_from_scratch.md) | 1.5% CER on rendered strings, but about 89% on Brno handwriting. |
 | [2026-12-25 PERO export parity](2026_12_25_pero_export_parity.md) | The export runs in unmodified PERO OCR with the same CER as our engine-layout evaluation (3.80%). |
 | [2026-12-25 Line cropper comparison](2026_12_25_line_cropper_comparison.md) | Our crops match PERO's with `INTERP = 2`; PERO's default `INTERP = 0` breaks some lines. |
 | [2026-12-25 Fine-tuning the universal CTC model](2026_12_25_finetune_universal_ctc_on_brno.md) | Brno validation CER 4.34% → 3.76% in 1,500 steps. |
