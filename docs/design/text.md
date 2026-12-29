@@ -12,9 +12,8 @@ Supported policies:
 | `nfc` (default) | Unicode NFC. The vocabularies of existing PERO models are NFC-consistent. |
 | `identity` | No change. For data whose exact code points matter. |
 
-NFD, NFKC and NFKD are not implemented. NFKC in particular changes
-symbols PERO models output (ſ → s, ϲ → ς, Ϲ → Σ, ϵ → ε, ˛ → space + combining ogonek). No policy lowercases, strips
-diacritics or changes whitespace.
+NFD, NFKC and NFKD are not implemented. NFKC in particular changes symbols PERO models output (ſ → s, ϲ → ς,
+Ϲ → Σ, ϵ → ε, ˛ → space + combining ogonek). No policy lowercases, strips diacritics or changes whitespace.
 
 ## Offset mapping
 

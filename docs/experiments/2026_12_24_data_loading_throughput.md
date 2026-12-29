@@ -47,13 +47,14 @@ Memory while loading (one run, warm cache). The PyTorch import alone takes about
 | READ | 4 | 277 / 292 MB | 419 / 338 MB |
 | READ | 8 | 278 / 293 MB | 230 / 180 MB |
 
-Synthetic 10M-line index: 1.5–1.65 s to the first batch IDs, about 1.1M sample IDs/s, 1.0 s to skip 10,000
+Synthetic 10M-line index: 1.5–1.65 s to the first batch IDs, about 19,000 batch IDs/s (1.1M sample IDs/s), 1.0 s to skip 10,000
 batches on resume, and about 380 MB RSS on top of PyTorch (260 MB anonymous, the rest mapped index columns).
 
 ## Conclusion
 
 - Throughput scales with workers up to the 6 physical cores. A cold SATA SSD costs about 60% of throughput
   without workers, 30% with 4 and 15–20% with 8.
+- Without workers, the main process allocates about 95 MB while loading, the same for IAM and READ.
 - Worker memory (170–420 MB PSS) does not grow with dataset size. PSS is the figure to read: RSS and
   anonymous memory count pages shared with the main process, and USS counts reclaimable shard pages.
 - READ loads more slowly than IAM because its lines are wider (95th percentile 1,105 against 875 px).

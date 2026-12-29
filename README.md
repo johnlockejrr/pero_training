@@ -21,20 +21,22 @@ uv sync                # PyTorch from PyPI (CUDA build on Linux)
 uv sync --extra cpu    # or: CPU-only PyTorch
 ```
 
+Run commands with `uv run --no-sync`: plain `uv run` syncs again without the extra and replaces the CPU build.
+
 ## Usage
 
 ```bash
 # 1. Crop lines from PAGE XML pages into a dataset, and check it.
-uv run pero-training prepare page-xml pages/ --images images/ --output datasets/mine --split train=0.8,val=0.1,test=0.1
-uv run pero-training data stats datasets/mine --validate
+uv run --no-sync pero-training prepare page-xml pages/ --images images/ --output datasets/mine --split train=0.8,val=0.1,test=0.1
+uv run --no-sync pero-training data stats datasets/mine --validate
 
 # 2. Train (my.yaml: see docs/training.md) and evaluate.
-uv run pero-training data vocabulary datasets/mine --split train --output vocab.json
-uv run pero-training train -c my.yaml --output runs/first
-uv run pero-training evaluate model runs/first/checkpoints/best.pt datasets/mine --split test --output eval/
+uv run --no-sync pero-training data vocabulary datasets/mine --split train --output vocab.json
+uv run --no-sync pero-training train -c my.yaml --output runs/first
+uv run --no-sync pero-training evaluate model runs/first/checkpoints/best.pt datasets/mine --split test --output eval/
 
 # 3. Export for PERO OCR (needs a Python with torch < 2.16, see docs/export.md).
-uv run pero-training model export runs/first/checkpoints/best.pt --format pero-ocr --output models/first \
+uv run --no-sync pero-training model export runs/first/checkpoints/best.pt --format pero-ocr --output models/first \
     --python /path/to/pero-env/bin/python
 ```
 

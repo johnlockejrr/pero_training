@@ -68,6 +68,7 @@ Some tests are skipped unless you provide:
 - **Guides describe what exists now**, briefly: no plans, no history, no measurements beyond the one figure a user
   needs. Plans go to issues, measurements to [experiments](experiments/README.md), old notes to
   [history](history/README.md).
-- **Say it once** and link to it. New config keys are documented in the field descriptions of `config.py`.
+- **Say it once** and link to it. A new config key gets a field description in `config.py` and a
+  line in `configs/base.yaml`.
 - **Every document is linked** from [the index](README.md) or its directory's `README.md`. `tests/test_docs.py`
   checks links, heading anchors and the names of dated files.

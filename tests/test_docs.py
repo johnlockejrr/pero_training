@@ -4,6 +4,7 @@ can be reached from AGENTS.md."""
 from __future__ import annotations
 
 import re
+from collections import Counter
 from datetime import date
 from pathlib import Path
 
@@ -11,20 +12,36 @@ import pytest
 
 ROOT = Path(__file__).resolve().parent.parent
 DOCUMENTS = sorted([*ROOT.glob("*.md"), *(ROOT / "docs").rglob("*.md")])
+LINKED = [*DOCUMENTS, *(ROOT / ".github").rglob("*.md")]
 DATED = re.compile(r"(\d{4})_(\d{2})_(\d{2})_[a-z0-9_]+")
 NOT_DATED = {"README.md", "TEMPLATE.md"}
 
 
-def _prose(path: Path) -> str:
-    """The text of a document without code blocks and code spans."""
-    text = re.sub(r"^```.*?^```", "", path.read_text(encoding="utf-8"), flags=re.MULTILINE | re.DOTALL)
-    return re.sub(r"`[^`\n]*`", "", text)
+def _without_code_blocks(text: str) -> str:
+    """The text without fenced blocks and without indented blocks (outside lists)."""
+    text = re.sub(r"^( *)(```|~~~).*?^ *\2", "", text, flags=re.MULTILINE | re.DOTALL)
+    lines, in_list, after_blank, in_code = [], False, True, False
+    for line in text.splitlines():
+        if line.strip():
+            indented = line.startswith(("    ", "\t"))
+            in_code = indented and not in_list and (after_blank or in_code)
+            if re.match(r" *([-*+]|\d+[.)]) ", line):
+                in_list = in_list or not in_code
+            elif not line.startswith(" "):
+                in_list = in_list and not after_blank
+        after_blank = not line.strip()
+        lines.append("" if in_code else line)
+    return "\n".join(lines)
 
 
 def _links(path: Path) -> list[tuple[Path, str]]:
-    """The relative links of a document as (target path, anchor)."""
+    """The relative links of a document (inline and reference definitions) as (target path, anchor)."""
+    text = re.sub(r"`[^`\n]*`", "", _without_code_blocks(path.read_text(encoding="utf-8")))
+    targets = re.findall(r"\]\(\s*<?([^)\s>]+)", text) + re.findall(
+        r"^ {0,3}\[[^\]]+\]:\s*<?([^\s>]+)", text, re.M
+    )
     links = []
-    for target in re.findall(r"\]\(([^)\s]+)\)", _prose(path)):
+    for target in targets:
         if not re.match(r"[a-z]+:", target):
             name, _, anchor = target.partition("#")
             links.append(((path.parent / name).resolve() if name else path, anchor))
@@ -32,13 +49,17 @@ def _links(path: Path) -> list[tuple[Path, str]]:
 
 
 def _anchors(path: Path) -> set[str]:
-    """GitHub's anchors of the headings of a document."""
-    text = re.sub(r"^```.*?^```", "", path.read_text(encoding="utf-8"), flags=re.MULTILINE | re.DOTALL)
-    headings = re.findall(r"^#+ (.+)$", text, flags=re.MULTILINE)
-    return {re.sub(r"[^\w\- ]", "", h.strip().lower()).replace(" ", "-") for h in headings}
+    """GitHub's anchors of the headings of a document; repeated headings get -1, -2, ..."""
+    anchors: set[str] = set()
+    counts: Counter[str] = Counter()
+    for heading in re.findall(r"^#+ (.+)$", _without_code_blocks(path.read_text(encoding="utf-8")), re.M):
+        slug = re.sub(r"[^\w\- ]", "", heading.strip().lower()).replace(" ", "-")
+        anchors.add(f"{slug}-{counts[slug]}" if counts[slug] else slug)
+        counts[slug] += 1
+    return anchors
 
 
-@pytest.mark.parametrize("path", DOCUMENTS, ids=lambda p: str(p.relative_to(ROOT)))
+@pytest.mark.parametrize("path", LINKED, ids=lambda p: str(p.relative_to(ROOT)))
 def test_links_resolve(path: Path) -> None:
     for target, anchor in _links(path):
         assert target.exists(), f"{target} does not exist"
@@ -51,7 +72,7 @@ def test_dated_files_are_named_and_indexed(directory: str) -> None:
     root = ROOT / "docs" / directory
     indexed = {target for target, _ in _links(root / "README.md")}
     for path in root.iterdir():
-        if path.name in NOT_DATED:
+        if path.name in NOT_DATED or path.name.startswith("."):
             continue
         match = DATED.fullmatch(path.stem)
         assert match, f"{path.name}: expected YYYY_MM_DD_goal"

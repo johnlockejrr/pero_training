@@ -64,8 +64,8 @@ page repeat the nearest pixel. Each record stores the transform, so positions ma
 For the differences from PERO's own cropper, see [export](export.md#page-cropping-in-pero-ocr).
 
 **Margins** give geometric [augmentation](augmentation.md#geometry) real image content beyond the line. The
-centre of the stored image, the *plain* crop, shows the same page positions as a crop without margins (JPEG noise
-differs slightly), and all crop coordinates refer to it. Start with `margin_vertical=0.25` and
+centre of the stored image, the *plain* crop, shows the same page positions as a crop without margins, up to
+[JPEG noise](experiments/2026_12_24_crop_margins.md), and all crop coordinates refer to it. Start with `margin_vertical=0.25` and
 `margin_horizontal=0.125`, about 55% more pixels. Keep the horizontal margin small: another line may follow.
 
 ## Word and glyph geometry

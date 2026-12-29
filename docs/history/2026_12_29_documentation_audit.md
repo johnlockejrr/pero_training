@@ -11,7 +11,7 @@ from.
 | Finding | Action |
 |---|---|
 | No entry point for agents. The only instructions were in `docs/CONTRIBUTING.md`, which described no workflow. | Added `AGENTS.md`, the workflow in `docs/CONTRIBUTING.md` and a pull request template. |
-| Measurements were spread over six guides, mostly without dates, and some existed only in pull requests. | Moved to ten dated reports in `docs/experiments/`. |
+| Measurements were spread over six guides, mostly without dates, and some existed only in pull requests. | Moved to eleven dated reports in `docs/experiments/`. |
 | Guides mixed usage with implementation details, test descriptions and arguments for past choices. | Rewrote the nine guides, from about 15,400 to about 6,100 words. |
 | The index repeated a summary of every document. | Replaced by a short grouped index. |
 | Nothing checked links or names. | Added `tests/test_docs.py`. |
@@ -27,7 +27,7 @@ Stale or wrong statements that were corrected:
 
 ## What the backfilled reports lack
 
-The ten reports were written afterwards from the guides and pull requests. Exact commands, configs and seeds were
+The eleven reports were written afterwards from the guides and pull requests. Exact commands, configs and seeds were
 mostly not recorded, so the training runs cannot be repeated exactly. No numbers were measured again.
 
 ## Not changed

@@ -113,7 +113,7 @@ the unmodified engine. These tests need a separate environment:
 uv venv --python 3.12 /path/to/pero-env
 VIRTUAL_ENV=/path/to/pero-env uv pip install "pero-ocr==0.8.0" "torch==2.13.*" torchvision \
     --index-strategy unsafe-best-match --extra-index-url https://download.pytorch.org/whl/cpu
-PERO_OCR_PYTHON=/path/to/pero-env/bin/python uv run pytest tests/test_export.py tests/test_alignment.py
+PERO_OCR_PYTHON=/path/to/pero-env/bin/python uv run --no-sync pytest tests/test_export.py tests/test_alignment.py
 ```
 
 CI runs them on the CPU in the `pero-ocr` job. With CUDA in both environments they also run on the GPU. Compare

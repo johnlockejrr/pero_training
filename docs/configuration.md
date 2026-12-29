@@ -1,8 +1,8 @@
 # Configuration
 
-Runs are configured with YAML files validated against typed models (`pero_training.config.Config`). The field
-descriptions there document every key; `configs/base.yaml` lists the keys with their defaults, and
-`configs/models/` holds reference models.
+Runs are configured with YAML files validated against typed models (`pero_training.config.Config`).
+`configs/base.yaml` is the default config with comments; field descriptions in `config.py` cover the keys whose
+meaning is not clear from the name. `configs/models/` holds reference models.
 
 - **Unknown keys are errors** that name the file and the dotted key.
 - **Overrides:** `-o dotted.key=value`, with the value parsed as YAML (`-o run.output_dir=null`).

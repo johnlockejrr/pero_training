@@ -42,8 +42,8 @@ BGR to its networks). The channel order and value range of *network input* are p
 - `LineRecord.text` is the original transcription, unchanged: no normalization, stripping or case change.
 - Text offsets are Python `str` indices: Unicode **code point** offsets into this raw text, half-open
   `[start, end)`.
-- [Normalization and tokenization](text.md) happen later and keep a mapping back to raw offsets. Substrings for cropped windows are selected on raw text and tokenized afterwards, never by slicing
-  token IDs.
+- [Normalization and tokenization](text.md) happen later and keep a mapping back to raw offsets. Substrings
+  for cropped windows are selected on raw text and tokenized afterwards, never by slicing token IDs.
 - Supported reading order: left to right within a line. Right-to-left and mixed-direction lines are stored
   losslessly but alignment and window cropping do not support them yet.
 
@@ -82,9 +82,9 @@ An `Alignment` maps ranges of the raw text to horizontal extents in the crop fra
 - `provenance`: model identifier and aligner version.
 
 Window cropping uses only spans that lie completely inside a window (`Alignment.spans_within`);
-`Alignment.text_within` gives the raw-text range they show, or None if uncovered text may be visible
-in the interval (uncovered whitespace is accepted when the raw text is passed). CTC
-alignments are [computed offline](../alignment.md). Lines without a usable alignment remain valid for full-line training.
+`Alignment.text_within` gives the raw-text range they show, or None if uncovered text may be visible in the
+interval (uncovered whitespace is accepted when the raw text is passed). CTC alignments are
+[computed offline](../alignment.md). Lines without a usable alignment remain valid for full-line training.
 
 ## Samples: slices, context and padding
 

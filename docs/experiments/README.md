@@ -13,6 +13,7 @@ One dated report per experiment. Guides link here for evidence; they do not repe
 | [2026-12-25 Training throughput](2026_12_25_training_throughput.md) | 720 lines/s on an RTX 4090 at batch 128; small batches are CPU-bound. |
 | [2026-12-24 Legacy CTC import](2026_12_24_legacy_ctc_import_parity.md) | Imported PERO weights give identical logits. |
 | [2026-12-24 Augmentation cost](2026_12_24_augmentation_cost.md) | 1,300–1,400 lines/s per CPU core; 4.4 ms per batch on the GPU. |
+| [2026-12-24 Crop margins](2026_12_24_crop_margins.md) | Margins leave the plain crop unchanged up to JPEG noise and add 29% to the size of Brno_HWR. |
 | [2026-12-24 Data loading throughput](2026_12_24_data_loading_throughput.md) | 4,600–6,750 lines/s with 8 workers; the 10M-line index starts in 1.6 s. |
 
 ## Adding a report
