@@ -4,8 +4,8 @@
 
 LISTS holds the official line lists ({train,valid,test}.{easy,medium,hard}); OUTPUT gets train/, valid/ and
 difficulty.tsv. Adds the missing line IDs, reorders the polygon corners (stored as TL, BL, TR, BR) and keeps
-only listed lines. Also checks that no source page is in several splits: photos sharing at least three lines
-of 35 or more characters are taken as photos of the same page.
+only listed lines. Reports listed lines missing from the PAGE XML, and texts of at least 35 characters that
+are listed for both training and validation (the authors split the data by source page).
 """
 
 import argparse
@@ -34,19 +34,17 @@ def read_lists(lists: Path) -> tuple[dict[str, set[str]], dict[str, list[tuple[s
     return splits, texts
 
 
-def convert(job: tuple[Path, str, list[tuple[str, str]], Path]) -> tuple[str, list[str], list[str]]:
-    """Writes one page; returns the photo, its rows of difficulty.tsv and its long texts."""
+def convert(job: tuple[Path, str, list[tuple[str, str]], Path]) -> list[str]:
+    """Writes one page; returns its rows of difficulty.tsv."""
     source, split, listed, output = job
     photo = source.name.split(".")[0]
     wanted = defaultdict(list)
     for text, difficulty in listed:
         wanted[text].append(difficulty)
-    lines, rows, long_texts = [], [], []
+    lines, rows = [], []
     for index, line in enumerate(ET.parse(source).getroot().iter("TextLine")):
         text = line.findtext("TextEquiv/Unicode") or ""
-        if len(text) >= 35:
-            long_texts.append(text.strip())
-        if split == "test" or not wanted[text.strip()]:
+        if not wanted[text.strip()]:
             continue
         rows.append(f"{photo}/l{index:04d}\t{split}\t{wanted[text.strip()].pop(0)}\n")
         top_left, bottom_left, top_right, bottom_right = line.find("Coords").get("points").split()
@@ -57,36 +55,9 @@ def convert(job: tuple[Path, str, list[tuple[str, str]], Path]) -> tuple[str, li
             f"<Baseline points={baseline}/>"
             f"<TextEquiv><Unicode>{escape(text)}</Unicode></TextEquiv></TextLine>"
         )
-    if split != "test":
-        page = PAGE.format(photo) + "\n".join(lines) + "</TextRegion></Page></PcGts>\n"
-        (output / split / f"{photo}.xml").write_text(page, encoding="utf-8")
-    return photo, rows, long_texts
-
-
-def pages_in_several_splits(long_texts: dict[str, list[str]], splits: dict[str, set[str]]) -> tuple[int, int]:
-    """(number of source pages, number of them with photos in more than one split)."""
-    photos_of = defaultdict(set)
-    for photo, texts in long_texts.items():
-        for text in texts:
-            photos_of[text].add(photo)
-    shared = Counter()
-    for photos in photos_of.values():
-        first, *others = sorted(photos)
-        shared.update((first, other) for other in others)
-    parent = {photo: photo for photo in long_texts}
-
-    def root(photo: str) -> str:
-        while parent[photo] != photo:
-            photo = parent[photo]
-        return photo
-
-    for (a, b), count in shared.items():
-        if count >= 3:
-            parent[root(a)] = root(b)
-    pages = defaultdict(set)
-    for photo in long_texts:
-        pages[root(photo)] |= splits[photo]
-    return len(pages), sum(len(found) > 1 for found in pages.values())
+    page = PAGE.format(photo) + "\n".join(lines) + "</TextRegion></Page></PcGts>\n"
+    (output / split / f"{photo}.xml").write_text(page, encoding="utf-8")
+    return rows
 
 
 def main() -> None:
@@ -100,19 +71,22 @@ def main() -> None:
     assert all(len(found) == 1 for found in splits.values()), "a photo is in several splits"
     for split in ("train", "valid"):
         (args.output / split).mkdir(parents=True, exist_ok=True)
-    jobs = [
-        (path, next(iter(splits[photo])), texts[photo], args.output)
-        for photo in sorted(splits)
-        if (path := args.page_xml / f"{photo}.jpg_rec.xml").exists()
-    ]
-    counts, long_texts = Counter(), {}
+    jobs, listed, long_texts = [], Counter(), {"train": set(), "valid": set()}
+    for photo in sorted(splits):
+        split = next(iter(splits[photo]))
+        if split == "test":
+            continue
+        jobs.append((args.page_xml / f"{photo}.jpg_rec.xml", split, texts[photo], args.output))
+        listed.update((split, difficulty) for _, difficulty in texts[photo])
+        long_texts[split].update(text for text, _ in texts[photo] if len(text) >= 35)
+    kept = Counter()
     with Pool(8) as pool, (args.output / "difficulty.tsv").open("w", encoding="utf-8") as table:
-        for photo, rows, long in pool.imap(convert, jobs, 64):
+        for rows in pool.imap(convert, jobs, 64):
             table.writelines(rows)
-            counts.update(row.rstrip("\n").split("\t", 1)[1].replace("\t", " ") for row in rows)
-            long_texts[photo] = long
-    print("lines", dict(sorted(counts.items())))
-    print("source pages, and those in several splits:", *pages_in_several_splits(long_texts, splits))
+            kept.update(tuple(row.rstrip("\n").split("\t")[1:]) for row in rows)
+    for key, count in listed.items():
+        print(*key, f"{count} listed, {kept[key]} written, {count - kept[key]} missing from the PAGE XML")
+    print("long texts in both splits:", long_texts["train"] & long_texts["valid"])
 
 
 if __name__ == "__main__":

@@ -11,8 +11,10 @@ the amount of data.
 ## Setup
 
 **Data.** B-MOD (Brno Mobile OCR): phone photos of printed pages, mostly English scientific papers, many of them
-blurred or badly lit. Every line is labelled easy, medium or hard. The split is the official one (Zenodo
-record 15310982); the official test set was not used.
+blurred or badly lit. The split is the official one (Zenodo record 15310982); the official test set was not used.
+Every line is labelled easy, medium or hard by the errors of the authors' own network, which was trained on the
+whole dataset: easy lines are those it read without error, hard ones those with a CER of 20% or more
+([paper](https://arxiv.org/abs/1907.01307), Sec. III.F). Low CER on easy lines is therefore partly by construction.
 
 | | Training | Validation |
 |---|---|---|
@@ -21,9 +23,13 @@ record 15310982); the official test set was not used.
 | Easy / medium / hard lines | 282,492 / 90,267 / 15,259 | 37,258 / 11,379 / 1,705 |
 | Mean line | 57 characters, 1,099 × 48 px | 57 characters, 1,102 × 48 px |
 
-- No photo is in two splits, and none of the 5,923 source pages (photos grouped by shared text) is either.
-- Left out: 752 photos on no official list, and listed lines missing from the PAGE XML (15,726 training, 1,749
-  validation).
+- **No overlap:** the authors split the data by source page (Sec. III.F). No photo is in two splits, and only one text of
+  at least 35 characters is in both training and validation: the header of a conference proceedings.
+- **Missing lines:** the copy of the PAGE XML used here has 495,489 lines, the official lists 515,400. So 15,726 listed
+  training lines (3.9%) and 1,749 validation lines (3.4%) are left out: 3.5% of the easy training lines, 5.2% of the
+  medium and 3.2% of the hard ones. 752 of the 19,725 photos have no lines in the XML and are on no list.
+  The [glyph alignment experiment](2026_12_29_page_glyph_alignment_on_bmod.md) used another version
+  (`page_xml_fixed`) with all 515,400 lines.
 - Default crop with margins of 0.25 (vertical) and 0.125 (horizontal). No line was skipped.
 
 **Models**
@@ -45,7 +51,7 @@ initialize the fine-tuned model. All models use its vocabulary of 511 characters
 per model while sharing the GPU.
 
 ```bash
-python prepare_bmod.py lists page_xml bmod-xml                        # line IDs, official split, page check
+python prepare_bmod.py lists page_xml bmod-xml                        # line IDs, official split, checks
 pero-training prepare page-xml bmod-xml/train --split train=1.0 ...   # likewise valid
 pero-training train -c ctc.yaml --output runs/ctc
 pero-training train -c ctc.yaml -o training.optimizer.lr=0.0001 --init universal.pt --output runs/ctc_finetune
