@@ -1,8 +1,4 @@
-"""Command-line interface: ``pero-training <command>``.
-
-Commands are added here as the features behind them are implemented (data preparation, training,
-evaluation, export); see the roadmap issue #1.
-"""
+"""Command-line interface: ``pero-training <command>``."""
 
 from __future__ import annotations
 

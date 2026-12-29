@@ -1,46 +1,30 @@
 # Configuration
 
-Runs are configured with YAML files validated against typed models (`pero_training.config.Config`,
-built with pydantic).
+Runs are configured with YAML files validated against typed models (`pero_training.config.Config`). The field
+descriptions there document every key; `configs/base.yaml` lists the keys with their defaults, and
+`configs/models/` holds reference models.
 
-- **Unknown keys are errors.** Error messages name the file and the dotted key, e.g.
-  `preprocessing.line_hieght: unknown key (check spelling and section)`.
-- **Defaults** are defined in code. `configs/base.yaml` lists every key of the current format with its
-  default; the values of `augmentation.geometry` and `augmentation.pixel` are commented out there, so
-  that an augmentation preset can fill them.
-- **Overrides** use `dotted.key=value`; the value is parsed as YAML
-  (`-o preprocessing.line_height=64`, `-o run.output_dir=null`).
-- **Resolved config**: `pero-training config check FILE` prints the config with all defaults filled in and
-  overrides applied. Runs and exported bundles store this resolved form, never the partial input file, so
-  that later changes of defaults cannot change the meaning of a stored run.
-
-## Versioning
-
-`format_version` identifies the config file format (currently `1`). It is bumped when a change makes
-existing files invalid or changes the meaning of a key; adding an optional key with a default that keeps
-old behaviour does not bump it. Files with an unsupported version are rejected with an error.
-
-Artifacts (datasets, checkpoints, inference bundles) carry their own format versions, defined with those
-artifacts.
-
-## Sections
+- **Unknown keys are errors** that name the file and the dotted key.
+- **Overrides:** `-o dotted.key=value`, with the value parsed as YAML (`-o run.output_dir=null`).
+- **Resolved config:** `pero-training config check FILE` prints the config with all defaults and overrides
+  applied. Runs, checkpoints and bundles store this form, so later changes of defaults do not change them.
 
 | Section | Purpose |
 |---|---|
-| `run` | Run name, global seed, output directory. |
-| `preprocessing` | Conversion of stored line crops to model input. It is part of the model: training, evaluation and exported inference must use the same values. |
-| `text` | Normalization policy (`nfc`, `identity`) and handling of symbols outside the vocabulary (`error`, `replace` with `unknown_symbol`); see [text](design/text.md). |
-| `crop` | Line cropping from page images during data preparation; see [data preparation](data-preparation.md). |
-| `augmentation` | Training-time augmentation (`preset`, `geometry`, `pixel`); see [augmentation](augmentation.md). |
-| `evaluation` | OCR evaluation (`relaxed` scores, number of `examples`); see [evaluation](evaluation.md). |
-| `model` | Recognition model (`type`, `backbone`, `encoder`, `output_kernel` for CTC, `decoder` for encoder–decoders); see [models](models.md). Reference configurations are in `configs/models/`. |
-| `data` | Training data: the dataset mixture (`datasets` with name, path, weight and splits), batch limits, validation subset and loading; see [training](training.md). |
-| `training` | The training loop: steps, accumulation, optimizer, schedule, clipping, precision, devices, vocabulary, log/eval/checkpoint intervals, ClearML; see [training](training.md). |
+| `run` | name, global seed, output directory |
+| `preprocessing` | conversion of stored crops to model input (below) |
+| `text` | normalization and symbols outside the vocabulary: [text](design/text.md) |
+| `crop` | line cropping from page images: [data preparation](data-preparation.md#line-crops) |
+| `augmentation` | training-time [augmentation](augmentation.md) |
+| `evaluation` | relaxed scores and number of examples: [evaluation](evaluation.md) |
+| `model` | model family, backbone, encoder, decoder: [models](models.md) |
+| `data` | dataset mixture, batch limits, validation subset, loading: [training](training.md#dataset-mixtures) |
+| `training` | steps, optimizer, schedule, precision, devices, intervals, ClearML: [training](training.md) |
 
-Further sections (export) are added with the features that use them.
+**Preprocessing belongs to the model:** training, evaluation and export must use the same values.
+`line_height` is the height of model input in pixels (PERO models use 48). `channel_order` is the order fed to
+the network (`bgr` as in PERO, or `rgb`); stored crops are always BGR.
 
-## Preprocessing contract
-
-`preprocessing.line_height` is the height of model input lines in pixels (PERO models use 48).
-`preprocessing.channel_order` is the channel order of network input (`bgr`, as PERO feeds its networks, or
-`rgb`). Stored crops are always BGR (see [data contracts](design/contracts.md)).
+**Versioning.** `format_version` (now `1`) is bumped when a change makes existing files invalid or changes the
+meaning of a key, not when an optional key is added. Other versions are refused. Datasets, checkpoints and
+bundles carry their own versions.

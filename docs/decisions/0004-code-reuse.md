@@ -1,6 +1,6 @@
 # 0004 Code reuse and provenance
 
-**Status:** accepted (2026-12).
+**Status:** accepted (2026-12-24).
 
 | Source | Terms | Use |
 |---|---|---|
@@ -10,5 +10,3 @@
 
 The released package must not depend on private repositories. When code is copied or ported, add a row
 here or name the source in the module docstring.
-
-The license of this repository is not selected yet (BSD-3-Clause is likely).

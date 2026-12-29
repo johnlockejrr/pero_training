@@ -1,6 +1,6 @@
 # 0002 Lightning Fabric orchestration
 
-**Status:** accepted (2026-12). Implemented by #8.
+**Status:** accepted (2026-12-24). Implemented by #8.
 
 ## Decision
 

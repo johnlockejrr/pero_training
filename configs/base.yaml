@@ -66,7 +66,7 @@ model:                 # see docs/models.md; the defaults are PERO's VGG_LSTM_B6
     batch_norm: true
     dropout: 0.1
   encoder:
-    type: multiscale_rnn # multiscale_rnn | none
+    type: multiscale_rnn # multiscale_rnn | none | transformer (has its own keys, see docs/models.md)
     cell: lstm         # lstm | gru
     hidden: 256        # per direction
     layers: 2          # per scale

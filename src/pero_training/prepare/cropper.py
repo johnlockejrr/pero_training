@@ -5,7 +5,7 @@ Two ways to choose the vertical extent of a crop (``crop.mode``):
 * ``line_height`` (default): the crop spans ``vertical_scale`` × the annotated height above and below the
   baseline; the baseline row follows the ratio of the two heights. This is the geometry of PERO OCR's
   line cropper (48 px, scale 1.15 for its current models), so existing PERO models can read the crops;
-  pixel-exact parity with PERO's own cropper is verified separately (#9).
+  the differences from PERO's own cropper are described in docs/export.md.
 * ``ascender``: the baseline is at a fixed row (``baseline_position`` of the height) and the scale is set
   by the height above the baseline, padded by ``top_padding``; robust to unreliable descender heights.
 

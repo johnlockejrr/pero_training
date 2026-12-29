@@ -12,7 +12,7 @@ Supported policies:
 | `nfc` (default) | Unicode NFC. The vocabularies of existing PERO models are NFC-consistent. |
 | `identity` | No change. For data whose exact code points matter. |
 
-NFD, NFKC and NFKD are not implemented; add them when a concrete need appears. NFKC in particular changes
+NFD, NFKC and NFKD are not implemented. NFKC in particular changes
 symbols PERO models output (ſ → s, ϲ → ς, Ϲ → Σ, ϵ → ε, ˛ → space + combining ogonek). No policy lowercases, strips
 diacritics or changes whitespace.
 
@@ -27,7 +27,7 @@ raw text that normalize independently. Each raw group corresponds to one normali
   A span inside a group (e.g. only the combining acute of `é`) has no exact counterpart; it maps to the
   whole group rather than being split by guessing.
 - `is_raw_boundary(offset)` tells whether raw text may be cut at `offset` without changing its
-  normalization. Window text selection (#10) cuts only at such boundaries.
+  normalization.
 
 A group is a base character with its combining marks, extended when normalization composes across
 characters (Hangul jamo, some Indic vowel signs).
@@ -72,11 +72,9 @@ Special tokens follow PERO's layout (`TokenLayout`), so exported models need no 
 Tokenizers are stored as JSON (`to_dict`/`from_dict`, with `format_version`) in checkpoints and inference
 bundles.
 
-Subword tokenizers are not implemented yet; they will be added behind the same encode/decode and offset
-contract when an autoregressive model needs them.
+Subword tokenizers are not implemented.
 
 ## Reading order and direction
 
-Text is in logical (storage) order. Positions are supported for left-to-right lines only. Right-to-left
-and mixed-direction lines are stored and tokenized losslessly, but alignment, window cropping and
-grounding do not support them yet.
+Text is in logical (storage) order. Right-to-left and mixed-direction lines are stored and tokenized
+losslessly, but positions ([alignment](../alignment.md)) are supported for left-to-right lines only.

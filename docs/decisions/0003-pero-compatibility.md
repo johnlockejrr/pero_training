@@ -1,6 +1,6 @@
 # 0003 PERO OCR compatibility target
 
-**Status:** accepted (2026-12). CTC export implemented by #9, Transformer (encoder–decoder) export by
+**Status:** accepted (2026-12-24). CTC export implemented by #9, Transformer (encoder–decoder) export by
 #11 ([export](../export.md)).
 
 ## Decision
