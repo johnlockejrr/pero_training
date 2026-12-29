@@ -76,7 +76,8 @@ lines is an error. Checkpoints are written atomically and are ordinary [model ch
 | `validation/step_XXXXXXXX/` | `metrics.json`, `lines.jsonl`, `examples.png` |
 
 Every `log_every` steps the log gets loss, learning rate, gradient norm, feasible, excluded and skipped counts,
-throughput, data wait and GPU memory. For **ClearML**, install `pero-training[clearml]` and set
+throughput, data wait and GPU memory. With an [auxiliary CTC loss](models.md#auxiliary-ctc-loss) it also gets the parts
+`loss_decoder` and `loss_ctc` (unweighted) and `ctc_infeasible`, the lines without a CTC term. For **ClearML**, install `pero-training[clearml]` and set
 `training.clearml.enabled: true`; `offline: true` needs no server.
 
 ## Resume and fine-tuning
@@ -95,6 +96,9 @@ for time-limited jobs. Only these overrides are allowed:
 
 **`--init CHECKPOINT`** starts a new run from the weights, tokenizer and `model`, `text` and `preprocessing` sections of
 a checkpoint, with a fresh optimizer, schedule and data stream.
+
+**`--init-encoder CTC_CHECKPOINT`** starts a new encoder–decoder with the
+[encoder of a CTC model](models.md#encoder-from-a-ctc-model). Config and vocabulary are those of the new run.
 
 ## Distributed training
 

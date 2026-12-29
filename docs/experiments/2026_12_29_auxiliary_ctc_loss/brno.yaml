@@ -1,0 +1,47 @@
+format_version: 1
+crop: {margin_vertical: 0.25, margin_horizontal: 0.125}
+augmentation: {preset: handwriting}
+evaluation: {examples: 20}
+data:
+  datasets:
+    - {name: brno, path: /data/brno, train_splits: [train]}
+    - {name: probe_train, path: /data/brno-probe-train, weight: 0.0, train_splits: [], validation_splits: [probe]}
+    - {name: probe_val, path: /data/brno-probe-val, weight: 0.0, train_splits: [], validation_splits: [probe]}
+  max_samples: 32
+  max_pixels: 3000000
+  pool_size: 512
+  workers: 4
+training:
+  steps: 12000
+  vocabulary: /data/universal/ocr_engine.json
+  log_every: 100
+  eval_every: 1000
+  checkpoint_every: 1000
+  schedule: {type: cosine, warmup_steps: 1000, min_lr_ratio: 0.05}
+model:
+  type: encoder_decoder
+  backbone:
+    type: vgg
+    blocks:
+      - {channels: 64, convs: 2, pool: [2, 2], activation: relu}
+      - {channels: 128, convs: 2, pool: [2, 2], activation: relu}
+      - {channels: 256, convs: 2, pool: [2, 2], activation: relu}
+      - {channels: 256, convs: 2, pool: [2, 1], activation: leaky_relu}
+    batch_norm: true
+    dropout: 0.1
+  encoder:
+    type: transformer
+    dim: 256
+    heads: 4
+    layers: 4
+    ff: 1024
+    dropout: 0.1
+  decoder:
+    dim: 256
+    heads: 4
+    layers: 4
+    ff: 1024
+    dropout: 0.1
+    label_smoothing: 0.0
+    max_length: 128
+  auxiliary_ctc: {weight: 0.3}

@@ -1,6 +1,11 @@
 """Recognition models. See docs/models.md."""
 
-from pero_training.models.checkpoint import LoadedModel, load_checkpoint, save_checkpoint
+from pero_training.models.checkpoint import (
+    LoadedModel,
+    initialize_encoder,
+    load_checkpoint,
+    save_checkpoint,
+)
 from pero_training.models.ctc import (
     CtcLoss,
     CtcModel,
@@ -45,6 +50,7 @@ __all__ = [
     "ctc_loss",
     "greedy_decode",
     "greedy_generate",
+    "initialize_encoder",
     "layout_kind",
     "load_checkpoint",
     "save_checkpoint",

@@ -13,6 +13,8 @@ tokenizer fingerprints, one entry per session), ``log.jsonl``, ``checkpoints/lat
   rank and the step number). Resuming with another world size continues training but not the same stream.
 * **Warm start** (``init``) takes only the weights, tokenizer, model, preprocessing and text settings of a
   checkpoint; optimizer, schedule and data start fresh.
+* **Encoder initialization** (``init_encoder``) builds a new encoder–decoder and copies the backbone and
+  encoder of a trained CTC checkpoint into it (:func:`~pero_training.models.initialize_encoder`).
 """
 
 from __future__ import annotations
@@ -35,7 +37,13 @@ import torch
 from pero_training.augment import PixelAugmenter, model_input
 from pero_training.config import Config, _leaves, dump_config
 from pero_training.evaluation import EvaluationSettings, evaluate_recognizer, gather, summarize
-from pero_training.models import build_model, build_recognizer, load_checkpoint, save_checkpoint
+from pero_training.models import (
+    build_model,
+    build_recognizer,
+    initialize_encoder,
+    load_checkpoint,
+    save_checkpoint,
+)
 from pero_training.text.normalization import NormalizationPolicy
 from pero_training.text.tokenizer import CharTokenizer
 from pero_training.training.data import (
@@ -172,6 +180,7 @@ class Trainer:
         fabric: Any,
         init: str | Path | None = None,
         resume: bool = False,
+        init_encoder: str | Path | None = None,
     ) -> None:
         self.fabric = fabric
         self.output = Path(output)
@@ -184,6 +193,8 @@ class Trainer:
             raise TrainingError(f"{self.output} already contains a run (use --resume to continue it)")
         if resume and init is not None:
             raise TrainingError("--resume and --init are exclusive")
+        if init_encoder is not None and (resume or init is not None):
+            raise TrainingError("--init-encoder starts a new model: it excludes --resume and --init")
 
         self.state = TrainingState(world_size=self.world_size)
         stored = None
@@ -205,6 +216,9 @@ class Trainer:
             tokenizer = new_tokenizer(config)
             torch.manual_seed(config.run.seed)
             model = build_model(config.model, tokenizer)
+            if init_encoder is not None:
+                copied = initialize_encoder(model, tokenizer, config, load_checkpoint(init_encoder, "cpu"))
+                fabric.print(f"initialized {', '.join(copied)} from {init_encoder}")
         self.config, self.tokenizer, self.model = config, tokenizer, model
         training = config.training
         if self.device.type == "cuda" and training.tf32:
@@ -242,7 +256,7 @@ class Trainer:
         self.settings = EvaluationSettings(NormalizationPolicy(config.text.normalization), variants)
         self.reporter: Any = NullReporter()
         if fabric.is_global_zero:
-            self._write_run_info(init, resume)
+            self._write_run_info(init, resume, init_encoder)
             reporters: list[Any] = [LocalReporter(self.output)]
             if training.clearml.enabled:
                 name = training.clearml.task or config.run.name or self.output.resolve().name
@@ -251,7 +265,9 @@ class Trainer:
 
     # Run information and checkpoints -----------------------------------------------------------------
 
-    def _write_run_info(self, init: str | Path | None, resume: bool) -> None:
+    def _write_run_info(
+        self, init: str | Path | None, resume: bool, init_encoder: str | Path | None = None
+    ) -> None:
         self.output.mkdir(parents=True, exist_ok=True)
         (self.output / "config.yaml").write_text(dump_config(self.config), encoding="utf-8")
         path = self.output / "run.json"
@@ -263,6 +279,7 @@ class Trainer:
                 "start_step": self.state.step,
                 "resumed": resume,
                 "init": str(Path(init).resolve()) if init is not None else None,
+                "init_encoder": str(Path(init_encoder).resolve()) if init_encoder is not None else None,
                 "data": self.data.describe(),
                 "tokenizer": {
                     "fingerprint": tokenizer_fingerprint(self.tokenizer),
@@ -480,6 +497,7 @@ class _Interval:
         self.steps = self.updates = self.feasible = self.excluded = self.tokens = 0
         self.loss_sum = self.grad_norm_sum = self.lr = 0.0
         self.loss_lines = 0
+        self.extra: dict[str, float] = {}
         if device.type == "cuda":
             torch.cuda.reset_peak_memory_stats(device)
 
@@ -496,6 +514,8 @@ class _Interval:
             self.updates += 1
             self.loss_sum += result.loss * result.feasible
             self.loss_lines += result.feasible
+            for name, value in result.extra.items():
+                self.extra[name] = self.extra.get(name, 0.0) + value
             self.grad_norm_sum += result.grad_norm
             self.lr = lr
 
@@ -529,6 +549,8 @@ class _Interval:
             "seconds_per_step": round(elapsed / self.steps, 4),
             "data_wait": round(maxima[0], 4),
         }
+        for name, value in self.extra.items():  # the parts of the loss are means per line, as the loss
+            values[name] = value / max(self.loss_lines, 1) if name.startswith("loss_") else value
         if cuda:
             values["peak_allocated_gb"] = round(maxima[1], 2)
             values["peak_reserved_gb"] = round(maxima[2], 2)

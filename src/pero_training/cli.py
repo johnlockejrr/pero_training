@@ -601,7 +601,7 @@ def _train(args: argparse.Namespace) -> int:
     from pero_training.training import Trainer, TrainingError, make_fabric
 
     if args.resume:
-        if args.config or args.output or args.init:
+        if args.config or args.output or args.init or args.init_encoder:
             sys.stderr.write("error: --resume takes the config and output from the run directory\n")
             return 2
         output = Path(args.resume)
@@ -618,7 +618,9 @@ def _train(args: argparse.Namespace) -> int:
     fabric = make_fabric(config)
     fabric.launch()
     try:
-        trainer = Trainer(config, output, fabric, init=args.init, resume=bool(args.resume))
+        trainer = Trainer(
+            config, output, fabric, init=args.init, resume=bool(args.resume), init_encoder=args.init_encoder
+        )
         result = trainer.fit(until=args.until)
     except (OSError, ValueError, TrainingError, CheckpointError, VocabularyError, TokenizationError) as error:
         sys.stderr.write(f"error: {error}\n")
@@ -692,6 +694,11 @@ def _add_train_command(commands: argparse._SubParsersAction[argparse.ArgumentPar
     train.add_argument("--output", help="run directory (default: run.output_dir)")
     train.add_argument(
         "--init", metavar="CHECKPOINT", help="start from the weights and tokenizer of a checkpoint"
+    )
+    train.add_argument(
+        "--init-encoder",
+        metavar="CHECKPOINT",
+        help="new encoder-decoder with the backbone and encoder of a trained CTC checkpoint",
     )
     train.add_argument("--resume", metavar="RUN_DIR", help="continue a run from its latest checkpoint")
     train.add_argument(
