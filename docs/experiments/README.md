@@ -5,6 +5,7 @@ One dated report per experiment. Guides link here for evidence; they do not repe
 | Report | Outcome |
 |---|---|
 | [2026-12-29 Auxiliary CTC loss](2026_12_29_auxiliary_ctc_loss.md) | Brno validation CER 40.4% → 10.6%, B-MOD 2.11% → 1.17%: the encoder–decoder learns to read from the start. |
+| [2026-12-29 CTC and encoder–decoder on B-MOD](2026_12_29_bmod_ctc_and_encoder_decoder_baselines.md) | Validation CER 1.09% (CTC) and 2.11% (encoder–decoder): the encoder–decoder learns from real images. |
 | [2026-12-29 PAGE glyph alignment on B-MOD](2026_12_29_page_glyph_alignment_on_bmod.md) | 515,400 lines prepared, none skipped; 15,897 of 15,898 injected glyph alignments recovered. |
 | [2026-12-25 CTC alignment accuracy](2026_12_25_ctc_alignment_accuracy.md) | Boundaries within 4 px for 95% of synthetic units; 4,398 of 4,415 Brno lines aligned. |
 | [2026-12-25 Encoder–decoder from scratch](2026_12_25_encoder_decoder_from_scratch.md) | 1.5% CER on rendered strings, but about 89% on Brno handwriting. |

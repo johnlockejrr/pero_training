@@ -24,7 +24,7 @@ The small reference model (10.0M parameters, 10.4M with the CTC head), trained f
 
 For the plain models, remove `auxiliary_ctc`. Training CER is measured on 699 (Brno) and 2,123 (B-MOD) training
 lines, always with the last checkpoint. The B-MOD data, the CTC baseline and the comparison script are those
-of [#38](https://github.com/michal-hradis/pero_training/issues/38). RTX PRO 6000 Max-Q, bf16.
+of the [B-MOD baselines](2026_12_29_bmod_ctc_and_encoder_decoder_baselines.md). RTX PRO 6000 Max-Q, bf16.
 
 ```bash
 pero-training train -c brno.yaml --output runs/brno_auxiliary
