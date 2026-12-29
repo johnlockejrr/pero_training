@@ -63,7 +63,8 @@ poorly even after that ([comparison](experiments/2026_12_29_auxiliary_ctc_loss.m
 - A CTC head on the encoder (a 1D convolution of width `model.output_kernel`) adds `weight` times the
   [CTC loss](#ctc-loss-and-decoding) to the decoder's loss.
 - A line with too few visual tokens for its text gets no CTC term but keeps its decoder term.
-- The head is used only in training. Decoding and the PERO export ignore it.
+- The head is used only in training. Decoding ignores it and PERO exports leave it out; the native
+  [bundle](export.md#inference-bundle) keeps it, as it stores the whole model.
 
 ### Encoder from a CTC model
 

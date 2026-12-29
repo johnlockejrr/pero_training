@@ -56,6 +56,8 @@ pero-training evaluate model runs/bmod_auxiliary/checkpoints/latest.pt bmod-vali
   (0.05 to 0.11). Intervals are 95% bootstrap intervals over photos and do not cover the variation between
   training runs.
 - Lines of at least 10 characters with CER of at least 50%: 219 plain, 43 auxiliary, 9 CTC baseline.
+- Lines without a CTC term, because stride 8 leaves too few visual tokens for the text: 439 of the 384,000 lines drawn in
+  training on Brno (0.1%), none on B-MOD.
 - Training speed, each model alone on the GPU: 623 lines/s plain, 535 with the auxiliary loss.
 
 [Learning curves of all four runs](2026_12_29_auxiliary_ctc_loss/learning_curves.csv).
