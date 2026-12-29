@@ -97,8 +97,7 @@ A training or inference sample is described by a `SamplePlacement`:
   is cut at its beginning or end.
   - An ordinary sample is one whole line: `SamplePlacement.whole_line(...)`.
   - A serialized window has several slices, possibly partial at the window edges. The text range of a
-    partial slice must come from a reliable alignment. No window builder exists yet
-    ([#10](https://github.com/michal-hradis/pero_training/issues/10)).
+    partial slice must come from a reliable alignment ([windows](../windows.md)).
 - `context_width`: input columns `[0, context_width)` are **model input**: the slices plus the margins
   and gaps around them. Columns at or beyond `context_width` are **batch padding**, which is always on the
   right.
