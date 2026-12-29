@@ -36,6 +36,8 @@ Text comes only from alignments, never from proportional string lengths.
   | `uncovered_text` | text of unknown position that may be visible |
   | `too_few_lines` | (the window) fewer than `min_lines` pieces |
 
+- `min_lines` defaults to 2. Where lines are nearly as wide as the window, many draws are then rejected as
+  `too_few_lines`; single long lines need `min_lines=1`.
 - Text that the aligner placed outside the crop is not visible and not in the label.
 - **Wrong transcriptions that the aligner accepts are not detected.** For cleaner labels and fewer lines, lower
   `--max-cer` of `data align` ([measurements](experiments/2026_12_29_window_labels_on_real_lines.md)).

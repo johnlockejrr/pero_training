@@ -296,3 +296,7 @@ def test_window_preview_command(tmp_path: Path, capsys: pytest.CaptureFixture[st
     assert summary["windows"] == 3 and summary["lines_per_window"] >= 2 and summary["filled"] <= 1
     assert cv2.imread(str(output)).shape == (3 * (2 * 40 + 6), 600, 3)
     assert main([*args, "--split", "nope"]) == 2
+    capsys.readouterr()
+    for option in ("--windows", "--width", "--scale"):
+        assert main([*args, option, "0"]) == 2
+        assert capsys.readouterr().err.startswith("error: ")

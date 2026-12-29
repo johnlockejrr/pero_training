@@ -261,17 +261,19 @@ def _data_window_preview(args: argparse.Namespace) -> int:
     from pero_training.data.windows import PageWindows, WindowSettings
 
     config = load_config(args.config, args.override)
-    settings = WindowSettings(
-        width=args.width,
-        gap=args.gap,
-        line_height=config.preprocessing.line_height,
-        min_lines=args.min_lines,
-        edge_margin=args.edge_margin,
-        min_confidence=args.min_confidence,
-    )
     augmentation = config.augmentation
     active = augmentation.geometry.probability > 0 or augmentation.pixel.jpeg.probability > 0
     try:
+        if args.windows < 1 or args.scale <= 0:
+            raise ValueError("--windows and --scale must be positive")
+        settings = WindowSettings(
+            width=args.width,
+            gap=args.gap,
+            line_height=config.preprocessing.line_height,
+            min_lines=args.min_lines,
+            edge_margin=args.edge_margin,
+            min_confidence=args.min_confidence,
+        )
         dataset = LineDataset(args.dataset, alignments=args.alignments)
         samples = _selected_samples(dataset, args.split)
         augment = RecordAugmenter(augmentation) if active else None
