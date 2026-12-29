@@ -312,9 +312,14 @@ def network_state(state: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
 
 
 def encoder_decoder_state(state: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
-    """An :class:`EncoderDecoderModel` state dict with the names of :class:`PeroEncoderDecoderNetwork`."""
+    """An :class:`EncoderDecoderModel` state dict with the names of :class:`PeroEncoderDecoderNetwork`,
+    without the auxiliary CTC head (it is used only in training)."""
     prefix = "encoder.core."
-    return {("encoder." + k[len(prefix) :] if k.startswith(prefix) else k): v for k, v in state.items()}
+    return {
+        ("encoder." + k[len(prefix) :] if k.startswith(prefix) else k): v
+        for k, v in state.items()
+        if not k.startswith("ctc_output.")
+    }
 
 
 def network_from_bundle(directory: str | Path) -> PeroCtcNetwork | PeroEncoderDecoderNetwork:

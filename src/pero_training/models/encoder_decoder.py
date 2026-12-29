@@ -12,6 +12,10 @@ tokens ``0 .. N-1``, the sentence boundary ``N`` (begin and end of a line) and p
   boundary again or ``max_length`` tokens; padding is never generated. The decoder reruns over the whole
   prefix at every step (no key/value cache yet), exactly what PERO OCR's engine does with an export.
 
+With ``model.auxiliary_ctc``, a CTC head (:attr:`EncoderDecoderModel.ctc_output`) predicts the text from
+the encoder output, one distribution per visual token over the text tokens and a blank (PERO's CTC
+layout: blank ``N``). It only serves the training loss; decoding and exports ignore it.
+
 The decoder attends only to each sample's context tokens, so a line's transcription does not depend on
 the other lines of its batch.
 """
@@ -29,6 +33,7 @@ from pero_training.contracts import LineBatch, TargetBatch, VisualSequence
 from pero_training.evaluation.evaluator import Prediction
 from pero_training.models.attention import TransformerDecoder
 from pero_training.models.backbone import build_backbone
+from pero_training.models.ctc import CtcOutput, frame_logits
 from pero_training.models.sequence import build_encoder
 from pero_training.text.tokenizer import CharTokenizer, LayoutKind
 
@@ -36,10 +41,12 @@ from pero_training.text.tokenizer import CharTokenizer, LayoutKind
 @dataclass(slots=True)  # not frozen: Lightning Fabric converts the tensors of module outputs in place
 class DecoderOutput:
     """Teacher-forced ``logits`` ``[B, L, classes]`` and the number of visual tokens the decoder could
-    attend to per sample (``memory_lengths`` ``[B]``)."""
+    attend to per sample (``memory_lengths`` ``[B]``); ``ctc``: the output of the auxiliary CTC head, if
+    the model has one."""
 
     logits: torch.Tensor
     memory_lengths: torch.Tensor
+    ctc: CtcOutput | None = None
 
 
 class EncoderDecoderModel(nn.Module):
@@ -63,6 +70,15 @@ class EncoderDecoderModel(nn.Module):
             decoder.ff,
             decoder.dropout,
         )
+        # Created last, so that the other parameters are initialized as without it.
+        self.ctc_output: nn.Conv1d | None = None
+        if config.auxiliary_ctc is not None:
+            self.ctc_output = nn.Conv1d(
+                self.encoder.output_size,
+                classes - 1,  # the text classes and the blank
+                config.output_kernel,
+                padding=config.output_kernel // 2,
+            )
 
     @property
     def boundary(self) -> int:
@@ -89,7 +105,8 @@ class EncoderDecoderModel(nn.Module):
         self, images: torch.Tensor, context_widths: torch.Tensor, tokens: torch.Tensor
     ) -> DecoderOutput:
         memory = self.encode(images, context_widths)
-        return DecoderOutput(self.decode(memory, tokens), memory.lengths)
+        ctc = frame_logits(self.ctc_output, memory) if self.ctc_output is not None else None
+        return DecoderOutput(self.decode(memory, tokens), memory.lengths, ctc)
 
 
 def teacher_forcing(targets: TargetBatch, boundary: int, pad: int) -> tuple[torch.Tensor, torch.Tensor]:

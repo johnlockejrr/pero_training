@@ -14,6 +14,8 @@ from typing import Any
 import torch
 
 from pero_training.config import Config, ConfigError, config_from_dict
+from pero_training.models.ctc import CtcModel
+from pero_training.models.encoder_decoder import EncoderDecoderModel
 from pero_training.models.factory import OcrModel, build_model, layout_kind
 from pero_training.text.tokenizer import CharTokenizer, TokenizationError
 
@@ -106,3 +108,47 @@ def load_checkpoint(path: str | Path, map_location: str | torch.device = "cpu") 
         raise CheckpointError(f"{path}: {error}") from None
     model.load_state_dict(data["model"])
     return LoadedModel(config, tokenizer, model.to(map_location), data.get("training"))
+
+
+def initialize_encoder(
+    model: OcrModel, tokenizer: CharTokenizer, config: Config, source: LoadedModel
+) -> list[str]:
+    """Copy the backbone and the sequence encoder of the trained CTC model ``source`` into the new
+    encoder–decoder ``model`` (built from ``config`` with ``tokenizer``), and its output layer into the
+    auxiliary CTC head if there is one with the same characters and kernel (otherwise the head keeps its
+    random initialization). Returns the names of the copied parts.
+
+    The two models must read images in the same way: a CheckpointError names every difference of the
+    ``model.backbone``, ``model.encoder`` and ``preprocessing`` settings. Dropout may differ; it does not
+    change what the weights mean."""
+    if not isinstance(model, EncoderDecoderModel) or not isinstance(source.model, CtcModel):
+        raise CheckpointError(
+            "encoder initialization copies a CTC model into an encoder-decoder model, got "
+            f"{source.config.model.type} into {config.model.type}"
+        )
+    differ = []
+    for name, theirs, ours in (
+        ("model.backbone", source.config.model.backbone, config.model.backbone),
+        ("model.encoder", source.config.model.encoder, config.model.encoder),
+        ("preprocessing", source.config.preprocessing, config.preprocessing),
+    ):
+        old, new = theirs.model_dump(mode="json"), ours.model_dump(mode="json")
+        differ += [
+            f"{name}.{key} {old.get(key)} vs {new.get(key)}"
+            for key in sorted(old.keys() | new.keys())
+            if key != "dropout" and old.get(key) != new.get(key)
+        ]
+    if differ:
+        raise CheckpointError(
+            f"the encoder cannot be initialized from this CTC checkpoint (checkpoint vs model: "
+            f"{'; '.join(differ)})"
+        )
+    model.backbone.load_state_dict(source.model.backbone.state_dict())
+    model.encoder.load_state_dict(source.model.encoder.state_dict())
+    copied = ["backbone", "encoder"]
+    head, output = model.ctc_output, source.model.output
+    same_characters = tokenizer.vocabulary.symbols == source.tokenizer.vocabulary.symbols
+    if head is not None and same_characters and head.weight.shape == output.weight.shape:
+        head.load_state_dict(output.state_dict())
+        copied.append("ctc_output")
+    return copied

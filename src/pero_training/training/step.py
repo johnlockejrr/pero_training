@@ -20,14 +20,14 @@ from __future__ import annotations
 
 import math
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Protocol
 
 import torch
 from torch import nn
 
 from pero_training.config import ModelConfig
-from pero_training.contracts import LineBatch
+from pero_training.contracts import LineBatch, TargetBatch
 from pero_training.models.ctc import ctc_loss
 from pero_training.models.encoder_decoder import sequence_loss, teacher_forcing
 from pero_training.text.tokenizer import CharTokenizer
@@ -36,12 +36,15 @@ from pero_training.text.tokenizer import CharTokenizer
 @dataclass(frozen=True, slots=True)
 class ObjectiveOutput:
     """``total``: sum of the per-line loss terms of a microbatch (with a gradient path, also when zero);
-    ``feasible`` / ``excluded``: lines in / out of the loss; ``tokens``: target tokens of feasible lines."""
+    ``feasible`` / ``excluded``: lines in / out of the loss; ``tokens``: target tokens of feasible lines.
+    ``extra``: detached sums over lines for reporting (e.g. the parts of a combined loss); an objective
+    returns the same keys for every microbatch on every rank."""
 
     total: torch.Tensor
     feasible: int
     excluded: int
     tokens: int
+    extra: dict[str, torch.Tensor] = field(default_factory=dict)
 
 
 class Objective(Protocol):
@@ -74,11 +77,19 @@ class CtcObjective:
 
 class SequenceObjective:
     """Teacher-forced, length-normalized cross-entropy of an
-    :class:`~pero_training.models.encoder_decoder.EncoderDecoderModel` (see ``sequence_loss``)."""
+    :class:`~pero_training.models.encoder_decoder.EncoderDecoderModel` (see ``sequence_loss``), plus
+    ``ctc_weight`` times the length-normalized CTC loss of its auxiliary head, if it has one.
 
-    def __init__(self, tokenizer: CharTokenizer, label_smoothing: float = 0.0) -> None:
+    The step's normalization stays the number of lines the decoder can learn from. A line with too few
+    visual tokens for a CTC path adds no CTC term but keeps its decoder term; ``extra`` counts these lines
+    (``ctc_infeasible``) and has the sums of both parts (``loss_decoder``, ``loss_ctc``, unweighted)."""
+
+    def __init__(
+        self, tokenizer: CharTokenizer, label_smoothing: float = 0.0, ctc_weight: float = 0.0
+    ) -> None:
         self.tokenizer = tokenizer
         self.label_smoothing = label_smoothing
+        self.ctc_weight = ctc_weight
 
     def __call__(self, model: nn.Module, batch: LineBatch) -> ObjectiveOutput:
         layout = self.tokenizer.layout
@@ -89,11 +100,24 @@ class SequenceObjective:
         output = model(batch.images, batch.context_widths().to(device), inputs.to(device))
         loss = sequence_loss(output.logits, outputs, output.memory_lengths, layout.pad, self.label_smoothing)
         feasible = loss.feasible.cpu()
+        total, extra = loss.total, {}
+        if self.ctc_weight:
+            assert output.ctc is not None
+            # Padding beyond the target lengths is ignored; keep it inside the CTC classes anyway.
+            blank = output.ctc.blank
+            ctc = ctc_loss(output.ctc, TargetBatch(targets.ids.clamp(max=blank), targets.lengths, blank))
+            total = total + self.ctc_weight * ctc.total
+            extra = {
+                "loss_decoder": loss.total.detach(),
+                "loss_ctc": ctc.total.detach(),
+                "ctc_infeasible": (feasible & ~ctc.feasible.cpu()).sum(),
+            }
         return ObjectiveOutput(
-            loss.total,
+            total,
             feasible=int(feasible.sum()),
             excluded=int((~feasible).sum()),
             tokens=int(targets.lengths[feasible].sum()),
+            extra=extra,
         )
 
 
@@ -101,14 +125,16 @@ def build_objective(config: ModelConfig, tokenizer: CharTokenizer) -> Objective:
     if config.type == "ctc":
         return CtcObjective(tokenizer)
     assert config.decoder is not None
-    return SequenceObjective(tokenizer, config.decoder.label_smoothing)
+    ctc_weight = config.auxiliary_ctc.weight if config.auxiliary_ctc is not None else 0.0
+    return SequenceObjective(tokenizer, config.decoder.label_smoothing, ctc_weight)
 
 
 @dataclass(frozen=True, slots=True)
 class StepResult:
     """Outcome of one step, identical on all ranks (counts are global). ``loss`` is the step objective
     (NaN when nothing was feasible); ``updated`` says whether the optimizer stepped; ``skipped`` gives
-    the reason when not (``"no_feasible_lines"`` or ``"non_finite_gradient"``)."""
+    the reason when not (``"no_feasible_lines"`` or ``"non_finite_gradient"``). ``extra``: the global sums
+    of the objective's ``extra`` values."""
 
     loss: float
     feasible: int
@@ -117,6 +143,7 @@ class StepResult:
     grad_norm: float
     updated: bool
     skipped: str | None = None
+    extra: dict[str, float] = field(default_factory=dict)
 
 
 def optimizer_step(
@@ -143,6 +170,7 @@ def optimizer_step(
 
     loss_sum = torch.zeros((), dtype=torch.float64, device=fabric.device)  # stays on the device
     local = torch.zeros(3, dtype=torch.float64)  # feasible, excluded, tokens
+    extra_sums: dict[str, torch.Tensor] = {}
     for number, batch in enumerate(microbatches):
         last = number == len(microbatches) - 1
         if prepare is not None:
@@ -152,10 +180,15 @@ def optimizer_step(
             fabric.backward(output.total)
         loss_sum += output.total.detach().double()
         local += torch.tensor([output.feasible, output.excluded, output.tokens], dtype=torch.float64)
-    reduced = torch.cat([loss_sum[None], local.to(fabric.device)])
+        for name, value in output.extra.items():
+            value = value.to(fabric.device).double()
+            extra_sums[name] = extra_sums[name] + value if name in extra_sums else value
+    names = sorted(extra_sums)
+    reduced = torch.cat([loss_sum[None], local.to(fabric.device), *(extra_sums[n][None] for n in names)])
     summed = fabric.all_reduce(reduced, reduce_op="sum").cpu()
     step_loss_sum = float(summed[0])
-    feasible, excluded, tokens = (int(v) for v in summed[1:].tolist())
+    feasible, excluded, tokens = (int(v) for v in summed[1:4].tolist())
+    extra = dict(zip(names, summed[4:].tolist(), strict=True))
     parameters = [p for p in model.parameters() if p.grad is not None]
     if feasible == 0:
         restore()
@@ -187,7 +220,7 @@ def optimizer_step(
         group["lr"] = lr
     optimizer.step()
     optimizer.zero_grad(set_to_none=True)
-    return StepResult(loss, feasible, excluded, tokens, grad_norm=grad_norm, updated=True)
+    return StepResult(loss, feasible, excluded, tokens, grad_norm=grad_norm, updated=True, extra=extra)
 
 
 def learning_rate(step: int, steps: int, peak: float, kind: str, warmup: int, min_ratio: float) -> float:

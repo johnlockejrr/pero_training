@@ -1,0 +1,21 @@
+format_version: 1
+run: {seed: 0}
+crop: {margin_vertical: 0.25, margin_horizontal: 0.125}
+augmentation: {preset: printed}
+evaluation: {examples: 20}
+data:
+  datasets:
+    - {name: bmod, path: /data/bmod-train, weight: 1.0, train_splits: [train]}
+    - {name: probe_train, path: /data/probe-train, weight: 0.0, train_splits: [], validation_splits: [probe]}
+    - {name: probe_valid, path: /data/probe-valid, weight: 0.0, train_splits: [], validation_splits: [probe]}
+  max_samples: 64
+  max_pixels: 6000000
+  workers: 8
+training:
+  steps: 20000
+  vocabulary: /data/universal/ocr_engine.json
+  log_every: 100
+  eval_every: 1000
+  checkpoint_every: 1000
+  optimizer: {lr: 0.0003}
+  schedule: {type: cosine, warmup_steps: 1000, min_lr_ratio: 0.05}

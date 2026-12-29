@@ -74,6 +74,7 @@ model:                 # see docs/models.md; the defaults are PERO's VGG_LSTM_B6
     final_layers: 1
     dropout: 0.0
   output_kernel: 3
+  # auxiliary_ctc: {weight: 0.3}  # encoder_decoder only: CTC loss on the encoder, off by default
 data:                  # training data; see docs/training.md
   datasets: []         # e.g. - {name: brno, path: /data/brno, weight: 1.0, train_splits: [train], validation_splits: [val]}
                        # optional per dataset: source_weights: {source_a: 3, source_b: 1}

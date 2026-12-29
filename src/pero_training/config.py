@@ -394,6 +394,14 @@ class DecoderConfig(_TransformerStack):
     )
 
 
+class AuxiliaryCtcConfig(Section):
+    """Auxiliary CTC loss on the encoder of an ``encoder_decoder`` model (training only): a 1D convolution
+    of width ``model.output_kernel`` predicts the text per visual token, and ``weight`` times its
+    length-normalized CTC loss is added to the decoder's loss. Inference and exports do not use it."""
+
+    weight: float = Field(0.3, gt=0, description="Weight of the CTC loss relative to the decoder's loss.")
+
+
 def _encoder_kind(value: Any) -> str:
     """Union tag of an encoder section; without ``type`` it is the default (recurrent) encoder."""
     kind = value.get("type") if isinstance(value, dict) else getattr(value, "type", None)
@@ -405,7 +413,8 @@ class ModelConfig(Section):
     (17.1M parameters with 511 characters).
 
     ``ctc``: backbone, sequence encoder and a 1D convolution to per-frame logits (``output_kernel``).
-    ``encoder_decoder``: backbone, sequence encoder and an autoregressive ``decoder``."""
+    ``encoder_decoder``: backbone, sequence encoder and an autoregressive ``decoder``; optionally an
+    ``auxiliary_ctc`` loss on the encoder."""
 
     type: Literal["ctc", "encoder_decoder"] = "ctc"
     backbone: BackboneConfig = BackboneConfig()
@@ -415,6 +424,9 @@ class ModelConfig(Section):
     ] = EncoderConfig()
     output_kernel: int = Field(3, ge=1, description="Width of the 1D convolution producing the logits (odd).")
     decoder: DecoderConfig | None = Field(None, description="encoder_decoder only (defaults filled in).")
+    auxiliary_ctc: AuxiliaryCtcConfig | None = Field(
+        None, description="encoder_decoder only: CTC loss on the encoder (default: none)."
+    )
 
     @model_validator(mode="before")
     @classmethod
@@ -429,6 +441,8 @@ class ModelConfig(Section):
             raise ValueError("output_kernel must be odd (centred on its frame)")
         if (self.type == "encoder_decoder") != (self.decoder is not None):
             raise ValueError("model.decoder is required by type encoder_decoder and allowed only there")
+        if self.auxiliary_ctc is not None and self.type != "encoder_decoder":
+            raise ValueError("model.auxiliary_ctc is allowed only with type encoder_decoder")
         return self
 
 
