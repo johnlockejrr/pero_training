@@ -10,7 +10,7 @@ from.
 
 | Finding | Action |
 |---|---|
-| No entry point for agents. The only instructions were in `docs/CONTRIBUTING.md`, which described no workflow. | Added `AGENTS.md` (`CLAUDE.md` imports it), the workflow in `docs/CONTRIBUTING.md` and a pull request template. |
+| No entry point for agents. The only instructions were in `docs/CONTRIBUTING.md`, which described no workflow. | Added `AGENTS.md`, the workflow in `docs/CONTRIBUTING.md` and a pull request template. |
 | Measurements were spread over six guides, mostly without dates, and some existed only in pull requests. | Moved to ten dated reports in `docs/experiments/`. |
 | Guides mixed usage with implementation details, test descriptions and arguments for past choices. | Rewrote the nine guides, from about 15,400 to about 6,100 words. |
 | The index repeated a summary of every document. | Replaced by a short grouped index. |

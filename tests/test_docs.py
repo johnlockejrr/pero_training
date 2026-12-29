@@ -69,7 +69,7 @@ def test_every_document_is_reachable_from_the_agent_entry_point() -> None:
         if path not in reached:
             reached.add(path)
             pending += [target for target, _ in _links(path) if target.suffix == ".md"]
-    assert set(DOCUMENTS) - reached <= {ROOT / "CLAUDE.md"}
+    assert set(DOCUMENTS) <= reached
 
 
 def test_source_references_to_documents_exist() -> None:
