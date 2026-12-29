@@ -250,6 +250,55 @@ def _data_align_preview(args: argparse.Namespace) -> int:
     return 0
 
 
+def _data_window_preview(args: argparse.Namespace) -> int:
+    from collections import Counter
+
+    import cv2
+
+    from pero_training.augment import RecordAugmenter
+    from pero_training.data.lmdb import LineDataset
+    from pero_training.data.window_preview import render_windows
+    from pero_training.data.windows import PageWindows, WindowSettings
+
+    config = load_config(args.config, args.override)
+    augmentation = config.augmentation
+    active = augmentation.geometry.probability > 0 or augmentation.pixel.jpeg.probability > 0
+    try:
+        if args.windows < 1 or args.scale <= 0:
+            raise ValueError("--windows and --scale must be positive")
+        settings = WindowSettings(
+            width=args.width,
+            gap=args.gap,
+            line_height=config.preprocessing.line_height,
+            min_lines=args.min_lines,
+            edge_margin=args.edge_margin,
+            min_confidence=args.min_confidence,
+        )
+        dataset = LineDataset(args.dataset, alignments=args.alignments)
+        samples = _selected_samples(dataset, args.split)
+        augment = RecordAugmenter(augmentation) if active else None
+        pages = PageWindows(dataset, settings, samples, args.seed, augment)
+        draws = [pages.draw(number) for number in range(args.windows)]
+    except (FileNotFoundError, ValueError, RuntimeError) as error:
+        sys.stderr.write(f"error: {error}\n")
+        return 2
+    windows = [draw.window for draw in draws]
+    if not cv2.imwrite(args.output, render_windows(windows, settings, args.font, args.scale)):
+        sys.stderr.write(f"error: cannot write {args.output}\n")
+        return 2
+    pieces = [piece for window in windows for piece in window.placement.slices]
+    summary = {
+        "output": args.output,
+        "windows": len(windows),
+        "rejected": dict(Counter(reason for draw in draws for reason in draw.rejected)),
+        "lines_per_window": round(len(pieces) / len(windows), 2),
+        "cut_lines": sum(not (piece.starts_line and piece.ends_line) for piece in pieces),
+        "filled": round(sum(w.placement.context_width for w in windows) / len(windows) / settings.width, 3),
+    }
+    sys.stdout.write(json.dumps(summary) + "\n")
+    return 0
+
+
 def _data_benchmark(args: argparse.Namespace) -> int:
     from pero_training.data.batching import BatchLimits
     from pero_training.data.stats import benchmark_loading
@@ -926,6 +975,35 @@ def _add_data_commands(commands: argparse._SubParsersAction[argparse.ArgumentPar
     align_preview.add_argument("--scale", type=float, default=1.5, help="enlargement (default 1.5)")
     align_preview.add_argument("--font", help="TrueType font for the texts (default: a Unicode font found)")
     align_preview.set_defaults(handler=_data_align_preview)
+    window_preview = data_commands.add_parser(
+        "window-preview", help="render random multi-line windows with their labels (PNG/JPEG collage)"
+    )
+    window_preview.add_argument("dataset", help="LMDB dataset directory")
+    window_preview.add_argument(
+        "--alignments", help="alignment set directory (default: the alignments stored in the dataset)"
+    )
+    window_preview.add_argument("--output", required=True, help="image file to write, e.g. windows.png")
+    window_preview.add_argument("--windows", type=int, default=12, help="number of windows (default 12)")
+    window_preview.add_argument("--split", action="append", default=[], help="only these splits")
+    window_preview.add_argument("--seed", type=int, default=0)
+    window_preview.add_argument("--width", type=int, default=3072, help="window width (default 3072)")
+    window_preview.add_argument("--gap", type=int, default=32, help="columns between lines (default 32)")
+    window_preview.add_argument("--min-lines", type=int, default=2, help="lines per window (default 2)")
+    window_preview.add_argument(
+        "--edge-margin", type=float, default=0.1, help="cut distance from characters, in line heights"
+    )
+    window_preview.add_argument(
+        "--min-confidence", type=float, default=0.5, help="of the characters next to a cut (default 0.5)"
+    )
+    window_preview.add_argument("--scale", type=float, default=0.6, help="output scale (default 0.6)")
+    window_preview.add_argument("--font", help="TrueType font for the texts (default: a Unicode font found)")
+    window_preview.add_argument(
+        "-c", "--config", help="YAML config (preprocessing.line_height and augmentation.geometry)"
+    )
+    window_preview.add_argument(
+        "-o", "--override", action="append", default=[], metavar="KEY=VALUE", help="override a config value"
+    )
+    window_preview.set_defaults(handler=_data_window_preview)
     bench = data_commands.add_parser("benchmark", help="measure loading of training batches")
     bench.add_argument("dataset")
     bench.add_argument("--batches", type=int, default=200)

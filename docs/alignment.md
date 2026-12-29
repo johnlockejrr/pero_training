@@ -1,8 +1,7 @@
 # Offline alignment
 
 `pero-training data align` finds which part of each line crop shows each piece of its transcription, by forced
-alignment with a CTC model. Window cropping
-([#10](https://github.com/michal-hradis/pero_training/issues/10)) and position targets
+alignment with a CTC model. [Multi-line windows](windows.md) and position targets
 ([#12](https://github.com/michal-hradis/pero_training/issues/12)) need this; whole-line training does not.
 
 ```bash
@@ -78,6 +77,7 @@ dataset.index.has_flags(IndexFlags.ALIGNED_SPANS)  # mask of the lines with usab
 `Alignment.text_within(x_start, x_end, text)` returns the raw-text range shown completely by a crop interval, or
 None if uncovered text may also be visible there: between the selected spans, or next to them where the interval
 reaches past them. Pass the raw `text` to accept uncovered whitespace, which PAGE alignments always have.
+[Multi-line windows](windows.md) are built with it.
 
 ## Accuracy and limits
 

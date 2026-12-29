@@ -27,6 +27,7 @@ shards/00000.lmdb ...   records (single-file LMDB environments)
   IDs, page number, reading order, and alignment flags and source.
 - **Order:** lines of a page are consecutive, in reading order. `runs(index["page"])` and
   `runs(index["region"])` give the lines of each page and region; order the pages of a document by `page_number`.
+  [Windows](windows.md) combine consecutive lines.
 - **Commits:** a page or list chunk is one transaction, either stored or absent, so `--resume` needs no repair. A
   new shard starts after `--shard-mb` (default 4096 MiB).
 - **Versions:** other format versions are refused. There is no migration: prepare the dataset again.

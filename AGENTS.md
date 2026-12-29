@@ -34,6 +34,7 @@ uv run --no-sync pero-training --help    # every command has --help
 | PAGE XML, line crops | `prepare/` | [data preparation](docs/data-preparation.md) |
 | LMDB, sampling, batching | `data/` | [datasets](docs/datasets.md) |
 | CTC forced alignment | `alignment/`, `data/alignments.py` | [alignment](docs/alignment.md) |
+| multi-line windows | `data/windows.py`, `data/window_preview.py` | [windows](docs/windows.md) |
 | augmentation | `augment/` | [augmentation](docs/augmentation.md) |
 | normalization, vocabularies, tokenizers | `text/` | [text](docs/design/text.md) |
 | networks, losses, checkpoints | `models/` | [models](docs/models.md) |

@@ -4,6 +4,7 @@ One dated report per experiment. Guides link here for evidence; they do not repe
 
 | Report | Outcome |
 |---|---|
+| [2026-12-29 Window labels on real lines](2026_12_29_window_labels_on_real_lines.md) | No label errors visible at cuts, which are made only next to confidently read characters; 11% (Brno) and 23% (B-MOD) of the draws are rejected. |
 | [2026-12-29 Auxiliary CTC loss](2026_12_29_auxiliary_ctc_loss.md) | Brno validation CER 40.4% → 10.6%, B-MOD 2.11% → 1.17%: the encoder–decoder learns to read from the start. |
 | [2026-12-29 CTC and encoder–decoder on B-MOD](2026_12_29_bmod_ctc_and_encoder_decoder_baselines.md) | Validation CER 1.09% (CTC) and 2.11% (encoder–decoder): the encoder–decoder learns from real images. |
 | [2026-12-29 PAGE glyph alignment on B-MOD](2026_12_29_page_glyph_alignment_on_bmod.md) | 515,400 lines prepared, none skipped; 15,897 of 15,898 injected glyph alignments recovered. |
