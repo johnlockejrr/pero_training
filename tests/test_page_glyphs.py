@@ -180,6 +180,22 @@ def test_glyphs_need_words_that_spell_the_transcription(text: str, second_text: 
     assert glyph_alignment(line, text, _transform()) == (None, False)
 
 
+@pytest.mark.parametrize(
+    ("text", "parts"),
+    [("éx", ("e", "\u0301x")), ("e\u0301x", ("e", "\u0301x")), ("가", ("\u1100", "\u1161"))],
+)
+def test_words_that_split_a_raw_character_give_no_glyph_alignment(text: str, parts: tuple[str, str]) -> None:
+    words = [
+        _word(p, [_glyph(c, 10 * i + 5 * j, 10 * i + 5 * j + 5) for j, c in enumerate(p)])
+        for i, p in enumerate(parts)
+    ]
+    assert glyph_alignment(_line(text, words), text, _transform()) == (None, False)
+    # Page preparation goes on (it crashed on the overlapping spans before); only words that split the
+    # raw text exactly (the decomposed case) may still give a word alignment.
+    chosen, _ = page_alignment(_line(text, words), text, _transform())
+    assert chosen is None or chosen.source is AlignmentSource.PAGE_WORD
+
+
 def test_lines_without_glyphs_keep_word_alignments() -> None:
     text = "foo bar"
     line = _line(text, [WordAnnotation("a", _box(0, 15), "foo"), WordAnnotation("b", _box(40, 55), "bar")])
@@ -194,6 +210,25 @@ def test_text_within_accepts_only_whitespace_gaps() -> None:
     assert alignment.text_within(0, 25) is None
     assert alignment.text_within(0, 25, "foo bar x") == (0, 7)
     assert alignment.text_within(0, 32, "foo barxx") is None  # 'x' at 7 is uncovered, not whitespace
+
+
+def test_text_within_refuses_windows_that_may_show_uncovered_text() -> None:
+    # Only "foo" of "foo bar" is covered (the glyphs of "bar" were unusable).
+    foo = Alignment(AlignmentSource.PAGE_GLYPH, AlignmentStatus.PARTIAL, (AlignedSpan(0, 3, 10, 40),))
+    assert foo.text_within(0, 200, "foo bar") is None  # "bar" may be visible right of "foo"
+    assert foo.text_within(0, 40, "foo bar") == (0, 3)  # the window ends where "foo" ends
+    assert foo.text_within(0, 200, "foo   ") == (0, 3)  # only whitespace follows
+    assert foo.text_within(0, 40) == (0, 3)
+    assert foo.text_within(0, 200) is None  # without the text, the partial line may continue
+    # Uncovered text before the first span inside (here "x" before "bar").
+    two = (AlignedSpan(0, 3, 10, 40), AlignedSpan(6, 9, 60, 90))
+    alignment = Alignment(AlignmentSource.PAGE_GLYPH, AlignmentStatus.PARTIAL, two)
+    assert alignment.text_within(45, 200, "foo x bar") is None
+    assert alignment.text_within(60, 200, "foo x bar") == (6, 9)
+    assert alignment.text_within(45, 200, "foo   bar") == (6, 9)
+    # A full alignment covers everything: nothing uncovered at either end.
+    full = Alignment(AlignmentSource.CTC, AlignmentStatus.ALIGNED, (AlignedSpan(0, 3, 10, 40),))
+    assert full.text_within(0, 200) == (0, 3)
 
 
 def test_prepared_datasets_carry_glyph_alignments(tmp_path: Path) -> None:

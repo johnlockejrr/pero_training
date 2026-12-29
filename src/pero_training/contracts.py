@@ -18,6 +18,7 @@ from __future__ import annotations
 import enum
 import itertools
 import math
+import sys
 from collections.abc import Sequence
 from dataclasses import dataclass, field, replace
 
@@ -120,18 +121,43 @@ class Alignment:
 
     def text_within(self, x_start: float, x_end: float, text: str | None = None) -> tuple[int, int] | None:
         """The raw-text range ``[start, end)`` shown completely by the interval ``[x_start, x_end]``: the
-        text of the spans inside it (:meth:`spans_within`). None if no span lies inside, or if the text
-        of those spans is not one range without gaps: uncovered text between them has an unknown
-        position. With the raw ``text``, gaps of whitespace only are accepted (PAGE word and glyph
-        alignments never cover the spaces between words, which lie between the neighbouring spans)."""
+        text of the spans inside it (:meth:`spans_within`), or None if that text is not certain to be
+        exactly what the interval shows. Uncovered text has no known position, only that it lies between
+        its covered neighbours (spans are in reading order with monotonic x). So the result is None:
+
+        * if no span lies inside;
+        * if uncovered text lies between the spans inside;
+        * if uncovered text precedes the first span inside (in the text, up to the previous span or the
+          start of the line) and the interval starts left of that span, or follows the last span inside
+          and the interval ends right of it: the uncovered text may be visible, as with a partial
+          alignment where only ``foo`` of ``foo bar`` is covered and the interval spans the whole line.
+
+        With the raw ``text``, uncovered text of whitespace only is accepted (PAGE word and glyph
+        alignments never cover the spaces between words); without it, any uncovered text counts."""
         inside = self.spans_within(x_start, x_end)
         if not inside:
             return None
+
+        def uncovered(start: int, end: int) -> bool:
+            return start < end and (text is None or bool(text[start:end].strip()))
+
+        # The end of the text is unknown without it: then only a full alignment covers up to its end.
+        complete = self.status is AlignmentStatus.ALIGNED
+        text_end = len(text) if text is not None else (self.spans[-1].text_end if complete else sys.maxsize)
+
         for previous, current in itertools.pairwise(inside):
-            gap = (previous.text_end, current.text_start)
-            if gap[0] != gap[1] and (text is None or text[gap[0] : gap[1]].strip() or gap[0] > gap[1]):
+            if uncovered(previous.text_end, current.text_start):
                 return None
-        return inside[0].text_start, inside[-1].text_end
+        first, last = inside[0], inside[-1]
+        index = self.spans.index(first)
+        before = self.spans[index - 1].text_end if index > 0 else 0
+        index = self.spans.index(last)
+        after = self.spans[index + 1].text_start if index + 1 < len(self.spans) else text_end
+        if (uncovered(before, first.text_start) and x_start < first.x_start) or (
+            uncovered(last.text_end, after) and x_end > last.x_end
+        ):
+            return None
+        return first.text_start, last.text_end
 
 
 # ---------------------------------------------------------------------------------------------------------

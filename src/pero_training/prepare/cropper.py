@@ -234,6 +234,10 @@ class _DecomposedText:
         """Raw range of decomposed ``[start, end)`` (non-empty), expanded to whole groups."""
         return self.raw_starts[self.owners[start]], self.raw_starts[self.owners[end - 1] + 1]
 
+    def is_boundary(self, offset: int) -> bool:
+        """True if decomposed ``offset`` lies between raw groups (or at an end of the text)."""
+        return offset in (0, len(self.text)) or self.owners[offset - 1] != self.owners[offset]
+
 
 def glyph_alignment(
     line: LineAnnotation, text: str, transform: CurvedLineTransform
@@ -245,7 +249,8 @@ def glyph_alignment(
 
     * **Words** anchor the glyphs in the transcription as in :func:`word_alignment`: in document order,
       each word (its text, or the concatenation of its glyph texts if it has none) starts at the next
-      non-whitespace character. If the words do not spell out the transcription, there is no alignment.
+      non-whitespace character. If the words do not spell out the transcription, or two words split
+      one raw character, there is no alignment.
     * **Glyphs** of a word must spell out exactly the word's text in document order, each with a polygon
       that lies at least partly inside the crop, with monotonic x extents. A glyph may be several code
       points (a ligature, a base with combining marks). Glyphs whose raw ranges cannot be separated
@@ -272,6 +277,8 @@ def glyph_alignment(
         if not target.startswith(word_text, cursor):
             return None, False
         start, cursor = cursor, cursor + len(word_text)
+        if not decomposed.is_boundary(cursor):  # the next word would start inside a raw character
+            return None, False
         word_spans = _word_glyph_spans(word, word_text, start, decomposed, transform)
         if word_spans is None or (spans and word_spans[0].x_start < spans[-1].x_start):
             complete = False

@@ -133,9 +133,12 @@ dataset.index.has_flags(IndexFlags.ALIGNED_SPANS)  # mask of the lines with usab
   `[lines, frames, states]` tensors stay within a fixed budget.
 
 `Alignment.text_within(x_start, x_end, text)` returns the raw-text range shown completely by a crop
-interval: the text of the spans inside it, if that text has no gaps. With the raw `text`, gaps of
-whitespace only are accepted, which PAGE word and glyph alignments need (they never cover the spaces
-between words). This is the selection window cropping needs.
+interval: the text of the spans inside it. Uncovered text has no known position, only that it lies
+between its covered neighbours, so the result is None if uncovered text lies between the spans
+inside, or next to them where the interval reaches past them. An example is a window over all of
+`foo bar` when only `foo` is covered. With the raw `text`, uncovered whitespace is accepted, which PAGE
+word and glyph alignments need (they never cover the spaces between words). This is the selection
+window cropping needs.
 
 ## Measured results
 
