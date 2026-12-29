@@ -1,32 +1,37 @@
 # Documentation
 
-- [Contributing](CONTRIBUTING.md): development setup, checks, and the rules every change follows.
-- [Configuration](configuration.md): config files, versioning, overrides and resolved configs.
-- [Data preparation](data-preparation.md): cropping lines from PAGE XML pages, importing line lists,
-  splits, problem reports, restart and the directory dataset format.
-- [Datasets, sampling and batching](datasets.md): the sharded LMDB format and its index, samplers for
-  training and evaluation under DDP, dynamic batching, statistics, validation and benchmarks.
-- [Offline alignment](alignment.md): forced alignment of transcriptions to line crops with a CTC model
-  (`data align`), quality checks, alignment sets stored next to datasets, previews and measured accuracy.
-- [Augmentation](augmentation.md): training-time geometric (CPU) and pixel (device) augmentation,
-  presets, seeding and the `data augment-preview` collage.
-- [Evaluation](evaluation.md): CER/WER definitions, the evaluator, result files, prediction files,
-  comparing runs, throughput and DDP.
-- [Models](models.md): the CTC baseline (VGG backbone, multiscale recurrent encoder), the Transformer
-  encoder, the autoregressive encoder–decoder, losses, decoding, checkpoints and the import of PERO
-  `VGG_LSTM_B64_L17_S4_CB4` weights.
-- [Training](training.md): the step loop, dataset mixtures, loss normalization across microbatches and
-  ranks, validation, checkpoints, resume and warm start, DDP, reporting (ClearML) and measured throughput.
-- [Export](export.md): inference bundles, the PERO OCR engine export, its compatibility checks and the
-  parity tests against the unmodified engine.
-- [Data contracts](design/contracts.md): line records, alignments, batches, visual sequences, coordinate
-  frames and text offsets shared by all components.
-- [Text](design/text.md): normalization with offset maps, vocabularies, tokenization and special tokens.
-- Decisions (why things are the way they are):
-  - [0001 Sharded LMDB storage](decisions/0001-sharded-lmdb.md)
-  - [0002 Lightning Fabric orchestration](decisions/0002-lightning-fabric.md)
-  - [0003 PERO OCR compatibility target](decisions/0003-pero-compatibility.md)
-  - [0004 Code reuse and provenance](decisions/0004-code-reuse.md)
+## Guides
 
-Documentation describes what exists. A change updates the document that describes the behaviour it
-changes; plans live in GitHub issues, not here.
+In the order of a typical project:
+
+1. [Data preparation](data-preparation.md): PAGE XML or line images → dataset
+2. [Datasets](datasets.md): storage, sampling, batching
+3. [Alignment](alignment.md): character positions from a CTC model (optional)
+4. [Augmentation](augmentation.md)
+5. [Models](models.md): CTC and encoder–decoder
+6. [Training](training.md): mixtures, checkpoints, resume, DDP
+7. [Evaluation](evaluation.md): CER/WER, comparing runs
+8. [Export](export.md): bundles and PERO OCR engines
+
+[Configuration](configuration.md) applies to all of them.
+
+## Reference
+
+- [Data contracts](design/contracts.md): coordinate frames, line records, alignments, batches
+- [Text](design/text.md): normalization, vocabularies, tokenization
+
+## Decisions
+
+- [0001 Sharded LMDB storage](decisions/0001-sharded-lmdb.md)
+- [0002 Lightning Fabric orchestration](decisions/0002-lightning-fabric.md)
+- [0003 PERO OCR compatibility target](decisions/0003-pero-compatibility.md)
+- [0004 Code reuse and provenance](decisions/0004-code-reuse.md)
+
+## Records
+
+- [Experiments](experiments/README.md): dated reports of every experiment and benchmark
+- [History](history/README.md): dated audits and other notes that are no longer maintained
+
+## Working on the repository
+
+- [Contributing](CONTRIBUTING.md): workflow, setup, checks, rules

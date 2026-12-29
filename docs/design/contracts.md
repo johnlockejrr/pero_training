@@ -1,8 +1,8 @@
 # Data contracts
 
 The types in `pero_training/contracts.py` are shared by data preparation, storage, models, training,
-evaluation and export. This document defines their meaning; the code validates what can be validated
-cheaply (shapes, dtypes, ranges, ordering) and raises `ContractError` otherwise.
+evaluation and export. This document defines their meaning. The code checks what is cheap
+to check (shapes, dtypes, ranges, ordering) and raises `ContractError`.
 
 ## Coordinate frames
 
@@ -11,8 +11,8 @@ All horizontal positions are floats in pixels, `x` growing to the right. Four fr
 | Frame | Origin and unit | Produced by |
 |---|---|---|
 | **page** | pixels of the original page image | PAGE XML |
-| **crop** | pixels of the stored, rectified line crop | the line cropper (#5) |
-| **input** | pixels of the resized model input of one sample, padded to the batch width | preprocessing (#18), window builder (#10) |
+| **crop** | pixels of the stored, rectified line crop | the [line cropper](../data-preparation.md#line-crops) |
+| **input** | pixels of the resized model input of one sample, padded to the batch width | preprocessing |
 | **token** | index `t` of a visual token | backbone / encoder |
 
 - crop → page: through `CropGeometry.transform`, whose layout is defined by the cropper named in
@@ -42,9 +42,8 @@ BGR to its networks). The channel order and value range of *network input* are p
 - `LineRecord.text` is the original transcription, unchanged: no normalization, stripping or case change.
 - Text offsets are Python `str` indices: Unicode **code point** offsets into this raw text, half-open
   `[start, end)`.
-- Normalization (NFC by default) and tokenization happen later and must keep a mapping back to raw offsets
-  (#4). Substrings for cropped windows are selected on raw text and tokenized afterwards, never by slicing
-  token IDs.
+- [Normalization and tokenization](text.md) happen later and keep a mapping back to raw offsets. Substrings
+  for cropped windows are selected on raw text and tokenized afterwards, never by slicing token IDs.
 - Supported reading order: left to right within a line. Right-to-left and mixed-direction lines are stored
   losslessly but alignment and window cropping do not support them yet.
 
@@ -82,11 +81,10 @@ An `Alignment` maps ranges of the raw text to horizontal extents in the crop fra
   span or left uncovered; they are never split by guessing.
 - `provenance`: model identifier and aligner version.
 
-Window cropping (#10) uses only spans that lie completely inside a window (`Alignment.spans_within`);
-`Alignment.text_within` gives the raw-text range they show, or None if uncovered text may be visible
-in the interval (uncovered whitespace is accepted when the raw text is passed). CTC
-alignments are computed offline ([alignment](../alignment.md)).
-Lines without a usable alignment remain valid for full-line training.
+Window cropping uses only spans that lie completely inside a window (`Alignment.spans_within`);
+`Alignment.text_within` gives the raw-text range they show, or None if uncovered text may be visible in the
+interval (uncovered whitespace is accepted when the raw text is passed). CTC alignments are
+[computed offline](../alignment.md). Lines without a usable alignment remain valid for full-line training.
 
 ## Samples: slices, context and padding
 
@@ -98,23 +96,23 @@ A training or inference sample is described by a `SamplePlacement`:
   and the source line's full width and text length, so `starts_line`/`ends_line` tell whether the slice
   is cut at its beginning or end.
   - An ordinary sample is one whole line: `SamplePlacement.whole_line(...)`.
-  - A serialized window (#10) has several slices, possibly partial at the window edges. The text range of
-    a partial slice must come from a reliable alignment; selecting it, the separators between lines, and
-    the edge policy belong to #10, not to this contract.
+  - A serialized window has several slices, possibly partial at the window edges. The text range of a
+    partial slice must come from a reliable alignment. No window builder exists yet
+    ([#10](https://github.com/michal-hradis/pero_training/issues/10)).
 - `context_width`: input columns `[0, context_width)` are **model input**: the slices plus the margins
   and gaps around them. Columns at or beyond `context_width` are **batch padding**, which is always on the
   right.
 
-Two different extents follow from this, and they must not be confused:
+Two different extents follow from this:
 
 | Extent | Meaning | Used for |
 |---|---|---|
 | **context** `[0, context_width)` | what the model sees, margins and gaps included | attention masks, CTC input lengths, `VisualSequence.lengths` |
 | **content** (the slices) | where text actually is | alignment, positions, window text selection |
 
-Margins are deliberate context, not padding: PERO, for example, adds 32 px on each side of a line, and its
-CTC networks output frames (blanks) for them. Because padding is only on the right, valid visual tokens
-always form a prefix, and the standard prefix-length conventions of PyTorch CTC and attention apply.
+Margins are context, not padding: PERO, for example, adds 32 px on each side of a line, and its CTC networks
+output blanks for them. Because padding is only on the right, valid visual tokens always form a prefix, as
+PyTorch's CTC and attention expect.
 
 Example: a line with 32 px left margin, 32 px of content and 32 px right margin, in a batch padded to
 128 px, at stride 4 with token `t` centred at `2 + 4t`: tokens 0–23 are context (`lengths = 24`), tokens
@@ -131,9 +129,8 @@ Example: a line with 32 px left margin, 32 px of content and 32 px right margin,
   `lengths[i]` are padding and ignored by losses. Special token IDs (CTC blank, BOS, EOS, PAD) are defined
   by the tokenizer, never by the data.
 
-Length tensors must be int64 `[B]`. Their range (`0 ≤ length ≤ size`) is checked for CPU tensors only, so
-validation never forces a GPU synchronization inside a forward pass; build them on the CPU in the data
-pipeline.
+Length tensors must be int64 `[B]`. Build them on the CPU: their range is checked only there, to avoid GPU
+synchronization.
 
 ## Visual sequences
 

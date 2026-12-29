@@ -2,7 +2,7 @@
 
 A checkpoint is a ``torch.save`` dict of plain data and tensors, loaded with ``weights_only=True`` (no
 code is unpickled). Training state (optimizer, step) may be added under ``training`` by the trainer.
-The self-contained inference bundle for export is a separate format (#9).
+The self-contained inference bundle for export is a separate format (docs/export.md).
 """
 
 from __future__ import annotations

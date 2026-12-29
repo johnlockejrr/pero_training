@@ -9,7 +9,8 @@ Both croppers get the same PAGE XML lines (baselines and ``heights_v2``) and set
 (``line_height`` mode, no margins). PERO's crops come from ``tests/pero_engine/crop_pages.py`` and each
 engine's transcripts from ``tests/pero_engine/run_engine.py``, both run by the unmodified pero-ocr in its
 own environment. Reports width differences, the mean absolute pixel difference over the common width, and
-the CER of every engine on both crop sets (diplomatic, NFC). See docs/export.md.
+the CER of every engine on both crop sets (diplomatic, NFC). Results:
+docs/experiments/2026_12_25_line_cropper_comparison.md.
 """
 
 from __future__ import annotations

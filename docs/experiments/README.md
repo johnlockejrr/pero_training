@@ -1,0 +1,29 @@
+# Experiments
+
+One dated report per experiment. Guides link here for evidence; they do not repeat the numbers.
+
+| Report | Outcome |
+|---|---|
+| [2026-12-29 PAGE glyph alignment on B-MOD](2026_12_29_page_glyph_alignment_on_bmod.md) | 515,400 lines prepared, none skipped; 15,897 of 15,898 injected glyph alignments recovered. |
+| [2026-12-25 CTC alignment accuracy](2026_12_25_ctc_alignment_accuracy.md) | Boundaries within 4 px for 95% of synthetic units; 4,398 of 4,415 Brno lines aligned. |
+| [2026-12-25 Encoder–decoder from scratch](2026_12_25_encoder_decoder_from_scratch.md) | 1.5% CER on rendered strings, but about 89% on Brno handwriting. Cause open. |
+| [2026-12-25 PERO export parity](2026_12_25_pero_export_parity.md) | The export runs in unmodified PERO OCR with the same CER as our engine-layout evaluation (3.80%). |
+| [2026-12-25 Line cropper comparison](2026_12_25_line_cropper_comparison.md) | Our crops match PERO's with `INTERP = 2`; PERO's default `INTERP = 0` breaks some lines. |
+| [2026-12-25 Fine-tuning the universal CTC model](2026_12_25_finetune_universal_ctc_on_brno.md) | Brno validation CER 4.34% → 3.76% in 1,500 steps. |
+| [2026-12-25 Training throughput](2026_12_25_training_throughput.md) | 720 lines/s on an RTX 4090 at batch 128; small batches are CPU-bound. |
+| [2026-12-24 Legacy CTC import](2026_12_24_legacy_ctc_import_parity.md) | Imported PERO weights give identical logits. |
+| [2026-12-24 Augmentation cost](2026_12_24_augmentation_cost.md) | 1,300–1,400 lines/s per CPU core; 4.4 ms per batch on the GPU. |
+| [2026-12-24 Crop margins](2026_12_24_crop_margins.md) | Margins leave the plain crop unchanged up to JPEG noise and add 29% to the size of Brno_HWR. |
+| [2026-12-24 Data loading throughput](2026_12_24_data_loading_throughput.md) | 4,600–6,750 lines/s with 8 workers; the 10M-line index starts in 1.6 s. |
+
+## Adding a report
+
+1. Copy [TEMPLATE.md](TEMPLATE.md) to `YYYY_MM_DD_goal_of_the_experiment.md`: the date the experiment was
+   run, then its goal in a few words.
+2. Put configs, scripts, small plots or tables in a directory with the same name, without `.md`, and link
+   them from the report. Datasets, weights, run outputs and private paths stay out of the repository.
+3. Add a row at the top of the table above.
+4. If the result changes a default, a recommendation or a known limit, update the guide and link the report.
+
+Report failed and inconclusive experiments too. A finished report is a record: correct errors in it, but
+describe a repeated or extended experiment in a new report that links to the old one.
