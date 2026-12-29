@@ -17,7 +17,8 @@ One issue → one branch → one pull request.
 6. **Update.** Push fixes to the same branch and answer every finding: fixed (with the commit), or not, with the
    reason. New ideas become new issues.
 7. **Merge or re-review.**
-   - Merge when every blocking finding is resolved, CI is green and nothing new turned up.
+   - Ready to merge: every blocking finding is resolved, CI is green and nothing new turned up. **The maintainer
+     decides each merge**; an agent reports the pull request as ready and merges only when asked to.
    - Otherwise ask for a re-review: a finding is disputed, a fix changed the design, or the update goes beyond the
      findings. Then repeat from step 6.
 8. **After the merge**, delete the branch, close the issue if it is still open, and tick it in the
