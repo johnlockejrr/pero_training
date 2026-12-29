@@ -255,7 +255,9 @@ def test_failed_and_partial_lines(synthetic: list[LineRecord]) -> None:
     assert outside.alignment.status is AlignmentStatus.PARTIAL
     assert outside.alignment.spans[0].text_start == 1
     assert all(span.x_end > span.x_start for span in outside.alignment.spans)
-    assert outside.alignment.text_within(0, record.width)[0] == 1  # type: ignore[index]
+    # The first span starts at the crop edge, so the uncovered character lies outside every window.
+    assert outside.alignment.spans[0].x_start == 0
+    assert outside.alignment.text_within(0, record.width) == (1, len(record.text) + 1)
     lone = CtcAligner(characters, NFC, frames.line_height, "oracle", AlignmentSettings(max_cer=1000))
     (failed,) = lone.align(padded, [characters[extra]], batch.placements)
     assert failed.reason == FailureReason.OUTSIDE_CROP and not failed.alignment.spans
