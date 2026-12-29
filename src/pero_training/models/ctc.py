@@ -49,6 +49,13 @@ class CtcOutput:
         return self.offset + frame * self.stride
 
 
+def frame_logits(output: nn.Conv1d, sequence: VisualSequence) -> CtcOutput:
+    """Per-frame CTC logits of an encoder ``sequence`` (padding zeroed) by the convolution ``output``."""
+    features = sequence.features.masked_fill(sequence.padding_mask()[..., None], 0.0)
+    logits = output(features.transpose(1, 2)).transpose(1, 2)
+    return CtcOutput(logits, sequence.lengths, sequence.stride, sequence.offset)
+
+
 class CtcModel(nn.Module):
     def __init__(self, config: ModelConfig, classes: int) -> None:
         super().__init__()
@@ -71,10 +78,7 @@ class CtcModel(nn.Module):
         return sequence
 
     def forward(self, images: torch.Tensor, context_widths: torch.Tensor) -> CtcOutput:
-        sequence = self.encode(images, context_widths)
-        features = sequence.features.masked_fill(sequence.padding_mask()[..., None], 0.0)
-        logits = self.output(features.transpose(1, 2)).transpose(1, 2)
-        return CtcOutput(logits, sequence.lengths, sequence.stride, sequence.offset)
+        return frame_logits(self.output, self.encode(images, context_widths))
 
 
 def required_frames(ids: torch.Tensor, lengths: torch.Tensor) -> torch.Tensor:
