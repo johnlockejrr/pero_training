@@ -87,6 +87,9 @@ data:
   group, and `validation/step_XXXXXXXX/` gets `windows.jsonl`; `metrics.json` has them under `windows`. The best
   checkpoint is still chosen by the CER of the lines.
 - **Logged throughput** counts a window as one sample (`lines_per_s`).
+- **Evidence:** with `fraction: 0.5` on B-MOD the small encoder–decoder reads windows at 0.96% CER with 99.95%
+  correct line counts, for 0.03 points of single-line CER
+  ([report](experiments/2026_12_30_window_training_on_bmod.md)).
 
 ## Evaluation
 
