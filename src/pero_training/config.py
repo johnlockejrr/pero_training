@@ -471,6 +471,11 @@ class DatasetEntry(Section):
         "in the dataset); every source with training lines must be listed. Default: lines are drawn "
         "uniformly from the whole dataset.",
     )
+    alignments: Path | None = Field(
+        None,
+        description="Alignment set of this dataset (pero-training data align). Windows (data.windows) "
+        "use only lines with an alignment: from this set or stored with the records (PAGE geometry).",
+    )
     train_splits: tuple[str, ...] = Field(("train",), description="Splits used for training (may be empty).")
     validation_splits: tuple[str, ...] = Field((), description="Splits used for validation (may be empty).")
 
@@ -482,6 +487,34 @@ class DatasetEntry(Section):
             if not any(w > 0 for w in self.source_weights.values()):
                 raise ValueError("at least one source weight must be positive")
         return self
+
+
+class WindowsConfig(Section):
+    """Multi-line windows in training and validation (see pero_training/data/windows.py and
+    docs/windows.md). Lengths in model-input columns unless noted. Lines of a window are joined by a line
+    break (``\\n``), which is added to the vocabulary of new models that use windows."""
+
+    fraction: float = Field(
+        0.0, ge=0, le=1, description="Share of training batches that are window batches (0 = none)."
+    )
+    width: int = Field(3072, gt=0, description="Window width (at most; the rest is right padding).")
+    gap: int = Field(32, ge=0, description="Black columns between neighbouring lines.")
+    min_lines: int = Field(2, ge=1, description="Windows showing fewer lines are rejected.")
+    edge_margin: float = Field(
+        0.1, ge=0, description="Least distance of a cut from the characters' spans (line heights)."
+    )
+    min_confidence: float = Field(
+        0.5, ge=0, le=1, description="Least alignment confidence of the characters on both sides of a cut."
+    )
+    max_samples: int | None = Field(
+        None,
+        gt=0,
+        description="Windows per batch (default: as many as data.max_pixels allows, at most "
+        "data.max_samples).",
+    )
+    validation_windows: int = Field(
+        0, ge=0, description="Windows drawn from the validation lines and evaluated at each validation."
+    )
 
 
 class DataConfig(Section):
@@ -502,6 +535,7 @@ class DataConfig(Section):
     pool_size: int = Field(2048, gt=0, description="Samples sorted by width together when forming batches.")
     block_size: int = Field(1, gt=0, description="Shuffle blocks of consecutive samples (read locality).")
     replacement: bool = Field(False, description="Draw samples with replacement instead of per-pass.")
+    windows: WindowsConfig = WindowsConfig()
 
     @model_validator(mode="after")
     def _unique_names(self) -> DataConfig:
@@ -509,6 +543,11 @@ class DataConfig(Section):
         if len(set(names)) != len(names):
             raise ValueError(f"dataset names must be unique, got {names}")
         return self
+
+    @property
+    def uses_windows(self) -> bool:
+        """Whether training or validation uses windows (and the model needs the line separator)."""
+        return self.windows.fraction > 0 or self.windows.validation_windows > 0
 
 
 class OptimizerConfig(Section):
@@ -538,6 +577,50 @@ class ClearMLConfig(Section):
     offline: bool = Field(False, description="Record locally without a server (ClearML offline mode).")
 
 
+class LoraConfig(Section):
+    """LoRA adapters (see pero_training/models/lora.py): the selected linear layers learn a low-rank update
+    ``alpha / rank * B @ A``; every other original parameter is frozen unless listed in ``trainable``."""
+
+    rank: int = Field(8, gt=0)
+    alpha: float = Field(16.0, gt=0)
+    dropout: float = Field(0.0, ge=0, lt=1, description="Dropout on the input of the low-rank update.")
+    targets: tuple[str, ...] = Field(
+        ("encoder.core.layers.*", "decoder.layers.*"),
+        min_length=1,
+        description="Glob patterns over module names selecting the linear layers that get adapters.",
+    )
+    trainable: tuple[str, ...] = Field(
+        (), description="Parameter name prefixes trained besides the adapters (e.g. decoder.output)."
+    )
+
+
+class FinetuneConfig(Section):
+    """What a run changes of its starting model (see docs/training.md#fine-tuning). Parameters are named as
+    in the model's ``named_parameters()``, e.g. ``backbone.layers.0``, ``encoder``, ``decoder.output``;
+    a prefix selects whole components (``encoder`` selects ``encoder.*``)."""
+
+    freeze: tuple[str, ...] = Field(
+        (), description="Parameter name prefixes not to train; BatchNorm statistics in them are kept as well."
+    )
+    lr_scale: dict[str, float] = Field(
+        default_factory=dict,
+        description="Learning rate factors by parameter name prefix (the longest matching prefix applies).",
+    )
+    extend_vocabulary: bool = Field(
+        False,
+        description="--init: append the symbols of training.vocabulary that the checkpoint lacks (and the "
+        "line separator of windows) and resize the output layers; existing symbols keep their weights.",
+    )
+
+    lora: LoraConfig | None = Field(None, description="LoRA adapters (default: none).")
+
+    @model_validator(mode="after")
+    def _positive_scales(self) -> FinetuneConfig:
+        if any(scale < 0 for scale in self.lr_scale.values()):
+            raise ValueError("lr_scale factors must not be negative (0 trains nothing; use freeze)")
+        return self
+
+
 class TrainingConfig(Section):
     """The training loop (see pero_training/training and docs/training.md). Steps are optimizer steps;
     each consumes ``accumulate`` batches on every rank."""
@@ -565,6 +648,7 @@ class TrainingConfig(Section):
     )
     tf32: bool = Field(True, description="Allow TF32 matrix multiplications and convolutions on GPUs.")
     clearml: ClearMLConfig = ClearMLConfig()
+    finetune: FinetuneConfig = FinetuneConfig()
 
 
 class Config(Section):

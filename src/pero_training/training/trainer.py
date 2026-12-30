@@ -36,7 +36,15 @@ import torch
 
 from pero_training.augment import PixelAugmenter, model_input
 from pero_training.config import Config, _leaves, dump_config
+from pero_training.data.windows import WindowCollator
 from pero_training.evaluation import EvaluationSettings, evaluate_recognizer, gather, summarize
+from pero_training.evaluation.windows import (
+    draw_windows,
+    evaluate_windows,
+    gather_windows,
+    summarize_windows,
+    window_record,
+)
 from pero_training.models import (
     build_model,
     build_recognizer,
@@ -44,15 +52,37 @@ from pero_training.models import (
     load_checkpoint,
     save_checkpoint,
 )
+from pero_training.models.finetune import (
+    _matches,
+    check_prefixes,
+    extend_vocabulary,
+    extended_symbols,
+    freeze,
+    parameter_groups,
+    train_mode,
+    trainable_counts,
+)
+from pero_training.models.lora import (
+    apply_lora,
+    load_lora_state,
+    lora_state,
+    merged_state_dict,
+    state_fingerprint,
+)
 from pero_training.text.normalization import NormalizationPolicy
 from pero_training.text.tokenizer import CharTokenizer
 from pero_training.training.data import (
+    LINE_SEPARATOR,
     RunData,
+    check_window_tokenizer,
+    load_vocabulary,
     new_tokenizer,
     open_mixture,
     select_run_data,
     training_loader,
     validation_limits,
+    validation_windows,
+    windows_per_batch,
 )
 from pero_training.training.report import ClearMLReporter, LocalReporter, NullReporter, Reporters
 from pero_training.training.step import build_objective, learning_rate, optimizer_step
@@ -94,6 +124,7 @@ RESUMABLE = (
     "data.workers",
     "evaluation.examples",
     "data.datasets.*.path",
+    "data.datasets.*.alignments",  # moved with its dataset; its content is in the data fingerprint
 )
 
 
@@ -104,9 +135,8 @@ def _flatten(config: Config) -> dict[str, Any]:
     flat["data.datasets"] = [d["name"] for d in datasets]  # names and order
     for entry in datasets:
         for key, value in entry.items():
-            flat[f"data.datasets.*.{key}" if key == "path" else f"data.datasets.{entry['name']}.{key}"] = (
-                value
-            )
+            paths = ("path", "alignments")
+            flat[f"data.datasets.*.{key}" if key in paths else f"data.datasets.{entry['name']}.{key}"] = value
     return flat
 
 
@@ -116,6 +146,14 @@ def resume_changes(stored: Config, new: Config) -> list[str]:
     old, current = _flatten(stored), _flatten(new)
     changed = sorted(k for k in old.keys() | current.keys() if old.get(k) != current.get(k))
     return [k for k in changed if not any(k == p or k.startswith(p + ".") for p in RESUMABLE)]
+
+
+def finish_distributed() -> None:
+    """End a distributed run: wait for all ranks, then destroy the process group, so no communication
+    thread is alive when a rank's process exits (Lightning Fabric leaves the group open)."""
+    if torch.distributed.is_available() and torch.distributed.is_initialized():
+        torch.distributed.barrier()
+        torch.distributed.destroy_process_group()
 
 
 def make_fabric(config: Config) -> Any:
@@ -162,15 +200,8 @@ def environment(fabric: Any) -> dict[str, Any]:
     }
 
 
-def _parameter_groups(model: torch.nn.Module, weight_decay: float) -> list[dict[str, Any]]:
-    """Weight decay for weight matrices and kernels only, not for biases and normalization parameters."""
-    decay = [p for p in model.parameters() if p.requires_grad and p.ndim >= 2]
-    other = [p for p in model.parameters() if p.requires_grad and p.ndim < 2]
-    return [{"params": decay, "weight_decay": weight_decay}, {"params": other, "weight_decay": 0.0}]
-
-
 class Trainer:
-    """Train a CTC model with ``config`` into ``output`` (see the module docs). ``fabric`` must be
+    """Train a model with ``config`` into ``output`` (see the module docs). ``fabric`` must be
     launched; every rank constructs a Trainer and calls :meth:`fit`."""
 
     def __init__(
@@ -195,8 +226,19 @@ class Trainer:
             raise TrainingError("--resume and --init are exclusive")
         if init_encoder is not None and (resume or init is not None):
             raise TrainingError("--init-encoder starts a new model: it excludes --resume and --init")
+        if config.training.finetune.lora is not None and not resume and init is None:
+            raise TrainingError(
+                "training.finetune.lora adapts a trained model: give it with --init (with --init-encoder or "
+                "without a checkpoint, the adapters would sit on randomly initialized layers)"
+            )
+        if config.training.finetune.extend_vocabulary and not resume and init is None:
+            raise TrainingError(
+                "training.finetune.extend_vocabulary extends the vocabulary of an --init checkpoint; "
+                "a new model gets its vocabulary from training.vocabulary"
+            )
 
         self.state = TrainingState(world_size=self.world_size)
+        self.extension: dict[str, Any] = {}
         stored = None
         if resume or init is not None:
             stored = load_checkpoint(latest if resume else Path(init), "cpu")  # type: ignore[arg-type]
@@ -212,6 +254,8 @@ class Trainer:
                     )
             tokenizer = stored.tokenizer
             model = stored.model
+            if init is not None and config.training.finetune.extend_vocabulary:
+                model, tokenizer = self._extend_vocabulary(config, model, tokenizer)
         else:
             tokenizer = new_tokenizer(config)
             torch.manual_seed(config.run.seed)
@@ -219,14 +263,22 @@ class Trainer:
             if init_encoder is not None:
                 copied = initialize_encoder(model, tokenizer, config, load_checkpoint(init_encoder, "cpu"))
                 fabric.print(f"initialized {', '.join(copied)} from {init_encoder}")
+        check_window_tokenizer(config, tokenizer)
+        self.frozen = freeze(model, config.training.finetune.freeze)
+        self._check_new_rows_train(model)
+        self.lora: dict[str, Any] | None = None
+        if config.training.finetune.lora is not None:
+            saved_lora = stored.training.get("lora") if resume and stored and stored.training else None
+            self.lora = self._apply_lora(config, model, saved_lora)
         self.config, self.tokenizer, self.model = config, tokenizer, model
         training = config.training
         if self.device.type == "cuda" and training.tf32:
             torch.set_float32_matmul_precision("high")  # TF32 matmuls; cuDNN convolutions use TF32 by default
 
         self.data: RunData = select_run_data(config, open_mixture(config))
+        self.validation_windows = validation_windows(config, self.data)
         optimizer = torch.optim.AdamW(
-            _parameter_groups(model, training.optimizer.weight_decay),
+            parameter_groups(model, training.optimizer.weight_decay, training.finetune.lr_scale),
             lr=training.optimizer.lr,
             betas=training.optimizer.betas,
             eps=training.optimizer.eps,
@@ -236,7 +288,9 @@ class Trainer:
             saved = stored.training
             self.state = TrainingState(**saved["state"])
             if saved["data_fingerprint"] != self.data.mixture.fingerprint():
-                raise TrainingError("cannot resume: the training data changed (dataset fingerprints differ)")
+                raise TrainingError(
+                    "cannot resume: the training data changed (dataset or alignment fingerprints differ)"
+                )
             if self.state.world_size != self.world_size:
                 fabric.print(
                     f"warning: resuming with world size {self.world_size} (was {self.state.world_size}); "
@@ -263,6 +317,98 @@ class Trainer:
                 reporters.append(ClearMLReporter(training.clearml, name, config.model_dump(mode="json")))
             self.reporter = Reporters(reporters)
 
+    def _extend_vocabulary(
+        self, config: Config, model: Any, tokenizer: CharTokenizer
+    ) -> tuple[Any, CharTokenizer]:
+        """``training.finetune.extend_vocabulary``: append the symbols of ``training.vocabulary`` and the
+        line separator of windows that the checkpoint lacks (`pero_training.models.finetune`)."""
+        wanted = list(load_vocabulary(config.training.vocabulary)) if config.training.vocabulary else []
+        if config.data.uses_windows:
+            wanted.append(LINE_SEPARATOR)
+        if not wanted:
+            raise TrainingError(
+                "training.finetune.extend_vocabulary has nothing to add: set training.vocabulary (or train "
+                "with windows, which add the line separator)"
+            )
+        added = extended_symbols(tokenizer, wanted)
+        if not added:
+            self.fabric.print("extend_vocabulary: the checkpoint already has every symbol")
+            self.extension = {"added_symbols": []}
+            return model, tokenizer
+        extended = CharTokenizer.from_dict(
+            {**tokenizer.to_dict(), "vocabulary": [*tokenizer.vocabulary.symbols, *added]}
+        )
+        torch.manual_seed(config.run.seed)  # the rows of the new symbols: reproducible
+        model, resized = extend_vocabulary(model, config.model, tokenizer, extended)
+        self.extension = {"added_symbols": added, "resized_parameters": resized}
+        self.fabric.print(
+            f"extended the vocabulary by {len(added)} symbols {added!r}; resized {', '.join(resized)}"
+        )
+        return model, extended
+
+    def _apply_lora(self, config: Config, model: Any, saved: dict[str, Any] | None) -> dict[str, Any]:
+        """Freeze the original parameters (except ``lora.trainable``) and add the adapters. A resumed run
+        restores the adapters and the original weights of the adapted layers (its checkpoint's model has
+        the merged weights)."""
+        lora = config.training.finetune.lora
+        assert lora is not None
+        check_prefixes(model, lora.trainable, "training.finetune.lora.trainable")
+        base = saved["base_fingerprint"] if saved is not None else state_fingerprint(model.state_dict())
+        # The rows of symbols added by extend_vocabulary must train (stored for --resume).
+        resized = (
+            list(saved.get("resized_parameters", []))
+            if saved is not None
+            else list(self.extension.get("resized_parameters", []))
+        )
+        others = [
+            name
+            for name, _ in model.named_parameters()
+            if name not in resized and not any(_matches(name, p) for p in lora.trainable)
+        ]
+        freeze(model, others)
+        torch.manual_seed(config.run.seed)  # adapter initialization: reproducible
+        adapted = apply_lora(model, lora.targets, lora.rank, lora.alpha, lora.dropout)
+        overlap = [n for n in adapted if any(_matches(n, p) for p in config.training.finetune.freeze)]
+        if overlap:
+            raise TrainingError(
+                f"training.finetune.freeze covers layers that lora.targets adapt ({', '.join(overlap[:3])}"
+                f"{', ...' if len(overlap) > 3 else ''}); narrow the targets or the frozen prefixes"
+            )
+        if saved is not None:
+            load_lora_state(model, saved["state"])
+        trains_others = any(
+            p.requires_grad
+            for n, p in model.named_parameters()
+            if not n.rsplit(".", 1)[-1].startswith("lora_")
+        )
+        self.fabric.print(f"LoRA rank {lora.rank} on {len(adapted)} linear layers")
+        return {
+            "base_fingerprint": base,
+            "adapted": adapted,
+            "resized_parameters": resized,
+            "adapter_only": not trains_others,
+        }
+
+    def _check_new_rows_train(self, model: Any) -> None:
+        """The parameters resized by ``extend_vocabulary`` hold the rows of the new symbols: they must
+        train, or the new symbols keep their random initialization."""
+        parameters = dict(model.named_parameters())
+        frozen = [
+            n
+            for n in self.extension.get("resized_parameters", [])
+            if n in parameters and not parameters[n].requires_grad
+        ]
+        if frozen:
+            raise TrainingError(
+                f"training.finetune.freeze covers {', '.join(frozen)}, which hold the rows of the added "
+                f"symbols {self.extension['added_symbols']!r}; they would keep their random initialization"
+            )
+
+    def _train_mode(self) -> None:
+        """Training mode, except BatchNorm layers of frozen parameters (their statistics are kept)."""
+        self.train_model.train()
+        train_mode(self.model)
+
     # Run information and checkpoints -----------------------------------------------------------------
 
     def _write_run_info(
@@ -286,6 +432,11 @@ class Trainer:
                     "size": self.tokenizer.layout.size,
                 },
                 "parameters": sum(p.numel() for p in self.model.parameters()),
+                "finetune": {
+                    **trainable_counts(self.model),
+                    **self.extension,
+                    **({"lora": {k: v for k, v in self.lora.items()}} if self.lora else {}),
+                },
             }
         )
         temporary = path.with_name("run.json.tmp")
@@ -306,7 +457,9 @@ class Trainer:
                     "optimizer": self.optimizer.state_dict(),
                     "data_fingerprint": self.data.mixture.fingerprint(),
                     "tokenizer_fingerprint": tokenizer_fingerprint(self.tokenizer),
+                    **({"lora": {**self.lora, "state": lora_state(self.model)}} if self.lora else {}),
                 },
+                state_dict=merged_state_dict(self.model) if self.lora else None,
             )
             self.reporter.text(f"[checkpoint] step {self.state.step} {path}")
         self.fabric.barrier()
@@ -337,17 +490,40 @@ class Trainer:
                 world_size=self.world_size,
             )
         finally:
-            self.model.train()
+            self._train_mode()
         evaluation = gather(evaluation)
+        windows = self._validate_windows(recognizer)
         if not evaluation.lines:
             raise TrainingError(
                 f"validation evaluated no line: all {len(self.data.validation)} lines exceed the batch "
                 "limits (raise data.validation_max_pixels)"
             )
         summary = summarize(evaluation, self.settings)
+        if windows is not None:
+            summary["windows"] = summarize_windows(windows)
         if self.fabric.is_global_zero:
-            self._write_validation(summary, evaluation)
+            self._write_validation(summary, evaluation, windows)
         return summary
+
+    def _validate_windows(self, recognizer: Any) -> list[Any] | None:
+        """Scored validation windows of all ranks (each rank recognizes its part), or None."""
+        if self.validation_windows is None:
+            return None
+        count = self.config.data.windows.validation_windows
+        windows = draw_windows(self.validation_windows, count, self.rank, self.world_size)
+        collator = WindowCollator(self.validation_windows.settings, self.config.preprocessing.channel_order)
+        try:
+            results, _ = evaluate_windows(
+                recognizer,
+                windows,
+                collator,
+                windows_per_batch(self.config),
+                self.device,
+                self.settings.policy,
+            )
+        finally:
+            self._train_mode()
+        return gather_windows(results)
 
     def synchronize_buffers(self) -> None:
         """Copy the buffers (BatchNorm running statistics) of rank 0 to all ranks. DDP broadcasts them at
@@ -357,13 +533,29 @@ class Trainer:
             for buffer in self.model.buffers():
                 torch.distributed.broadcast(buffer.data, src=0)
 
-    def _write_validation(self, summary: dict[str, Any], evaluation: Any) -> None:
+    def _write_validation(
+        self, summary: dict[str, Any], evaluation: Any, windows: list[Any] | None = None
+    ) -> None:
         import cv2
 
         from pero_training.evaluation.report import render_examples, worst_lines, write_results
 
         directory = self.output / "validation" / f"step_{self.state.step:08d}"
         write_results(directory, summary, evaluation, self.settings)
+        if windows is not None:
+            with (directory / "windows.jsonl").open("w", encoding="utf-8") as file:
+                for result in windows:
+                    file.write(json.dumps(window_record(result), ensure_ascii=False) + "\n")
+            window_metrics = summary["windows"]
+            self.reporter.scalars(
+                self.state.step,
+                "validation_windows",
+                {
+                    k: window_metrics[k]
+                    for k in ("cer", "cer_without_breaks", "line_count_accuracy", "line_cer")
+                    if window_metrics[k] is not None
+                },
+            )
         overall = summary["metrics"]["diplomatic"]["overall"]
         values = {k: overall[k] for k in ("cer", "wer", "line_accuracy")}
         values.update(evaluated=summary["evaluated"], too_large=summary["excluded"].get("too_large", 0))
@@ -397,7 +589,7 @@ class Trainer:
             config, self.data, self.rank, self.world_size, self.state.batches, pin_memory=cuda
         )
         batches = iter(loader)
-        self.train_model.train()
+        self._train_mode()
         self.reporter.text(
             f"training {sum(p.numel() for p in self.model.parameters()):,} parameters on {self.world_size} "
             f"process(es), {fabric.strategy.precision.precision}; {len(self.data.train):,} training lines "
