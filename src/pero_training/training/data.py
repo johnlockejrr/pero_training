@@ -138,6 +138,14 @@ class RunData:
                     "lines": len(dataset),
                     "train": int((datasets[self.train] == number).sum()),
                     "validation": int((datasets[self.validation] == number).sum()),
+                    **(
+                        {
+                            "alignments": str(dataset.alignments.path.resolve()),
+                            "alignments_fingerprint": dataset.alignments.fingerprint(),
+                        }
+                        if dataset.alignments is not None
+                        else {}
+                    ),
                 }
                 for number, (name, dataset) in enumerate(
                     zip(self.mixture.names, self.mixture.datasets, strict=True)

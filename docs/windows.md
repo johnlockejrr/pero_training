@@ -73,6 +73,8 @@ data:
 - **Batches.** A share `fraction` of the training batches are window batches; whether batch `n` of a rank is one is
   drawn from the seed, the rank and `n`, so `--resume` continues the same stream. A window batch has
   `max_samples` windows, by default as many as `data.max_pixels` allows (at most `data.max_samples`).
+- **Resume.** The alignment set may move with its dataset (`alignments` may change like `path`). Its content is part
+  of the data fingerprint, so aligning again, also in place, makes `--resume` refuse the run.
 - **Lines.** Windows use the training lines that have alignment spans, from the dataset's alignment set
   (`alignments`) or stored with the records (PAGE word and glyph geometry). Unaligned lines separate their
   neighbours, so no window is rejected for them. Starts are drawn uniformly over the columns of all such lines;
@@ -114,3 +116,8 @@ The prediction is split at line breaks like the label, and each line is compared
 | `missing_breaks`, `extra_breaks` | the differences in the number of lines, summed over the windows |
 | `line_cer` | line-by-line CER of the windows with the right number of lines (`line_cer_windows`) |
 | `exact_windows` | windows read without any error |
+
+`metrics.json` also records the alignment set and its fingerprint and `min_confidence`, which decide what is drawn,
+and `unterminated_windows`: windows whose output reached the decoder's token limit `model.decoder.max_length`
+(`max_output_tokens`) and was cut. A full window of printed text has a few hundred characters, so keep this limit
+well above the longest window text; cut windows count as errors.
