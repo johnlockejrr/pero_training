@@ -33,6 +33,10 @@ cu130 = ["torch>=2.5"]
 clearml = [
     "clearml>=1.16",
 ]
+# Hugging Face Transformers packaging (pero_training.hf, docs/export.md#hugging-face).
+hf = [
+    "transformers>=5.0",  # tested with 5.0.0 and 5.27.1
+]
 
 [project.scripts]
 pero-training = "pero_training.cli:main"
@@ -90,6 +94,17 @@ plugins = ["pydantic.mypy"]
 [[tool.mypy.overrides]]
 module = ["scipy.*", "clearml.*"]
 ignore_missing_imports = true
+
+[[tool.mypy.overrides]]
+module = ["transformers.*"]
+ignore_missing_imports = true
+
+# Transformers is optional and only partly typed: checked with or without it installed.
+[[tool.mypy.overrides]]
+module = ["pero_training.hf"]
+disallow_untyped_calls = false
+disallow_subclassing_any = false
+warn_unused_ignores = false
 
 [[tool.mypy.overrides]]
 module = ["torch.*"]

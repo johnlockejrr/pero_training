@@ -16,8 +16,8 @@ jobs:
       - uses: astral-sh/setup-uv@v6
         with:
           enable-cache: true
-      # CPU-only PyTorch keeps the job small; see docs/CONTRIBUTING.md.
-      - run: uv sync --locked --extra cpu
+      # CPU-only PyTorch keeps the job small; see docs/CONTRIBUTING.md. The optional hf extra is tested here.
+      - run: uv sync --locked --extra cpu --extra hf
       - run: uv run --no-sync ruff check .
       - run: uv run --no-sync ruff format --check .
       - run: uv run --no-sync mypy

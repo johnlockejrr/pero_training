@@ -921,6 +921,17 @@ def _model_export(args: argparse.Namespace) -> int:
         result: dict[str, Any] = {"output": args.output, "format": args.format}
         if args.format == "bundle":
             save_bundle(args.output, loaded.config, loaded.tokenizer, loaded.model, info)
+        elif args.format == "hf":
+            try:
+                from pero_training.hf import save_pretrained
+            except ImportError as error:
+                raise ExportError(f"--format hf needs the hf extra (uv sync --extra hf): {error}") from None
+            output = Path(args.output)
+            if output.exists() and (not output.is_dir() or any(output.iterdir())):
+                raise ExportError(
+                    f"{output} exists and is not an empty directory; export into a new directory"
+                )
+            save_pretrained(output, loaded.config, loaded.tokenizer, loaded.model)
         else:
             root = export_pero_engine(
                 args.output, loaded.config, loaded.tokenizer, loaded.model, info, args.python
@@ -969,15 +980,18 @@ def _add_model_commands(commands: argparse._SubParsersAction[argparse.ArgumentPa
     apply.add_argument("--output", required=True, help="merged checkpoint to write (.pt)")
     apply.set_defaults(handler=_model_apply_adapter)
     export = model_commands.add_parser(
-        "export", help="export a checkpoint as an inference bundle or a PERO OCR engine (docs/export.md)"
+        "export",
+        help="export a checkpoint as an inference bundle, a PERO OCR engine or a Hugging Face model "
+        "(docs/export.md)",
     )
     export.add_argument("checkpoint", help="model checkpoint (.pt) or inference bundle (directory)")
     export.add_argument("--output", required=True, help="output directory")
     export.add_argument(
         "--format",
-        choices=["bundle", "pero-ocr"],
+        choices=["bundle", "pero-ocr", "hf"],
         default="bundle",
-        help="bundle: native inference bundle; pero-ocr: ocr_engine.json + TorchScript (and the bundle)",
+        help="bundle: native inference bundle; pero-ocr: ocr_engine.json + TorchScript (and the bundle); "
+        "hf: Hugging Face Transformers directory (needs the hf extra)",
     )
     export.add_argument(
         "--python",

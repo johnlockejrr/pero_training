@@ -4,6 +4,7 @@
 pero-training model export runs/first/checkpoints/best.pt --output models/first             # inference bundle
 pero-training model export runs/first/checkpoints/best.pt --format pero-ocr --output models/first-pero \
     --python /path/to/pero-env/bin/python                                                    # PERO OCR engine
+pero-training model export runs/first/checkpoints/best.pt --format hf --output models/first-hf  # Hugging Face
 ```
 
 A **bundle** is the native format. A **PERO OCR engine** also holds the bundle, and the unmodified
@@ -25,6 +26,55 @@ otherwise PERO runs recurrent models about 13% slower on GPUs, and the export wa
 
 `load_model(path)` checks the version and checksum and rebuilds the model. The `crop` section describes the training
 data; the trainer [checks that](training.md#dataset-mixtures).
+
+## Hugging Face
+
+`--format hf` writes a [Transformers](https://huggingface.co/docs/transformers) directory: `config.json` (model type
+`pero_ocr`, holding the same inference sections and tokenizer as a bundle) and `model.safetensors`. It needs the
+optional extra `hf` (transformers 5; tested with 5.0.0 and 5.27.1). All model types work. pero-training is not on
+PyPI: in a checkout run `uv sync --extra hf`; elsewhere, e.g. to load an exported model,
+`pip install "pero-training[hf] @ git+https://github.com/michal-hradis/pero_training"`.
+
+```python
+import pero_training.hf  # registers the model type with the Auto API: no remote code
+from pero_training.hf import PeroOcrProcessor
+from transformers import AutoModel
+
+model = AutoModel.from_pretrained("models/first-hf")  # a local directory or a Hub ID
+processor = PeroOcrProcessor.from_pretrained("models/first-hf")
+inputs = processor(line_images)  # RGB uint8 arrays [H, W, 3] or PIL images, one per text line
+texts = processor.batch_decode(model.transcribe(**inputs))
+```
+
+- **Inputs:** the processor resizes each line crop to the model's line height, keeping its aspect ratio, with the
+  code of training and evaluation. The crops must be cut like the training data (the `crop` section in
+  `config.json`, [data preparation](data-preparation.md)).
+- **`model.transcribe`** decodes greedily like the native recognizers and returns token IDs and confidences.
+  `model(pixel_values, widths, decoder_input_ids=...)` returns the logits (`decoder_input_ids` only for
+  autoregressive models).
+- **Parity:** weights, preprocessing and transcriptions equal the native model's (`tests/test_hf.py`).
+- Upload with `model.save_pretrained` / `push_to_hub`, or copy the directory. Users install pero-training to load it.
+- **Not supported:** `model.generate()`, `pipeline(...)` and `AutoProcessor`. Use `transcribe` and
+  `PeroOcrProcessor`; the model is not a Transformers generation model and its processor is not registered.
+
+### Compatibility
+
+| Model type | Native bundle | PERO OCR 0.8.0 | Transformers | vLLM |
+|---|---|---|---|---|
+| `ctc` | yes | yes ([conditions](#compatible-models)) | yes | no: not a generative model |
+| `encoder_decoder` | yes | yes ([conditions](#compatible-models)) | yes | not supported |
+| `decoder_only` | yes | no | yes | deferred (below) |
+
+**vLLM** has not been tried. Serving `decoder_only` with it would take an out-of-tree model with its own
+multimodal processor, which would have to:
+
+- count a variable number of visual tokens per line (width / 8 for the reference model);
+- support attention that is bidirectional within the visual prefix and causal for text (`prefix_attention: causal`
+  avoids this);
+- use per-line positions.
+
+Transformers packaging alone does not provide this. It is worth doing only if measurements show a serving benefit
+over the native batched recognizer, which already caches keys and values.
 
 ## PERO OCR engine
 
