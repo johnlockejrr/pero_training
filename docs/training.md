@@ -126,7 +126,9 @@ training:
   and the decoder's embedding get one row per new symbol (seeded initialization); every existing row is copied,
   with special tokens (CTC blank, boundary, padding) moved behind the new symbols, so the model's outputs for the
   old symbols do not change (tested). Only appending is supported. `run.json` lists the added symbols and the
-  resized parameters. Without the option, the checkpoint's vocabulary is used as it is.
+  resized parameters. Without the option, the checkpoint's vocabulary is used as it is. It is an error without
+  `--init`, with nothing that could be added (no `training.vocabulary` and no windows), and when `freeze` covers a
+  resized parameter, whose new rows would keep their random initialization.
 - All of it is stored with the run, so `--resume` continues the same fine-tuning (the extended model is in the
   checkpoint).
 

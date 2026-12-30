@@ -209,6 +209,11 @@ class Trainer:
             raise TrainingError("--resume and --init are exclusive")
         if init_encoder is not None and (resume or init is not None):
             raise TrainingError("--init-encoder starts a new model: it excludes --resume and --init")
+        if config.training.finetune.extend_vocabulary and not resume and init is None:
+            raise TrainingError(
+                "training.finetune.extend_vocabulary extends the vocabulary of an --init checkpoint; "
+                "a new model gets its vocabulary from training.vocabulary"
+            )
 
         self.state = TrainingState(world_size=self.world_size)
         self.extension: dict[str, Any] = {}
@@ -238,6 +243,7 @@ class Trainer:
                 fabric.print(f"initialized {', '.join(copied)} from {init_encoder}")
         check_window_tokenizer(config, tokenizer)
         self.frozen = freeze(model, config.training.finetune.freeze)
+        self._check_new_rows_train(model)
         self.config, self.tokenizer, self.model = config, tokenizer, model
         training = config.training
         if self.device.type == "cuda" and training.tf32:
@@ -293,8 +299,14 @@ class Trainer:
         wanted = list(load_vocabulary(config.training.vocabulary)) if config.training.vocabulary else []
         if config.data.uses_windows:
             wanted.append(LINE_SEPARATOR)
+        if not wanted:
+            raise TrainingError(
+                "training.finetune.extend_vocabulary has nothing to add: set training.vocabulary (or train "
+                "with windows, which add the line separator)"
+            )
         added = extended_symbols(tokenizer, wanted)
         if not added:
+            self.fabric.print("extend_vocabulary: the checkpoint already has every symbol")
             self.extension = {"added_symbols": []}
             return model, tokenizer
         extended = CharTokenizer.from_dict(
@@ -307,6 +319,21 @@ class Trainer:
             f"extended the vocabulary by {len(added)} symbols {added!r}; resized {', '.join(resized)}"
         )
         return model, extended
+
+    def _check_new_rows_train(self, model: Any) -> None:
+        """The parameters resized by ``extend_vocabulary`` hold the rows of the new symbols: they must
+        train, or the new symbols keep their random initialization."""
+        parameters = dict(model.named_parameters())
+        frozen = [
+            n
+            for n in self.extension.get("resized_parameters", [])
+            if n in parameters and not parameters[n].requires_grad
+        ]
+        if frozen:
+            raise TrainingError(
+                f"training.finetune.freeze covers {', '.join(frozen)}, which hold the rows of the added "
+                f"symbols {self.extension['added_symbols']!r}; they would keep their random initialization"
+            )
 
     def _train_mode(self) -> None:
         """Training mode, except BatchNorm layers of frozen parameters (their statistics are kept)."""
