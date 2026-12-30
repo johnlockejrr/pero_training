@@ -97,6 +97,9 @@ sentence boundary and the text follow in the same sequence. The sequence encoder
 - **Export:** the native [bundle](export.md#inference-bundle) only; there is no PERO OCR engine for it.
 - **Reference model:** `configs/models/decoder_only_small.yaml`, the backbone of the encoder–decoder preset and 8
   layers of width 256, 9.0M parameters.
+- **Evidence:** on B-MOD a 9.8M decoder-only model reaches 2.75% CER against 2.22% for the encoder–decoder without
+  auxiliary CTC, and 1.19% with it ([report](experiments/2026_12_30_decoder_only_on_bmod.md)). Prefer the
+  encoder–decoder with auxiliary CTC.
 
 ## Checkpoints
 

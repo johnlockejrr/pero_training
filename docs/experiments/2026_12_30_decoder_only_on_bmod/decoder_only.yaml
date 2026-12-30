@@ -1,0 +1,42 @@
+format_version: 1
+run: {seed: 0}
+crop: {margin_vertical: 0.25, margin_horizontal: 0.125}
+augmentation: {preset: printed}
+evaluation: {examples: 20}
+data:
+  datasets:
+    - {name: bmod, path: /data/bmod/train, weight: 1.0, train_splits: [train]}
+    - {name: valid, path: /data/bmod/valid, weight: 0.0, train_splits: [], validation_splits: [valid]}
+  max_samples: 64
+  max_pixels: 6000000
+  workers: 8
+  validation_lines: 5000
+training:
+  steps: 20000
+  vocabulary: /data/bmod/vocabulary_ocr_engine.json
+  log_every: 100
+  eval_every: 2000
+  checkpoint_every: 2000
+  optimizer: {lr: 0.0003}
+  schedule: {type: cosine, warmup_steps: 1000, min_lr_ratio: 0.05}
+model:
+  type: decoder_only
+  prefix_attention: bidirectional
+  backbone:
+    type: vgg
+    blocks:
+      - {channels: 64, convs: 2, pool: [2, 2], activation: relu}
+      - {channels: 128, convs: 2, pool: [2, 2], activation: relu}
+      - {channels: 256, convs: 2, pool: [2, 2], activation: relu}
+      - {channels: 256, convs: 2, pool: [2, 1], activation: leaky_relu}
+    batch_norm: true
+    dropout: 0.1
+  encoder: {type: none}
+  decoder:
+    dim: 256
+    heads: 4
+    layers: 9
+    ff: 1024
+    dropout: 0.1
+    label_smoothing: 0.0
+    max_length: 256
