@@ -148,7 +148,8 @@ training:
 The linear layers matched by `targets` (glob patterns over module names, e.g. `decoder.layers.*.feed_forward.*`)
 learn a low-rank update `alpha / rank · B A` (`B` starts at zero, so training starts from the original model). Every
 other original parameter is frozen, except the prefixes in `trainable` (e.g. `decoder.output`). Transformer encoders
-and decoders have such layers; recurrent encoders and convolutions do not.
+and decoders have such layers; recurrent encoders and convolutions do not. The default targets fit encoder–decoder
+models; a [decoder-only](models.md#decoder-only) model's stack is `layers.*` (`targets: [layers.*]`).
 
 - **It needs `--init`:** adapters on a new or `--init-encoder` model would sit on random layers, so that is refused.
 - **`trainable`** applies to parameters outside the adapted layers. The weights of adapted layers always stay frozen,

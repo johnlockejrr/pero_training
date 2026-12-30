@@ -182,3 +182,15 @@ def test_trainer_runs_a_decoder_only_model(tmp_path: Path) -> None:
     summary = Trainer(config, tmp_path / "run", Fabric(accelerator="cpu", devices=1)).fit()
     assert summary["state"]["step"] == 3 and "cer" in summary["validation"]
     assert isinstance(load_checkpoint(tmp_path / "run/checkpoints/latest.pt").model, DecoderOnlyModel)
+
+
+def test_lora_adapts_the_decoder_only_stack() -> None:
+    from pero_training.models.lora import apply_lora
+
+    torch.manual_seed(0)
+    model = build_model(load_config(None, SEQ).model, tokenizer_for(["abc"])).eval()
+    images, widths, tokens = torch.rand(2, 3, 32, 40), torch.tensor([40, 21]), torch.tensor([[3, 0], [3, 1]])
+    with torch.no_grad():
+        before = model(images, widths, tokens).logits
+        adapted = apply_lora(model, ["layers.*"], 2, 4.0, 0.0)
+        assert len(adapted) == 2 * 5 and torch.equal(model(images, widths, tokens).logits, before)
