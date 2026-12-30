@@ -102,6 +102,36 @@ a checkpoint, with a fresh optimizer, schedule and data stream.
 **`--init-encoder CTC_CHECKPOINT`** starts a new encoder–decoder with the
 [encoder of a CTC model](models.md#encoder-from-a-ctc-model). Config and vocabulary are those of the new run.
 
+## Fine-tuning
+
+`training.finetune` says what a run changes of its starting model (`--init`, `--init-encoder`, or a new model).
+Parameters are named as in `model.named_parameters()`: `backbone.layers.0.weight`, `encoder...`, `output` (CTC),
+`decoder.embedding`, `decoder.output`, `ctc_output` (encoder–decoder). A prefix selects everything below it, and
+a prefix that selects nothing is an error.
+
+```yaml
+training:
+  finetune:
+    freeze: [backbone]             # not trained; BatchNorm statistics in it are kept too
+    lr_scale: {encoder: 0.1}       # learning rate factors; the longest matching prefix applies
+    extend_vocabulary: true        # --init: add missing symbols (see below)
+```
+
+- **Freezing** removes the parameters from the optimizer. Their BatchNorm layers stay in evaluation mode, so
+  the running statistics do not drift either. `run.json` reports trainable, frozen and total parameters.
+- **Learning-rate factors** multiply the schedule's rate per parameter group. A factor of 0 also stops weight
+  decay, but `freeze` is clearer.
+- **Vocabulary extension.** With `extend_vocabulary`, `--init` appends the symbols of `training.vocabulary` that
+  the checkpoint lacks, and the line separator `\n` if the run uses [windows](windows.md#training). Output layers
+  and the decoder's embedding get one row per new symbol (seeded initialization); every existing row is copied,
+  with special tokens (CTC blank, boundary, padding) moved behind the new symbols, so the model's outputs for the
+  old symbols do not change (tested). Only appending is supported. `run.json` lists the added symbols and the
+  resized parameters. Without the option, the checkpoint's vocabulary is used as it is. It is an error without
+  `--init`, with nothing that could be added (no `training.vocabulary` and no windows), and when `freeze` covers a
+  resized parameter, whose new rows would keep their random initialization.
+- All of it is stored with the run, so `--resume` continues the same fine-tuning (the extended model is in the
+  checkpoint).
+
 ## Distributed training
 
 `training.devices: N` runs DDP on one node, launched by the command itself. Each rank samples its own part of the

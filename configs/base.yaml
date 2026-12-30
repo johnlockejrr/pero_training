@@ -114,3 +114,7 @@ training:              # see docs/training.md; steps are optimizer steps
   max_skipped_steps: 100
   tf32: true
   clearml: {enabled: false, project: pero_training, task: null, offline: false}
+  finetune:            # see docs/training.md#fine-tuning
+    freeze: []         # parameter name prefixes, e.g. [backbone, encoder]
+    lr_scale: {}       # e.g. {backbone: 0.1}
+    extend_vocabulary: false
