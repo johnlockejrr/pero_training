@@ -64,7 +64,8 @@ def check_window_tokenizer(config: Config, tokenizer: CharTokenizer) -> None:
     if config.data.uses_windows and LINE_SEPARATOR not in tokenizer.vocabulary:
         raise ValueError(
             "data.windows needs the line separator (\\n) in the vocabulary, and the model of the checkpoint "
-            "does not have it; train a new model, or initialize its encoder (--init-encoder)"
+            "does not have it; set training.finetune.extend_vocabulary, train a new model, or initialize its "
+            "encoder (--init-encoder)"
         )
 
 

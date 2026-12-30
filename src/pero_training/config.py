@@ -564,6 +564,31 @@ class ClearMLConfig(Section):
     offline: bool = Field(False, description="Record locally without a server (ClearML offline mode).")
 
 
+class FinetuneConfig(Section):
+    """What a run changes of its starting model (see docs/training.md#fine-tuning). Parameters are named as
+    in the model's ``named_parameters()``, e.g. ``backbone.layers.0``, ``encoder``, ``decoder.output``;
+    a prefix selects whole components (``encoder`` selects ``encoder.*``)."""
+
+    freeze: tuple[str, ...] = Field(
+        (), description="Parameter name prefixes not to train; BatchNorm statistics in them are kept as well."
+    )
+    lr_scale: dict[str, float] = Field(
+        default_factory=dict,
+        description="Learning rate factors by parameter name prefix (the longest matching prefix applies).",
+    )
+    extend_vocabulary: bool = Field(
+        False,
+        description="--init: append the symbols of training.vocabulary that the checkpoint lacks (and the "
+        "line separator of windows) and resize the output layers; existing symbols keep their weights.",
+    )
+
+    @model_validator(mode="after")
+    def _positive_scales(self) -> FinetuneConfig:
+        if any(scale < 0 for scale in self.lr_scale.values()):
+            raise ValueError("lr_scale factors must not be negative (0 trains nothing; use freeze)")
+        return self
+
+
 class TrainingConfig(Section):
     """The training loop (see pero_training/training and docs/training.md). Steps are optimizer steps;
     each consumes ``accumulate`` batches on every rank."""
@@ -591,6 +616,7 @@ class TrainingConfig(Section):
     )
     tf32: bool = Field(True, description="Allow TF32 matrix multiplications and convolutions on GPUs.")
     clearml: ClearMLConfig = ClearMLConfig()
+    finetune: FinetuneConfig = FinetuneConfig()
 
 
 class Config(Section):

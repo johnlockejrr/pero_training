@@ -217,7 +217,7 @@ def optimizer_step(
             skipped="non_finite_gradient",
         )
     for group in optimizer.param_groups:
-        group["lr"] = lr
+        group["lr"] = lr * group.get("lr_scale", 1.0)
     optimizer.step()
     optimizer.zero_grad(set_to_none=True)
     return StepResult(loss, feasible, excluded, tokens, grad_norm=grad_norm, updated=True, extra=extra)

@@ -52,11 +52,21 @@ from pero_training.models import (
     load_checkpoint,
     save_checkpoint,
 )
+from pero_training.models.finetune import (
+    extend_vocabulary,
+    extended_symbols,
+    freeze,
+    parameter_groups,
+    train_mode,
+    trainable_counts,
+)
 from pero_training.text.normalization import NormalizationPolicy
 from pero_training.text.tokenizer import CharTokenizer
 from pero_training.training.data import (
+    LINE_SEPARATOR,
     RunData,
     check_window_tokenizer,
+    load_vocabulary,
     new_tokenizer,
     open_mixture,
     select_run_data,
@@ -173,13 +183,6 @@ def environment(fabric: Any) -> dict[str, Any]:
     }
 
 
-def _parameter_groups(model: torch.nn.Module, weight_decay: float) -> list[dict[str, Any]]:
-    """Weight decay for weight matrices and kernels only, not for biases and normalization parameters."""
-    decay = [p for p in model.parameters() if p.requires_grad and p.ndim >= 2]
-    other = [p for p in model.parameters() if p.requires_grad and p.ndim < 2]
-    return [{"params": decay, "weight_decay": weight_decay}, {"params": other, "weight_decay": 0.0}]
-
-
 class Trainer:
     """Train a model with ``config`` into ``output`` (see the module docs). ``fabric`` must be
     launched; every rank constructs a Trainer and calls :meth:`fit`."""
@@ -208,6 +211,7 @@ class Trainer:
             raise TrainingError("--init-encoder starts a new model: it excludes --resume and --init")
 
         self.state = TrainingState(world_size=self.world_size)
+        self.extension: dict[str, Any] = {}
         stored = None
         if resume or init is not None:
             stored = load_checkpoint(latest if resume else Path(init), "cpu")  # type: ignore[arg-type]
@@ -223,6 +227,8 @@ class Trainer:
                     )
             tokenizer = stored.tokenizer
             model = stored.model
+            if init is not None and config.training.finetune.extend_vocabulary:
+                model, tokenizer = self._extend_vocabulary(config, model, tokenizer)
         else:
             tokenizer = new_tokenizer(config)
             torch.manual_seed(config.run.seed)
@@ -231,6 +237,7 @@ class Trainer:
                 copied = initialize_encoder(model, tokenizer, config, load_checkpoint(init_encoder, "cpu"))
                 fabric.print(f"initialized {', '.join(copied)} from {init_encoder}")
         check_window_tokenizer(config, tokenizer)
+        self.frozen = freeze(model, config.training.finetune.freeze)
         self.config, self.tokenizer, self.model = config, tokenizer, model
         training = config.training
         if self.device.type == "cuda" and training.tf32:
@@ -239,7 +246,7 @@ class Trainer:
         self.data: RunData = select_run_data(config, open_mixture(config))
         self.validation_windows = validation_windows(config, self.data)
         optimizer = torch.optim.AdamW(
-            _parameter_groups(model, training.optimizer.weight_decay),
+            parameter_groups(model, training.optimizer.weight_decay, training.finetune.lr_scale),
             lr=training.optimizer.lr,
             betas=training.optimizer.betas,
             eps=training.optimizer.eps,
@@ -276,6 +283,34 @@ class Trainer:
                 reporters.append(ClearMLReporter(training.clearml, name, config.model_dump(mode="json")))
             self.reporter = Reporters(reporters)
 
+    def _extend_vocabulary(
+        self, config: Config, model: Any, tokenizer: CharTokenizer
+    ) -> tuple[Any, CharTokenizer]:
+        """``training.finetune.extend_vocabulary``: append the symbols of ``training.vocabulary`` and the
+        line separator of windows that the checkpoint lacks (`pero_training.models.finetune`)."""
+        wanted = list(load_vocabulary(config.training.vocabulary)) if config.training.vocabulary else []
+        if config.data.uses_windows:
+            wanted.append(LINE_SEPARATOR)
+        added = extended_symbols(tokenizer, wanted)
+        if not added:
+            self.extension = {"added_symbols": []}
+            return model, tokenizer
+        extended = CharTokenizer.from_dict(
+            {**tokenizer.to_dict(), "vocabulary": [*tokenizer.vocabulary.symbols, *added]}
+        )
+        torch.manual_seed(config.run.seed)  # the rows of the new symbols: reproducible
+        model, resized = extend_vocabulary(model, config.model, tokenizer, extended)
+        self.extension = {"added_symbols": added, "resized_parameters": resized}
+        self.fabric.print(
+            f"extended the vocabulary by {len(added)} symbols {added!r}; resized {', '.join(resized)}"
+        )
+        return model, extended
+
+    def _train_mode(self) -> None:
+        """Training mode, except BatchNorm layers of frozen parameters (their statistics are kept)."""
+        self.train_model.train()
+        train_mode(self.model, self.config.training.finetune.freeze)
+
     # Run information and checkpoints -----------------------------------------------------------------
 
     def _write_run_info(
@@ -299,6 +334,7 @@ class Trainer:
                     "size": self.tokenizer.layout.size,
                 },
                 "parameters": sum(p.numel() for p in self.model.parameters()),
+                "finetune": {**trainable_counts(self.model), **self.extension},
             }
         )
         temporary = path.with_name("run.json.tmp")
@@ -350,7 +386,7 @@ class Trainer:
                 world_size=self.world_size,
             )
         finally:
-            self.model.train()
+            self._train_mode()
         evaluation = gather(evaluation)
         windows = self._validate_windows(recognizer)
         if not evaluation.lines:
@@ -382,7 +418,7 @@ class Trainer:
                 self.settings.policy,
             )
         finally:
-            self.model.train()
+            self._train_mode()
         return gather_windows(results)
 
     def synchronize_buffers(self) -> None:
@@ -449,7 +485,7 @@ class Trainer:
             config, self.data, self.rank, self.world_size, self.state.batches, pin_memory=cuda
         )
         batches = iter(loader)
-        self.train_model.train()
+        self._train_mode()
         self.reporter.text(
             f"training {sum(p.numel() for p in self.model.parameters()):,} parameters on {self.world_size} "
             f"process(es), {fabric.strategy.precision.precision}; {len(self.data.train):,} training lines "

@@ -80,8 +80,8 @@ data:
 - **Augmentation** of the run applies to the lines of a window before it is cut (geometry, JPEG) and to the whole
   window on the device (pixel operations).
 - **Vocabulary.** A new model gets the line separator `\n` appended to `training.vocabulary` if it lacks it.
-  `--init` from a checkpoint without it is refused; start a new model, or copy a CTC encoder with
-  `--init-encoder`.
+  `--init` from a checkpoint without it is refused unless `training.finetune.extend_vocabulary` adds it
+  ([fine-tuning](training.md#fine-tuning)); or start a new model, or copy a CTC encoder with `--init-encoder`.
 - **Validation.** Every validation also reads `validation_windows` windows, drawn with a fixed seed from all
   validation lines with alignments (also beyond `data.validation_lines`). The log gets a `validation_windows`
   group, and `validation/step_XXXXXXXX/` gets `windows.jsonl`; `metrics.json` has them under `windows`. The best
