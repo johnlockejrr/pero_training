@@ -2,7 +2,7 @@
 
 **Date:** 2026-12-30 · **Issue:** [#44](https://github.com/michal-hradis/pero_training/issues/44) (part of
 [#10](https://github.com/michal-hradis/pero_training/issues/10)) · **PR:** [#45](https://github.com/michal-hradis/pero_training/pull/45)
-(code), this report's PR · **Commit:** `63c45f5`
+(code), [#52](https://github.com/michal-hradis/pero_training/pull/52) · **Commit:** `63c45f5`
 
 ## Question
 
