@@ -9,7 +9,13 @@ from pero_training.training.step import (
     learning_rate,
     optimizer_step,
 )
-from pero_training.training.trainer import Trainer, TrainingError, TrainingState, make_fabric
+from pero_training.training.trainer import (
+    Trainer,
+    TrainingError,
+    TrainingState,
+    finish_distributed,
+    make_fabric,
+)
 
 __all__ = [
     "CtcObjective",
@@ -20,6 +26,7 @@ __all__ = [
     "TrainingError",
     "TrainingState",
     "build_objective",
+    "finish_distributed",
     "learning_rate",
     "make_fabric",
     "optimizer_step",
