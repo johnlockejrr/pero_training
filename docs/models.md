@@ -80,7 +80,8 @@ new encoder–decoder.
 
 `DecoderOnlyModel` (`model.type: decoder_only`) has one Transformer stack (`model.decoder` settings) instead of an
 encoder and a decoder. The backbone's features, projected to the stack's width, form a **visual prefix**; the
-sentence boundary and the text follow in the same sequence. The sequence encoder is usually `none`.
+sentence boundary and the text follow in the same sequence. The sequence encoder is usually `none`; set it
+(`model.encoder: {type: none}`), because the default of `configs/base.yaml` is PERO's recurrent encoder.
 
 - **Attention:** text tokens attend to the line's whole prefix and to earlier text. Prefix tokens attend to the
   whole prefix (`model.prefix_attention: bidirectional`, the default) or only to earlier prefix tokens (`causal`, a

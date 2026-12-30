@@ -41,9 +41,11 @@ def save_checkpoint(
     tokenizer: CharTokenizer,
     model: OcrModel,
     training: dict[str, Any] | None = None,
+    state_dict: dict[str, torch.Tensor] | None = None,
 ) -> None:
     """Write a checkpoint atomically (temporary file, then rename). The tokenizer must match the text
-    config (normalization, unknown-symbol handling) and the model's class count."""
+    config (normalization, unknown-symbol handling) and the model's class count. ``state_dict`` replaces
+    the model's own (e.g. merged LoRA weights, `pero_training.models.lora`)."""
     check_consistency(config, tokenizer, model)
     target = Path(path)
     target.parent.mkdir(parents=True, exist_ok=True)
@@ -52,7 +54,7 @@ def save_checkpoint(
         "format_version": CHECKPOINT_FORMAT_VERSION,
         "config": config.model_dump(mode="json"),
         "tokenizer": tokenizer.to_dict(),
-        "model": {key: value.detach().cpu() for key, value in model.state_dict().items()},
+        "model": {key: value.detach().cpu() for key, value in (state_dict or model.state_dict()).items()},
     }
     if training is not None:
         data["training"] = training

@@ -25,6 +25,7 @@ self-attention and feed-forward), run here with explicit masks and caches.
 from __future__ import annotations
 
 from collections.abc import Sequence
+from typing import cast
 
 import torch
 from torch import nn
@@ -140,10 +141,16 @@ class DecoderOnlyModel(nn.Module):
 
     @staticmethod
     def _attend(
-        layer: EncoderLayer, x: torch.Tensor, cache: list[torch.Tensor] | None, mask: torch.Tensor
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        """One block on new tokens ``x`` ``[B, S, D]`` with the cached keys/values of earlier tokens (or
-        None); returns the output and the keys and values including the new tokens."""
+        layer: EncoderLayer,
+        x: torch.Tensor,
+        keys: torch.Tensor,
+        values: torch.Tensor,
+        start: int,
+        mask: torch.Tensor,
+    ) -> torch.Tensor:
+        """One block on new tokens ``x`` ``[B, S, D]``: their keys and values are written into the
+        preallocated caches ``[B, heads, total, D / heads]`` at ``start``, and they attend to the cache up to
+        ``start + S`` (a view, no copy) under ``mask``."""
         attention = layer.attention
         batch, steps, dim = x.shape
         heads = attention.heads
@@ -155,32 +162,44 @@ class DecoderOnlyModel(nn.Module):
             .permute(2, 0, 3, 1, 4)
             .unbind(0)
         )
-        if cache is not None:
-            key, value = torch.cat([cache[0], key], dim=2), torch.cat([cache[1], value], dim=2)
-        attended = nn.functional.scaled_dot_product_attention(query, key, value, attn_mask=mask)
+        end = start + steps
+        keys[:, :, start:end] = key
+        values[:, :, start:end] = value
+        attended = nn.functional.scaled_dot_product_attention(
+            query, keys[:, :, :end], values[:, :, :end], attn_mask=mask
+        )
         x = x + attention.output(attended.transpose(1, 2).reshape(batch, steps, dim))
-        x = x + layer.feed_forward(layer.feed_forward_norm(x))
-        return x, key, value
+        output: torch.Tensor = x + layer.feed_forward(layer.feed_forward_norm(x))
+        return output
 
     def generate(self, memory: VisualSequence, max_length: int) -> list[GeneratedLine]:
-        """Greedy decoding from the boundary token with a key/value cache (eval mode)."""
+        """Greedy decoding from the boundary token with a key/value cache (eval mode). The caches and the
+        position table are allocated once; a step reads no value back from the device except whether
+        every line has ended."""
         boundary, pad = self.boundary, self.pad
         device = memory.features.device
         batch, steps = memory.features.shape[:2]
         lengths = memory.lengths.to(device)
         tokens = torch.full((batch, 1), boundary, dtype=torch.int64, device=device)
         x = self._inputs(memory, tokens)
+        total = steps + max_length  # the prefix, the boundary and up to max_length - 1 more tokens
+        layers = cast(list[EncoderLayer], list(self.layers))
+        heads = int(layers[0].attention.heads) if layers else 1
+        shape = (batch, heads, total, self.dim // heads)
+        caches = [
+            (x.new_empty(shape), x.new_empty(shape)) for _ in layers
+        ]  # x has the compute dtype (autocast included)
         mask = attention_mask(lengths, steps, 1, self.bidirectional)
-        caches: list[list[torch.Tensor]] = []
-        for layer in self.layers:
-            x, key, value = self._attend(layer, x, None, mask)  # type: ignore[arg-type]
-            caches.append([key, value])
+        for layer, (keys, values) in zip(layers, caches, strict=True):
+            x = self._attend(layer, x, keys, values, 0, mask)
         last = x[:, -1:]
+        table = sinusoidal_positions(total + 1, self.dim, device)
+        key_positions = torch.arange(total, device=device)
+        valid_prefix = key_positions[None, :] < lengths.clamp(min=1)[:, None]  # [B, total]
         done = lengths == 0
         empty = done.clone()
         log_probability = torch.zeros(batch, dtype=torch.float64, device=device)
         produced = torch.zeros(batch, dtype=torch.int64, device=device)
-        table_positions = lengths  # position of the next text token minus 1 is lengths + i
         for step in range(max_length):
             if bool(done.all()):
                 break
@@ -192,23 +211,19 @@ class DecoderOnlyModel(nn.Module):
             produced += alive.long()
             done = done | (token == boundary)
             tokens = torch.cat([tokens, token[:, None]], dim=1)
-            if bool(done.all()) or step == max_length - 1:
+            if step == max_length - 1:
                 break
-            # The new token: position prefix length + (step + 1), attends to the prefix and all text.
-            position = table_positions + step + 1
-            table = sinusoidal_positions(int(position.max()) + 1, self.dim, device).to(memory.features.dtype)
-            x = self.embedding(token)[:, None] + table[position][:, None] + self.types[1]
-            keys = caches[0][0].shape[2] + 1
-            key_positions = torch.arange(keys, device=device)
-            step_mask = (key_positions[None, :] < lengths.clamp(min=1)[:, None]) | (
-                key_positions[None, :] >= steps
-            )
-            step_mask = step_mask[:, None, None, :]
-            for layer, cache in zip(self.layers, caches, strict=True):
-                x, cache[0], cache[1] = self._attend(layer, x, cache, step_mask)  # type: ignore[arg-type]
+            # Text token step + 1 sits at position prefix length + step + 1 and attends to the line's
+            # prefix and to all text so far (cache slots steps .. steps + step + 1).
+            filled = steps + step + 2
+            position = lengths + step + 1
+            x = self.embedding(token)[:, None] + table[position].to(last.dtype)[:, None] + self.types[1]
+            step_mask = (valid_prefix[:, :filled] | (key_positions[None, :filled] >= steps))[:, None, None, :]
+            for layer, (keys, values) in zip(layers, caches, strict=True):
+                x = self._attend(layer, x, keys, values, filled - 1, step_mask)
             last = x
         lines = []
-        for row, count, total, ended, nothing in zip(
+        for row, count, total_log, ended, nothing in zip(
             tokens[:, 1:].tolist(),
             produced.tolist(),
             log_probability.tolist(),
@@ -220,7 +235,7 @@ class DecoderOnlyModel(nn.Module):
                 lines.append(GeneratedLine((), 1.0, True))
                 continue
             ids = row[: row.index(boundary)] if boundary in row[:count] else row[:count]
-            confidence = float(torch.tensor(total / max(count, 1)).exp())
+            confidence = float(torch.tensor(total_log / max(count, 1)).exp())
             lines.append(GeneratedLine(tuple(ids), confidence, bool(ended)))
         return lines
 

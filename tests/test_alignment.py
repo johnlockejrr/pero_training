@@ -411,6 +411,38 @@ def test_alignment_sets_belong_to_one_dataset(
         writer.write_chunk(0, [], {})
 
 
+def test_alignment_sets_enter_the_data_fingerprint_but_may_move(
+    tmp_path: Path, synthetic: list[LineRecord]
+) -> None:
+    import shutil
+
+    from pero_training.config import load_config
+    from pero_training.data.mixture import DatasetMixture
+    from pero_training.training.trainer import resume_changes
+
+    dataset = _dataset(tmp_path / "data", synthetic)
+    frames = OracleFrames(synthetic, _characters(synthetic))
+    align_dataset(dataset, frames, tmp_path / "set", np.arange(len(synthetic)))
+    align_dataset(dataset, frames, tmp_path / "subset", np.arange(3))
+    shutil.copytree(tmp_path / "set", tmp_path / "moved")
+    fingerprint = AlignmentSet(tmp_path / "set").fingerprint()
+    assert AlignmentSet(tmp_path / "moved").fingerprint() == fingerprint  # content, not the path
+    assert AlignmentSet(tmp_path / "subset").fingerprint() != fingerprint
+
+    def mixture(alignments: str | None) -> str:
+        path = None if alignments is None else tmp_path / alignments
+        return DatasetMixture({"d": LineDataset(tmp_path / "data", alignments=path)}).fingerprint()
+
+    assert mixture("set") == mixture("moved") != mixture("subset")
+    assert mixture(None) not in (mixture("set"), mixture("subset"))
+
+    def config(alignments: str) -> Any:
+        entry = f"{{name: d, path: {tmp_path / 'data'}, alignments: {tmp_path / alignments}}}"
+        return load_config(None, [f"data.datasets=[{entry}]"])
+
+    assert resume_changes(config("set"), config("moved")) == []  # moving is allowed; content is checked
+
+
 # Real models --------------------------------------------------------------------------------------------
 
 

@@ -4,8 +4,9 @@
 the model's line height, are laid side by side in reading order; a **window** is a piece of this sequence at most
 `width` columns wide, and may start and end inside a line. Its label is the text of the shown pieces, joined by `\n`.
 
-The trainer does not use windows ([#10](https://github.com/michal-hradis/pero_training/issues/10)). A model that reads
-them needs the separator in its vocabulary.
+The [trainer](#training) mixes window batches with line batches, and [`evaluate windows`](#evaluation) measures how a
+model reads windows. Reading long lines or pages in windows at inference time is not implemented yet
+([#10](https://github.com/michal-hradis/pero_training/issues/10)).
 
 ```python
 dataset = LineDataset("data/train", alignments="data/train-alignments")
@@ -56,3 +57,67 @@ workers. It picks lines by the index and reads only the records of one window.
 `Window.placement` maps every piece back to its line, crop columns and text range
 ([contracts](design/contracts.md#samples-slices-context-and-padding)). The gap is black and visible to the model;
 the padding is masked.
+
+## Training
+
+```yaml
+data:
+  datasets:
+    - {name: bmod, path: /data/bmod/train, alignments: /data/bmod/train-alignments}
+    - {name: valid, path: /data/bmod/valid, alignments: /data/bmod/valid-alignments, weight: 0,
+       train_splits: [], validation_splits: [valid]}
+  max_pixels: 6000000
+  windows: {fraction: 0.5, validation_windows: 500}   # width, gap, min_lines, ... as in configs/base.yaml
+```
+
+- **Batches.** A share `fraction` of the training batches are window batches; whether batch `n` of a rank is one is
+  drawn from the seed, the rank and `n`, so `--resume` continues the same stream. A window batch has
+  `max_samples` windows, by default as many as `data.max_pixels` allows (at most `data.max_samples`).
+- **Resume.** The alignment set may move with its dataset (`alignments` may change like `path`). Its content is part
+  of the data fingerprint, so aligning again, also in place, makes `--resume` refuse the run.
+- **Lines.** Windows use the training lines that have alignment spans, from the dataset's alignment set
+  (`alignments`) or stored with the records (PAGE word and glyph geometry). Unaligned lines separate their
+  neighbours, so no window is rejected for them. Starts are drawn uniformly over the columns of all such lines;
+  the dataset weights apply only to line batches.
+- **Augmentation** of the run applies to the lines of a window before it is cut (geometry, JPEG) and to the whole
+  window on the device (pixel operations).
+- **Vocabulary.** A new model gets the line separator `\n` appended to `training.vocabulary` if it lacks it.
+  `--init` from a checkpoint without it is refused unless `training.finetune.extend_vocabulary` adds it
+  ([fine-tuning](training.md#fine-tuning)); or start a new model, or copy a CTC encoder with `--init-encoder`.
+- **Validation.** Every validation also reads `validation_windows` windows, drawn with a fixed seed from all
+  validation lines with alignments (also beyond `data.validation_lines`). The log gets a `validation_windows`
+  group, and `validation/step_XXXXXXXX/` gets `windows.jsonl`; `metrics.json` has them under `windows`. The best
+  checkpoint is still chosen by the CER of the lines.
+- **Logged throughput** counts a window as one sample (`lines_per_s`).
+- **Evidence:** with `fraction: 0.5` on B-MOD the small encoder–decoder reads windows at 0.96% CER with 99.95%
+  correct line counts, for 0.03 points of single-line CER
+  ([report](experiments/2026_12_30_window_training_on_bmod.md)).
+
+## Evaluation
+
+```bash
+pero-training evaluate windows model.pt /data/bmod/valid --alignments /data/bmod/valid-alignments \
+    --windows 1000 --output eval/windows
+```
+
+It draws windows like validation (`--seed`, default 0; geometry from the model's `data.windows` unless set with
+`--width`, `--gap`, `--min-lines`) and writes `metrics.json` and `windows.jsonl`. A model trained on lines only can
+be evaluated too: it never writes a line break, which shows in the break metrics.
+
+The prediction is split at line breaks like the label, and each line is compared as
+[evaluation text](evaluation.md#definitions). Metrics are micro-averaged over the windows:
+
+| Metric | Meaning |
+|---|---|
+| `cer` | character error rate of the window text; a missing or extra line break is one error |
+| `cer_without_breaks` | the same with line breaks replaced by spaces: reading errors only |
+| `wer` | word error rate of the window text |
+| `line_count_accuracy` | share of windows with as many predicted lines as shown lines |
+| `missing_breaks`, `extra_breaks` | the differences in the number of lines, summed over the windows |
+| `line_cer` | line-by-line CER of the windows with the right number of lines (`line_cer_windows`) |
+| `exact_windows` | windows read without any error |
+
+`metrics.json` also records the alignment set and its fingerprint and `min_confidence`, which decide what is drawn,
+and `unterminated_windows`: windows whose output reached the decoder's token limit `model.decoder.max_length`
+(`max_output_tokens`) and was cut. A full window of printed text has a few hundred characters, so keep this limit
+well above the longest window text; cut windows count as errors.

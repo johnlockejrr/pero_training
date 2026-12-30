@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -12,18 +13,26 @@ import torch
 from pero_training.augment import RecordAugmenter
 from pero_training.config import Config
 from pero_training.data.batching import BatchLimits, DynamicBatchSampler, LineCollator, line_loader
+from pero_training.data.index import IndexFlags
 from pero_training.data.lmdb import LineDataset
+from pero_training.data.mixed import BatchKinds, MixedBatchSampler, MixedCollator, mixed_loader
 from pero_training.data.mixture import DatasetMixture
 from pero_training.data.sampling import TrainingSampler, _rng
+from pero_training.data.windows import PageWindows, WindowCollator, WindowSettings
 from pero_training.models.factory import layout_kind
 from pero_training.text.tokenizer import CharTokenizer, tokenizer_from_config
 from pero_training.text.vocabulary import Vocabulary, VocabularyError
+
+#: Joins the lines of a window's label (`pero_training.data.windows`).
+LINE_SEPARATOR = "\n"
 
 
 def open_mixture(config: Config) -> DatasetMixture:
     if not config.data.datasets:
         raise ValueError("no training data: configure data.datasets")
-    return DatasetMixture({entry.name: LineDataset(entry.path) for entry in config.data.datasets})
+    return DatasetMixture(
+        {entry.name: LineDataset(entry.path, entry.alignments) for entry in config.data.datasets}
+    )
 
 
 def load_vocabulary(path: str | Path) -> Vocabulary:
@@ -40,10 +49,49 @@ def load_vocabulary(path: str | Path) -> Vocabulary:
 
 
 def new_tokenizer(config: Config) -> CharTokenizer:
+    """The tokenizer of a new model: ``training.vocabulary``, with the line separator of windows appended
+    if the run uses windows and the vocabulary lacks it."""
     if config.training.vocabulary is None:
         raise ValueError("training from scratch needs training.vocabulary (or --init CHECKPOINT)")
     vocabulary = load_vocabulary(config.training.vocabulary)
+    if config.data.uses_windows and LINE_SEPARATOR not in vocabulary:
+        vocabulary = Vocabulary([*vocabulary, LINE_SEPARATOR])
     return tokenizer_from_config(vocabulary, layout_kind(config.model), config.text)
+
+
+def check_window_tokenizer(config: Config, tokenizer: CharTokenizer) -> None:
+    """A run with windows needs the line separator among the model's characters."""
+    if config.data.uses_windows and LINE_SEPARATOR not in tokenizer.vocabulary:
+        raise ValueError(
+            "data.windows needs the line separator (\\n) in the vocabulary, and the model of the checkpoint "
+            "does not have it; set training.finetune.extend_vocabulary, train a new model, or initialize its "
+            "encoder (--init-encoder)"
+        )
+
+
+def window_settings(config: Config) -> WindowSettings:
+    windows = config.data.windows
+    return WindowSettings(
+        width=windows.width,
+        gap=windows.gap,
+        line_height=config.preprocessing.line_height,
+        min_lines=windows.min_lines,
+        edge_margin=windows.edge_margin,
+        min_confidence=windows.min_confidence,
+        separator=LINE_SEPARATOR,
+    )
+
+
+def windows_per_batch(config: Config) -> int:
+    """``data.windows.max_samples``, or as many windows as ``data.max_pixels`` allows (at least one), at
+    most ``data.max_samples``."""
+    data = config.data
+    if data.windows.max_samples is not None:
+        return data.windows.max_samples
+    if data.max_pixels is None:
+        return data.max_samples
+    pixels = config.preprocessing.line_height * data.windows.width
+    return max(1, min(data.max_samples, data.max_pixels // pixels))
 
 
 def training_limits(config: Config) -> BatchLimits:
@@ -78,6 +126,8 @@ class RunData:
     train: np.ndarray
     validation: np.ndarray
     too_large: int
+    window_train: np.ndarray = dataclasses.field(default_factory=lambda: np.zeros(0, dtype=np.int64))
+    window_validation: np.ndarray = dataclasses.field(default_factory=lambda: np.zeros(0, dtype=np.int64))
 
     def describe(self) -> dict[str, Any]:
         datasets = self.mixture.index["dataset"]
@@ -89,12 +139,22 @@ class RunData:
                     "lines": len(dataset),
                     "train": int((datasets[self.train] == number).sum()),
                     "validation": int((datasets[self.validation] == number).sum()),
+                    **(
+                        {
+                            "alignments": str(dataset.alignments.path.resolve()),
+                            "alignments_fingerprint": dataset.alignments.fingerprint(),
+                        }
+                        if dataset.alignments is not None
+                        else {}
+                    ),
                 }
                 for number, (name, dataset) in enumerate(
                     zip(self.mixture.names, self.mixture.datasets, strict=True)
                 )
             },
             "train_too_large": self.too_large,
+            "window_train_lines": len(self.window_train),
+            "window_validation_lines": len(self.window_validation),
         }
 
 
@@ -163,6 +223,20 @@ def select_run_data(config: Config, mixture: DatasetMixture) -> RunData:
         validation = np.sort(validation[chosen])
     data = RunData(mixture, train, validation, too_large)
     sampling_groups(config, data)  # validate the weights now, not when the loader starts
+    if config.data.uses_windows:
+        # Windows use only lines with alignment spans: others would make every window showing them rejected.
+        aligned = mixture.index.has_flags(IndexFlags.ALIGNED_SPANS)
+        data.window_train = train[aligned[train]]
+        # All validation lines: a random subset (data.validation_lines) would break up the pages.
+        full_validation = mixture.select({e.name: e.validation_splits for e in entries})
+        data.window_validation = full_validation[aligned[full_validation]]
+        if config.data.windows.fraction > 0 and len(data.window_train) == 0:
+            raise ValueError(
+                "data.windows.fraction > 0, but no training line has an alignment "
+                "(data.datasets[].alignments)"
+            )
+        if config.data.windows.validation_windows and len(data.window_validation) == 0:
+            raise ValueError("data.windows.validation_windows > 0, but no validation line has an alignment")
     return data
 
 
@@ -244,10 +318,42 @@ def training_loader(
     )
     augmentation = config.augmentation
     active = augmentation.geometry.probability > 0 or augmentation.pixel.jpeg.probability > 0
+    augment = RecordAugmenter(augmentation) if active else None
     collate = LineCollator(
         config.preprocessing.line_height,
         config.preprocessing.channel_order,
-        augment=RecordAugmenter(augmentation) if active else None,
+        augment=augment,
         seed=config.run.seed,
     )
-    return line_loader(data.mixture, sampler, collate, workers=config.data.workers, pin_memory=pin_memory)
+    fraction = config.data.windows.fraction
+    if fraction == 0:
+        return line_loader(data.mixture, sampler, collate, workers=config.data.workers, pin_memory=pin_memory)
+    settings = window_settings(config)
+    windows = PageWindows(data.mixture, settings, data.window_train, seed=config.run.seed, augment=augment)
+    mixed = MixedBatchSampler(
+        sampler if fraction < 1 else None,
+        BatchKinds(fraction, config.run.seed, rank),
+        windows_per_batch(config),
+        rank=rank,
+        world_size=world_size,
+        start=start,
+    )
+    window_collate = WindowCollator(settings, config.preprocessing.channel_order, seed=config.run.seed)
+    return mixed_loader(
+        data.mixture,
+        windows,
+        mixed,
+        MixedCollator(collate, window_collate),
+        workers=config.data.workers,
+        pin_memory=pin_memory,
+    )
+
+
+def validation_windows(config: Config, data: RunData) -> PageWindows | None:
+    """The validation windows of a run (numbers ``0 .. data.windows.validation_windows - 1``; without
+    augmentation), or None."""
+    if not config.data.windows.validation_windows:
+        return None
+    return PageWindows(
+        data.mixture, window_settings(config), data.window_validation, seed=config.run.seed + 1
+    )
