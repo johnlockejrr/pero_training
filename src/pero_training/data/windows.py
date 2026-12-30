@@ -40,6 +40,7 @@ import torch
 from pero_training.contracts import AlignmentStatus, LineBatch, LineRecord, SamplePlacement, SourceSlice
 from pero_training.data.batching import batch_seed, input_widths
 from pero_training.data.lmdb import LineDataset
+from pero_training.data.mixture import DatasetMixture
 
 
 @dataclasses.dataclass(frozen=True, slots=True)
@@ -237,7 +238,7 @@ class PageWindows:
 
     def __init__(
         self,
-        dataset: LineDataset,
+        dataset: LineDataset | DatasetMixture,
         settings: WindowSettings,
         samples: np.ndarray | None = None,
         seed: int = 0,
@@ -250,11 +251,14 @@ class PageWindows:
         chosen = np.arange(len(index)) if samples is None else np.unique(np.asarray(samples, dtype=np.int64))
         page, order = index["page"][chosen], index["reading_order"][chosen].astype(np.int64)
         split = index["split"][chosen]
+        # A mixture of datasets (`pero_training.data.mixture`) has page hashes per dataset.
+        dataset_column = index["dataset"][chosen] if hasattr(dataset, "datasets") else np.zeros_like(split)
         follows = (
             (np.diff(chosen) == 1)
             & (page[1:] == page[:-1])
             & (page[1:] != 0)
             & (split[1:] == split[:-1])
+            & (dataset_column[1:] == dataset_column[:-1])
             & (order[:-1] >= 0)
             & (np.diff(order) == 1)
         )
@@ -329,10 +333,11 @@ class WindowCollator:
         if self.channel_order == "rgb":
             images = images[..., ::-1]
         ids = tuple(window.sample_id for window in windows)
+        position = getattr(windows, "number", None)  # the batch position in a training stream
         return LineBatch(
             images=torch.from_numpy(np.ascontiguousarray(images.transpose(0, 3, 1, 2))),
             placements=tuple(window.placement for window in windows),
             sample_ids=ids,
             texts=tuple(window.text for window in windows),
-            seed=batch_seed(self.seed, ids, 1),
+            seed=batch_seed(self.seed, ids, 1, position),
         )
