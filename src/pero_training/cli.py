@@ -721,7 +721,7 @@ def _train(args: argparse.Namespace) -> int:
     from pero_training.models.checkpoint import CheckpointError
     from pero_training.text.tokenizer import TokenizationError
     from pero_training.text.vocabulary import VocabularyError
-    from pero_training.training import Trainer, TrainingError, make_fabric
+    from pero_training.training import Trainer, TrainingError, finish_distributed, make_fabric
 
     if args.resume:
         if args.config or args.output or args.init or args.init_encoder:
@@ -748,6 +748,7 @@ def _train(args: argparse.Namespace) -> int:
     except (OSError, ValueError, TrainingError, CheckpointError, VocabularyError, TokenizationError) as error:
         sys.stderr.write(f"error: {error}\n")
         return 2
+    finish_distributed()
     if fabric.is_global_zero:
         sys.stdout.write(json.dumps(result) + "\n")
     return 0
