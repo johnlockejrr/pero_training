@@ -31,7 +31,9 @@ data; the trainer [checks that](training.md#dataset-mixtures).
 
 `--format hf` writes a [Transformers](https://huggingface.co/docs/transformers) directory: `config.json` (model type
 `pero_ocr`, holding the same inference sections and tokenizer as a bundle) and `model.safetensors`. It needs the
-optional extra: `pip install pero-training[hf]` (tested with transformers 5.27). All model types work.
+optional extra `hf` (transformers 5; tested with 5.0.0 and 5.27.1). All model types work. pero-training is not on
+PyPI: in a checkout run `uv sync --extra hf`; elsewhere, e.g. to load an exported model,
+`pip install "pero-training[hf] @ git+https://github.com/michal-hradis/pero_training"`.
 
 ```python
 import pero_training.hf  # registers the model type with the Auto API: no remote code
@@ -52,6 +54,8 @@ texts = processor.batch_decode(model.transcribe(**inputs))
   autoregressive models).
 - **Parity:** weights, preprocessing and transcriptions equal the native model's (`tests/test_hf.py`).
 - Upload with `model.save_pretrained` / `push_to_hub`, or copy the directory. Users install pero-training to load it.
+- **Not supported:** `model.generate()`, `pipeline(...)` and `AutoProcessor`. Use `transcribe` and
+  `PeroOcrProcessor`; the model is not a Transformers generation model and its processor is not registered.
 
 ### Compatibility
 

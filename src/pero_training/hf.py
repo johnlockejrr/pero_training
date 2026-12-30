@@ -1,4 +1,5 @@
-"""Hugging Face Transformers packaging (optional: ``pip install pero-training[hf]``).
+"""Hugging Face Transformers packaging (optional extra ``hf``: ``uv sync --extra hf`` in a checkout, or
+``pip install "pero-training[hf] @ git+https://github.com/michal-hradis/pero_training"``).
 
 A model saved by :func:`save_pretrained` is an ordinary Transformers directory: ``config.json``
 (:class:`PeroOcrConfig`, model type ``pero_ocr``) and ``model.safetensors``. Importing this module registers

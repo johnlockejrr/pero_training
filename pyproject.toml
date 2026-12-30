@@ -35,7 +35,7 @@ clearml = [
 ]
 # Hugging Face Transformers packaging (pero_training.hf, docs/export.md#hugging-face).
 hf = [
-    "transformers>=4.46",
+    "transformers>=5.0",  # tested with 5.0.0 and 5.27.1
 ]
 
 [project.scripts]

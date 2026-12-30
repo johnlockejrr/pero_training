@@ -775,9 +775,7 @@ def _model_export(args: argparse.Namespace) -> int:
             try:
                 from pero_training.hf import save_pretrained
             except ImportError as error:
-                raise ExportError(
-                    f"--format hf needs the hf extra (pip install pero-training[hf]): {error}"
-                ) from None
+                raise ExportError(f"--format hf needs the hf extra (uv sync --extra hf): {error}") from None
             output = Path(args.output)
             if output.exists() and (not output.is_dir() or any(output.iterdir())):
                 raise ExportError(

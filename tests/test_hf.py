@@ -162,4 +162,4 @@ def test_export_without_the_extra_names_it(
         )
         == 2
     )
-    assert "pero-training[hf]" in capsys.readouterr().err and not (tmp_path / "hf").exists()
+    assert "--extra hf" in capsys.readouterr().err and not (tmp_path / "hf").exists()
