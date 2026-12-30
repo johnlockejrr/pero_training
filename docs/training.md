@@ -127,8 +127,35 @@ training:
   with special tokens (CTC blank, boundary, padding) moved behind the new symbols, so the model's outputs for the
   old symbols do not change (tested). Only appending is supported. `run.json` lists the added symbols and the
   resized parameters. Without the option, the checkpoint's vocabulary is used as it is.
+- **BatchNorm** layers whose parameters are all frozen stay in evaluation mode, so their statistics are kept.
 - All of it is stored with the run, so `--resume` continues the same fine-tuning (the extended model is in the
   checkpoint).
+
+### LoRA
+
+```yaml
+training:
+  finetune:
+    lora: {rank: 8, alpha: 16, dropout: 0.0, targets: [encoder.core.layers.*, decoder.layers.*], trainable: []}
+```
+
+The linear layers matched by `targets` (glob patterns over module names, e.g. `decoder.layers.*.feed_forward.*`)
+learn a low-rank update `alpha / rank · B A` (`B` starts at zero, so training starts from the original model). Every
+other original parameter is frozen, except the prefixes in `trainable` (e.g. `decoder.output` for new symbols).
+Transformer encoders and decoders have such layers; recurrent encoders and convolutions do not.
+
+- **Checkpoints** store the merged weights as the model, so they evaluate, bundle and export like any other.
+  Training checkpoints also keep the adapters and the original weights, so `--resume` continues exactly.
+- **Adapter files** hold only the adapters and the fingerprint of the base weights:
+
+  ```bash
+  pero-training model adapter runs/lora/checkpoints/best.pt --output adapter.pt
+  pero-training model apply-adapter base.pt adapter.pt --output merged.pt   # base checked by fingerprint
+  ```
+
+  A run that also trained other parameters (`trainable`, or `extend_vocabulary` rows) has no adapter-only file;
+  use its checkpoint. The base is the model the adapters were added to: after `extend_vocabulary`, that is the
+  extended model, not the `--init` checkpoint.
 
 ## Distributed training
 

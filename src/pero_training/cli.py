@@ -827,6 +827,81 @@ def _add_train_command(commands: argparse._SubParsersAction[argparse.ArgumentPar
     train.set_defaults(handler=_train)
 
 
+def _model_adapter(args: argparse.Namespace) -> int:
+    import torch
+
+    from pero_training.models import load_checkpoint
+    from pero_training.models.checkpoint import CheckpointError
+    from pero_training.models.lora import ADAPTER_FORMAT, ADAPTER_FORMAT_VERSION
+
+    try:
+        loaded = load_checkpoint(args.checkpoint)
+        lora = (loaded.training or {}).get("lora")
+        if lora is None:
+            raise ValueError(f"{args.checkpoint} is not a training checkpoint of a LoRA run")
+        if not lora["adapter_only"]:
+            raise ValueError(
+                "the run also trained parameters other than the adapters (training.finetune.lora.trainable "
+                "or unfrozen parts); its adapters alone do not reproduce it: use the checkpoint itself"
+            )
+        settings = loaded.config.training.finetune.lora
+        assert settings is not None
+        adapters = {k: v for k, v in lora["state"].items() if not k.endswith(".weight")}
+        data = {
+            "format": ADAPTER_FORMAT,
+            "format_version": ADAPTER_FORMAT_VERSION,
+            "lora": settings.model_dump(mode="json"),
+            "base_fingerprint": lora["base_fingerprint"],
+            "adapters": adapters,
+        }
+        Path(args.output).parent.mkdir(parents=True, exist_ok=True)
+        torch.save(data, args.output)
+    except (OSError, ValueError, CheckpointError) as error:
+        sys.stderr.write(f"error: {error}\n")
+        return 2
+    count = sum(v.numel() for v in adapters.values())
+    print(json.dumps({"output": args.output, "adapters": len(adapters) // 2, "parameters": count}))
+    return 0
+
+
+def _model_apply_adapter(args: argparse.Namespace) -> int:
+    import torch
+
+    from pero_training.models import load_checkpoint, save_checkpoint
+    from pero_training.models.checkpoint import CheckpointError
+    from pero_training.models.lora import (
+        ADAPTER_FORMAT,
+        LoraError,
+        apply_lora,
+        load_lora_state,
+        merged_state_dict,
+        state_fingerprint,
+    )
+
+    try:
+        base = load_checkpoint(args.base)
+        adapter = torch.load(args.adapter, map_location="cpu", weights_only=True)
+        if not isinstance(adapter, dict) or adapter.get("format") != ADAPTER_FORMAT:
+            raise ValueError(f"{args.adapter} is not a LoRA adapter file")
+        fingerprint = state_fingerprint(base.model.state_dict())
+        if fingerprint != adapter["base_fingerprint"]:
+            raise ValueError(
+                f"the adapter belongs to another base model (fingerprint {adapter['base_fingerprint']}, this "
+                f"one {fingerprint})"
+            )
+        lora = adapter["lora"]
+        apply_lora(base.model, lora["targets"], lora["rank"], lora["alpha"], 0.0)
+        load_lora_state(base.model, adapter["adapters"], adapters_only=True)
+        save_checkpoint(
+            args.output, base.config, base.tokenizer, base.model, state_dict=merged_state_dict(base.model)
+        )
+    except (OSError, ValueError, KeyError, RuntimeError, CheckpointError, LoraError) as error:
+        sys.stderr.write(f"error: {error}\n")
+        return 2
+    print(json.dumps({"output": args.output, "base_fingerprint": fingerprint}))
+    return 0
+
+
 def _model_export(args: argparse.Namespace) -> int:
     from pero_training.models.bundle import load_model, save_bundle
     from pero_training.models.checkpoint import CheckpointError
@@ -873,6 +948,19 @@ def _add_model_commands(commands: argparse._SubParsersAction[argparse.ArgumentPa
         "-o", "--override", action="append", default=[], metavar="KEY=VALUE", help="override a config value"
     )
     legacy.set_defaults(handler=_model_import_legacy)
+    adapter = model_commands.add_parser(
+        "adapter", help="write the LoRA adapters of a training checkpoint to an adapter-only file"
+    )
+    adapter.add_argument("checkpoint", help="training checkpoint of a LoRA run (checkpoints/latest.pt)")
+    adapter.add_argument("--output", required=True, help="adapter file to write (.pt)")
+    adapter.set_defaults(handler=_model_adapter)
+    apply = model_commands.add_parser(
+        "apply-adapter", help="merge a LoRA adapter file into its base checkpoint (an ordinary checkpoint)"
+    )
+    apply.add_argument("base", help="the checkpoint the adapters were trained on (checked by fingerprint)")
+    apply.add_argument("adapter", help="adapter file (model adapter)")
+    apply.add_argument("--output", required=True, help="merged checkpoint to write (.pt)")
+    apply.set_defaults(handler=_model_apply_adapter)
     export = model_commands.add_parser(
         "export", help="export a checkpoint as an inference bundle or a PERO OCR engine (docs/export.md)"
     )

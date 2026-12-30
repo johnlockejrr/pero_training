@@ -1,8 +1,8 @@
 """Fine-tuning of a starting model: frozen parameters, learning-rate factors and vocabulary extension.
 
 * **Freezing** (:func:`freeze`): parameters selected by name prefix get ``requires_grad=False``; the
-  optimizer never sees them. BatchNorm layers inside frozen prefixes stay in evaluation mode during training
-  (:func:`train_mode`), so their running statistics are kept too.
+  optimizer never sees them. BatchNorm layers with frozen parameters stay in evaluation mode during
+  training (:func:`train_mode`), so their running statistics are kept too.
 * **Learning-rate factors** (:func:`parameter_groups`): AdamW groups per factor and weight decay.
 * **Vocabulary extension** (:func:`extend_vocabulary`): a new model with more symbols is built and every
   parameter of the old one copied. Tables over the token layout (output layers, decoder embedding) are
@@ -54,11 +54,17 @@ def freeze(model: nn.Module, prefixes: Sequence[str]) -> int:
     return frozen
 
 
-def train_mode(model: nn.Module, frozen: Sequence[str]) -> None:
-    """``model.train()``, except BatchNorm layers under the ``frozen`` prefixes, which stay in eval mode."""
+def train_mode(model: nn.Module) -> None:
+    """``model.train()``, except BatchNorm layers whose parameters are all frozen: they stay in eval mode, so
+    their running statistics are kept too."""
     model.train()
-    for name, module in model.named_modules():
-        if isinstance(module, nn.modules.batchnorm._BatchNorm) and any(_matches(name, p) for p in frozen):
+    for module in model.modules():
+        parameters = list(module.parameters())
+        if (
+            isinstance(module, nn.modules.batchnorm._BatchNorm)
+            and parameters
+            and not any(p.requires_grad for p in parameters)
+        ):
             module.eval()
 
 
