@@ -118,3 +118,4 @@ training:              # see docs/training.md; steps are optimizer steps
     freeze: []         # parameter name prefixes, e.g. [backbone, encoder]
     lr_scale: {}       # e.g. {backbone: 0.1}
     extend_vocabulary: false
+    lora: null         # e.g. {rank: 8, alpha: 16, dropout: 0.0, targets: [encoder.core.layers.*, decoder.layers.*], trainable: []}

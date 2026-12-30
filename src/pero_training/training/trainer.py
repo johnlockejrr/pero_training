@@ -53,12 +53,21 @@ from pero_training.models import (
     save_checkpoint,
 )
 from pero_training.models.finetune import (
+    _matches,
+    check_prefixes,
     extend_vocabulary,
     extended_symbols,
     freeze,
     parameter_groups,
     train_mode,
     trainable_counts,
+)
+from pero_training.models.lora import (
+    apply_lora,
+    load_lora_state,
+    lora_state,
+    merged_state_dict,
+    state_fingerprint,
 )
 from pero_training.text.normalization import NormalizationPolicy
 from pero_training.text.tokenizer import CharTokenizer
@@ -217,6 +226,11 @@ class Trainer:
             raise TrainingError("--resume and --init are exclusive")
         if init_encoder is not None and (resume or init is not None):
             raise TrainingError("--init-encoder starts a new model: it excludes --resume and --init")
+        if config.training.finetune.lora is not None and not resume and init is None:
+            raise TrainingError(
+                "training.finetune.lora adapts a trained model: give it with --init (with --init-encoder or "
+                "without a checkpoint, the adapters would sit on randomly initialized layers)"
+            )
         if config.training.finetune.extend_vocabulary and not resume and init is None:
             raise TrainingError(
                 "training.finetune.extend_vocabulary extends the vocabulary of an --init checkpoint; "
@@ -252,6 +266,10 @@ class Trainer:
         check_window_tokenizer(config, tokenizer)
         self.frozen = freeze(model, config.training.finetune.freeze)
         self._check_new_rows_train(model)
+        self.lora: dict[str, Any] | None = None
+        if config.training.finetune.lora is not None:
+            saved_lora = stored.training.get("lora") if resume and stored and stored.training else None
+            self.lora = self._apply_lora(config, model, saved_lora)
         self.config, self.tokenizer, self.model = config, tokenizer, model
         training = config.training
         if self.device.type == "cuda" and training.tf32:
@@ -328,6 +346,49 @@ class Trainer:
         )
         return model, extended
 
+    def _apply_lora(self, config: Config, model: Any, saved: dict[str, Any] | None) -> dict[str, Any]:
+        """Freeze the original parameters (except ``lora.trainable``) and add the adapters. A resumed run
+        restores the adapters and the original weights of the adapted layers (its checkpoint's model has
+        the merged weights)."""
+        lora = config.training.finetune.lora
+        assert lora is not None
+        check_prefixes(model, lora.trainable, "training.finetune.lora.trainable")
+        base = saved["base_fingerprint"] if saved is not None else state_fingerprint(model.state_dict())
+        # The rows of symbols added by extend_vocabulary must train (stored for --resume).
+        resized = (
+            list(saved.get("resized_parameters", []))
+            if saved is not None
+            else list(self.extension.get("resized_parameters", []))
+        )
+        others = [
+            name
+            for name, _ in model.named_parameters()
+            if name not in resized and not any(_matches(name, p) for p in lora.trainable)
+        ]
+        freeze(model, others)
+        torch.manual_seed(config.run.seed)  # adapter initialization: reproducible
+        adapted = apply_lora(model, lora.targets, lora.rank, lora.alpha, lora.dropout)
+        overlap = [n for n in adapted if any(_matches(n, p) for p in config.training.finetune.freeze)]
+        if overlap:
+            raise TrainingError(
+                f"training.finetune.freeze covers layers that lora.targets adapt ({', '.join(overlap[:3])}"
+                f"{', ...' if len(overlap) > 3 else ''}); narrow the targets or the frozen prefixes"
+            )
+        if saved is not None:
+            load_lora_state(model, saved["state"])
+        trains_others = any(
+            p.requires_grad
+            for n, p in model.named_parameters()
+            if not n.rsplit(".", 1)[-1].startswith("lora_")
+        )
+        self.fabric.print(f"LoRA rank {lora.rank} on {len(adapted)} linear layers")
+        return {
+            "base_fingerprint": base,
+            "adapted": adapted,
+            "resized_parameters": resized,
+            "adapter_only": not trains_others,
+        }
+
     def _check_new_rows_train(self, model: Any) -> None:
         """The parameters resized by ``extend_vocabulary`` hold the rows of the new symbols: they must
         train, or the new symbols keep their random initialization."""
@@ -346,7 +407,7 @@ class Trainer:
     def _train_mode(self) -> None:
         """Training mode, except BatchNorm layers of frozen parameters (their statistics are kept)."""
         self.train_model.train()
-        train_mode(self.model, self.config.training.finetune.freeze)
+        train_mode(self.model)
 
     # Run information and checkpoints -----------------------------------------------------------------
 
@@ -371,7 +432,11 @@ class Trainer:
                     "size": self.tokenizer.layout.size,
                 },
                 "parameters": sum(p.numel() for p in self.model.parameters()),
-                "finetune": {**trainable_counts(self.model), **self.extension},
+                "finetune": {
+                    **trainable_counts(self.model),
+                    **self.extension,
+                    **({"lora": {k: v for k, v in self.lora.items()}} if self.lora else {}),
+                },
             }
         )
         temporary = path.with_name("run.json.tmp")
@@ -392,7 +457,9 @@ class Trainer:
                     "optimizer": self.optimizer.state_dict(),
                     "data_fingerprint": self.data.mixture.fingerprint(),
                     "tokenizer_fingerprint": tokenizer_fingerprint(self.tokenizer),
+                    **({"lora": {**self.lora, "state": lora_state(self.model)}} if self.lora else {}),
                 },
+                state_dict=merged_state_dict(self.model) if self.lora else None,
             )
             self.reporter.text(f"[checkpoint] step {self.state.step} {path}")
         self.fabric.barrier()

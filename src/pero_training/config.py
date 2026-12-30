@@ -564,6 +564,23 @@ class ClearMLConfig(Section):
     offline: bool = Field(False, description="Record locally without a server (ClearML offline mode).")
 
 
+class LoraConfig(Section):
+    """LoRA adapters (see pero_training/models/lora.py): the selected linear layers learn a low-rank update
+    ``alpha / rank * B @ A``; every other original parameter is frozen unless listed in ``trainable``."""
+
+    rank: int = Field(8, gt=0)
+    alpha: float = Field(16.0, gt=0)
+    dropout: float = Field(0.0, ge=0, lt=1, description="Dropout on the input of the low-rank update.")
+    targets: tuple[str, ...] = Field(
+        ("encoder.core.layers.*", "decoder.layers.*"),
+        min_length=1,
+        description="Glob patterns over module names selecting the linear layers that get adapters.",
+    )
+    trainable: tuple[str, ...] = Field(
+        (), description="Parameter name prefixes trained besides the adapters (e.g. decoder.output)."
+    )
+
+
 class FinetuneConfig(Section):
     """What a run changes of its starting model (see docs/training.md#fine-tuning). Parameters are named as
     in the model's ``named_parameters()``, e.g. ``backbone.layers.0``, ``encoder``, ``decoder.output``;
@@ -581,6 +598,8 @@ class FinetuneConfig(Section):
         description="--init: append the symbols of training.vocabulary that the checkpoint lacks (and the "
         "line separator of windows) and resize the output layers; existing symbols keep their weights.",
     )
+
+    lora: LoraConfig | None = Field(None, description="LoRA adapters (default: none).")
 
     @model_validator(mode="after")
     def _positive_scales(self) -> FinetuneConfig:

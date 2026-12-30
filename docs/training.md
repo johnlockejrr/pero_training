@@ -126,11 +126,49 @@ training:
   and the decoder's embedding get one row per new symbol (seeded initialization); every existing row is copied,
   with special tokens (CTC blank, boundary, padding) moved behind the new symbols, so the model's outputs for the
   old symbols do not change (tested). Only appending is supported. `run.json` lists the added symbols and the
+<<<<<<< HEAD
+  resized parameters. Without the option, the checkpoint's vocabulary is used as it is.
+- **BatchNorm** layers whose parameters are all frozen stay in evaluation mode, so their statistics are kept.
+=======
   resized parameters. Without the option, the checkpoint's vocabulary is used as it is. It is an error without
   `--init`, with nothing that could be added (no `training.vocabulary` and no windows), and when `freeze` covers a
   resized parameter, whose new rows would keep their random initialization.
+>>>>>>> 46-finetuning
 - All of it is stored with the run, so `--resume` continues the same fine-tuning (the extended model is in the
   checkpoint).
+
+### LoRA
+
+```yaml
+training:
+  finetune:
+    lora: {rank: 8, alpha: 16, dropout: 0.0, targets: [encoder.core.layers.*, decoder.layers.*], trainable: []}
+```
+
+The linear layers matched by `targets` (glob patterns over module names, e.g. `decoder.layers.*.feed_forward.*`)
+learn a low-rank update `alpha / rank · B A` (`B` starts at zero, so training starts from the original model). Every
+other original parameter is frozen, except the prefixes in `trainable` (e.g. `decoder.output`). Transformer encoders
+and decoders have such layers; recurrent encoders and convolutions do not.
+
+- **It needs `--init`:** adapters on a new or `--init-encoder` model would sit on random layers, so that is refused.
+- **`trainable`** applies to parameters outside the adapted layers. The weights of adapted layers always stay frozen,
+  so `trainable: [decoder]` trains the decoder's biases, norms and embedding, not its adapted weights.
+- **With `extend_vocabulary`** the resized parameters (output layers, embedding) train in full, so the new symbols
+  are learned. Such a run has no adapter-only file.
+- **`freeze`** must not cover adapted layers: an adapter under a frozen prefix would still train, so the overlap is
+  refused.
+
+- **Checkpoints** store the merged weights as the model, so they evaluate, bundle and export like any other.
+  Training checkpoints also keep the adapters and the original weights, so `--resume` continues exactly.
+- **Adapter files** hold only the adapters and the fingerprint of the base weights:
+
+  ```bash
+  pero-training model adapter runs/lora/checkpoints/best.pt --output adapter.pt
+  pero-training model apply-adapter base.pt adapter.pt --output merged.pt   # base checked by fingerprint
+  ```
+
+  A run that also trained other parameters (`trainable`, or `extend_vocabulary` rows) has no adapter-only file;
+  use its checkpoint.
 
 ## Distributed training
 
