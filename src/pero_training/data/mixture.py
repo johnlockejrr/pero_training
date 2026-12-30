@@ -152,8 +152,9 @@ class DatasetMixture:
     def fingerprint(self) -> str:
         """Identifies the member datasets by name and content fingerprint (see
         `pero_training.data.lmdb`), not by path: moving or copying a dataset keeps the fingerprint, a
-        rebuilt dataset with different records changes it. Datasets finished without a content
-        fingerprint are an error (add one with ``pero-training data fingerprint``)."""
+        rebuilt dataset with different records changes it. A dataset read with an alignment set adds the
+        set's fingerprint (`AlignmentSet.fingerprint`), so new alignments change it too. Datasets finished
+        without a content fingerprint are an error (add one with ``pero-training data fingerprint``)."""
         digest = hashlib.sha256()
         for name, dataset in zip(self.names, self.datasets, strict=True):
             if dataset.content_fingerprint is None:
@@ -162,6 +163,8 @@ class DatasetMixture:
                     f"`pero-training data fingerprint {dataset.path}`"
                 )
             digest.update(f"{name}\0{dataset.content_fingerprint}\0".encode())
+            if dataset.alignments is not None:
+                digest.update(f"alignments\0{dataset.alignments.fingerprint()}\0".encode())
         return digest.hexdigest()[:16]
 
     def close(self) -> None:
