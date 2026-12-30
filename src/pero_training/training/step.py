@@ -77,7 +77,8 @@ class CtcObjective:
 
 class SequenceObjective:
     """Teacher-forced, length-normalized cross-entropy of an
-    :class:`~pero_training.models.encoder_decoder.EncoderDecoderModel` (see ``sequence_loss``), plus
+    :class:`~pero_training.models.encoder_decoder.EncoderDecoderModel` or a
+    :class:`~pero_training.models.decoder_only.DecoderOnlyModel` (see ``sequence_loss``), plus
     ``ctc_weight`` times the length-normalized CTC loss of its auxiliary head, if it has one.
 
     The step's normalization stays the number of lines the decoder can learn from. A line with too few

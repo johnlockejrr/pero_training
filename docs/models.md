@@ -1,7 +1,7 @@
 # Models
 
-`model.type` selects the family: `ctc` (default) or `encoder_decoder`. Both consist of an image backbone, a
-sequence encoder and an output head, and share the trainer, the evaluator and the
+`model.type` selects the family: `ctc` (default), `encoder_decoder` or `decoder_only`. All consist of an image
+backbone, a sequence encoder and an output head, and share the trainer, the evaluator and the
 [visual sequence contract](design/contracts.md#visual-sequences). In eval mode a line gets the same result alone
 and in any batch.
 
@@ -75,6 +75,28 @@ new encoder–decoder.
   difference.
 - The auxiliary head is copied too if characters and `output_kernel` are the same. The decoder starts from random weights.
 - The universal PERO model has a recurrent encoder, so a model built on it cannot be exported to PERO.
+
+## Decoder-only
+
+`DecoderOnlyModel` (`model.type: decoder_only`) has one Transformer stack (`model.decoder` settings) instead of an
+encoder and a decoder. The backbone's features, projected to the stack's width, form a **visual prefix**; the
+sentence boundary and the text follow in the same sequence. The sequence encoder is usually `none`.
+
+- **Attention:** text tokens attend to the line's whole prefix and to earlier text. Prefix tokens attend to the
+  whole prefix (`model.prefix_attention: bidirectional`, the default) or only to earlier prefix tokens (`causal`, a
+  plain causal decoder over the concatenation). Prefix tokens never attend to text, and batch padding is never
+  attended to.
+- **Positions:** sinusoidal over each line's own sequence (prefix token `t` gets `t`, text token `i` gets
+  `prefix length + i`), plus a learned vector for prefix and one for text tokens.
+- **Compared with the encoder–decoder:** the same layers serve image and text, and every text token attends to the
+  image at every layer through self-attention instead of cross-attention. Sequences are longer (prefix plus text),
+  so attention costs grow with both.
+- **Training:** the encoder–decoder's objective (teacher forcing, loss only on text positions).
+- **Inference:** greedy with a key/value cache. The prefix runs once, then each step adds one token (the result
+  equals rerunning the whole sequence; tested).
+- **Export:** the native [bundle](export.md#inference-bundle) only; there is no PERO OCR engine for it.
+- **Reference model:** `configs/models/decoder_only_small.yaml`, the backbone of the encoder–decoder preset and 8
+  layers of width 256, 9.0M parameters.
 
 ## Checkpoints
 
