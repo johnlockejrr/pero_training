@@ -468,11 +468,12 @@ def _evaluate_model(args: argparse.Namespace) -> int:
     pero: PeroEngineRecognizer | PeroTransformerEngineRecognizer | None = None
     native_decoder: EncoderDecoderRecognizer | DecoderOnlyRecognizer | None = None
     try:
-        if engine_file and preset == "native":
+        if engine_file and preset in ("native", "windowed"):
             raise ValueError("an exported PERO engine runs only with a pero-* preset")
-        if preset != "native" and args.precision != "fp32":
+        if preset not in ("native", "windowed") and args.precision != "fp32":
             raise ValueError(
-                f"preset {preset} runs in fp32 like the engine; --precision {args.precision} is native only"
+                f"preset {preset} runs in fp32 like the engine; --precision {args.precision} is for the "
+                "native and windowed presets"
             )
         if args.pero_batch_size is not None and preset != "pero-0.8.0":
             raise ValueError("--pero-batch-size applies only to the pero-0.8.0 preset")
@@ -519,7 +520,7 @@ def _evaluate_model(args: argparse.Namespace) -> int:
             config = loaded.config.model_copy(update={"evaluation": requested.evaluation})
             normalization_source = "model"
             height = config.preprocessing.line_height
-            if preset == "native":
+            if preset in ("native", "windowed"):
                 dtype = {"fp32": None, "bf16": torch.bfloat16, "fp16": torch.float16}[args.precision]
                 recognizer = build_recognizer(loaded.model, loaded.tokenizer, dtype)
                 if isinstance(recognizer, EncoderDecoderRecognizer | DecoderOnlyRecognizer):
@@ -547,18 +548,48 @@ def _evaluate_model(args: argparse.Namespace) -> int:
     variants = ("diplomatic", "relaxed") if config.evaluation.relaxed else ("diplomatic",)
     settings = EvaluationSettings(NormalizationPolicy(config.text.normalization), variants)
     limits = BatchLimits(line_height=config.preprocessing.line_height, max_pixels=args.max_pixels)
-    precision = args.precision if preset == "native" else "fp32"
-    evaluation = evaluate_recognizer(
-        dataset,
-        recognizer,
-        samples,
-        limits,
-        device,
-        config.preprocessing.channel_order,
-        settings,
-        workers=args.workers,
-        conditions={"checkpoint": str(Path(args.checkpoint).resolve()), "precision": precision},
-    )
+    precision = args.precision if preset in ("native", "windowed") else "fp32"
+    windowed: dict[str, object] | None = None
+    if preset == "windowed":
+        from pero_training.inference.windowed import WindowedReader, WindowedSettings, evaluate_windowed
+
+        try:
+            if "\n" not in loaded.tokenizer.vocabulary:
+                raise ValueError(
+                    "the windowed preset needs a window-trained model (its vocabulary lacks the line "
+                    "separator; docs/windows.md#training)"
+                )
+            window_settings = WindowedSettings(
+                width=args.window_width or config.data.windows.width,
+                gap=config.data.windows.gap if args.window_gap is None else args.window_gap,
+                line_height=config.preprocessing.line_height,
+                overlap=args.window_overlap,
+                max_lines=args.window_max_lines,
+                on_mismatch=args.on_mismatch,
+                batch_size=args.window_batch_size,
+            )
+        except ValueError as error:
+            sys.stderr.write(f"error: {error}\n")
+            return 2
+        reader = WindowedReader(recognizer, window_settings, device, config.preprocessing.channel_order)
+        evaluation = evaluate_windowed(dataset, reader, samples, settings)
+        evaluation.timing["conditions"] = {
+            "checkpoint": str(Path(args.checkpoint).resolve()),
+            "precision": precision,
+        }
+        windowed = {**window_settings.describe(), **evaluation.info["windowed"]}
+    else:
+        evaluation = evaluate_recognizer(
+            dataset,
+            recognizer,
+            samples,
+            limits,
+            device,
+            config.preprocessing.channel_order,
+            settings,
+            workers=args.workers,
+            conditions={"checkpoint": str(Path(args.checkpoint).resolve()), "precision": precision},
+        )
     if not evaluation.lines:
         sys.stderr.write(
             f"error: no line was evaluated: all {len(samples)} selected lines exceed the batch limits "
@@ -568,6 +599,8 @@ def _evaluate_model(args: argparse.Namespace) -> int:
     layout = "PERO engine layout: 32 px zero padding on both sides, width rounded up to a multiple of 32"
     if preset == "native":
         layout = "whole lines, batch padding masked"
+    elif preset == "windowed":
+        layout = "lines of a page packed into windows, long lines in overlapping chunks (docs/windows.md)"
     elif isinstance(pero, PeroTransformerEngineRecognizer):
         layout += ", centred in 1088 px; greedy decoding from the boundary token"
     else:
@@ -581,6 +614,8 @@ def _evaluate_model(args: argparse.Namespace) -> int:
         "max_input_width": max_width,
         "truncated_lines": pero.truncated if pero is not None else 0,
     }
+    if windowed is not None:
+        inference["windows"] = windowed
     decoder = pero if isinstance(pero, PeroTransformerEngineRecognizer) else native_decoder
     if decoder is not None:  # autoregressive: the token limit and the lines it cut
         limit = (
@@ -1028,14 +1063,31 @@ def _add_evaluate_commands(commands: argparse._SubParsersAction[argparse.Argumen
     model.add_argument("--split", action="append", default=[], help="evaluate only these splits")
     model.add_argument("--device", help="torch device (default: cuda if available)")
     model.add_argument(
-        "--precision", choices=["fp32", "bf16", "fp16"], default="fp32", help="native preset only"
+        "--precision", choices=["fp32", "bf16", "fp16"], default="fp32", help="native and windowed presets"
     )
     model.add_argument(
         "--preset",
-        choices=["native", "pero-0.8.0", "pero-unbounded"],
+        choices=["native", "pero-0.8.0", "pero-unbounded", "windowed"],
         help="native: as in validation (default for checkpoints and bundles); pero-0.8.0: the PERO OCR 0.8.0 "
         "engine's input layout and width cap (default for ocr_engine.json); pero-unbounded: the same "
-        "layout without the cap (docs/export.md)",
+        "layout without the cap (docs/export.md); windowed: a window-trained model reads the lines of each "
+        "page packed into windows (docs/windows.md#windowed-inference)",
+    )
+    model.add_argument("--window-width", type=int, help="windowed: window width (default: the model's)")
+    model.add_argument(
+        "--window-gap", type=int, help="windowed: columns between lines (default: the model's)"
+    )
+    model.add_argument(
+        "--window-overlap", type=int, default=384, help="windowed: least overlap of the chunks of long lines"
+    )
+    model.add_argument("--window-max-lines", type=int, help="windowed: most lines per window")
+    model.add_argument("--window-batch-size", type=int, default=16, help="windowed: windows per batch")
+    model.add_argument(
+        "--on-mismatch",
+        choices=["reread", "keep"],
+        default="reread",
+        help="windowed: a window whose prediction has another number of lines: read its lines again alone "
+        "(reread), or assign the parts in order (keep)",
     )
     model.add_argument(
         "--pero-batch-size",
