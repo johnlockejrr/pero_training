@@ -10,6 +10,9 @@ pero-training evaluate model model.pt DATASET --output runs/eval-m --split test 
 # Score precomputed predictions: JSONL objects {"line_id": ..., "text": ..., "confidence": ...}
 pero-training evaluate predictions DATASET predictions.jsonl --output runs/eval-a --split test
 
+# Evaluate a model on multi-line windows of an aligned dataset (docs/windows.md#evaluation)
+pero-training evaluate windows model.pt DATASET --alignments ALIGNMENTS --output runs/eval-w --split test
+
 # Compare two evaluations (second − first); exit code 1 if they are not comparable
 pero-training evaluate compare runs/eval-a runs/eval-b [--variant relaxed]
 ```
