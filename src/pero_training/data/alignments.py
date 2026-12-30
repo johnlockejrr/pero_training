@@ -198,6 +198,14 @@ class AlignmentSet:
             )
         self._lmdb = str((self.path / LMDB_FILE).resolve())
 
+    def fingerprint(self) -> str:
+        """Identifies the set's content, not its path: its metadata (settings, provenance, number of entries)
+        and its index columns. Aligning a dataset again, also in place, changes it."""
+        digest = hashlib.sha256(json.dumps(self.meta, sort_keys=True).encode())
+        for column in sorted(COLUMNS):
+            digest.update((self.path / "index" / f"{column}.npy").read_bytes())
+        return digest.hexdigest()[:16]
+
     @property
     def columns(self) -> dict[str, Path]:
         """Index columns of the set (for `pero_training.data.index.LineIndex` overrides)."""

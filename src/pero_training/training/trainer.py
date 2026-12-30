@@ -115,6 +115,7 @@ RESUMABLE = (
     "data.workers",
     "evaluation.examples",
     "data.datasets.*.path",
+    "data.datasets.*.alignments",  # moved with its dataset; its content is in the data fingerprint
 )
 
 
@@ -125,9 +126,8 @@ def _flatten(config: Config) -> dict[str, Any]:
     flat["data.datasets"] = [d["name"] for d in datasets]  # names and order
     for entry in datasets:
         for key, value in entry.items():
-            flat[f"data.datasets.*.{key}" if key == "path" else f"data.datasets.{entry['name']}.{key}"] = (
-                value
-            )
+            paths = ("path", "alignments")
+            flat[f"data.datasets.*.{key}" if key in paths else f"data.datasets.{entry['name']}.{key}"] = value
     return flat
 
 
@@ -256,7 +256,9 @@ class Trainer:
             saved = stored.training
             self.state = TrainingState(**saved["state"])
             if saved["data_fingerprint"] != self.data.mixture.fingerprint():
-                raise TrainingError("cannot resume: the training data changed (dataset fingerprints differ)")
+                raise TrainingError(
+                    "cannot resume: the training data changed (dataset or alignment fingerprints differ)"
+                )
             if self.state.world_size != self.world_size:
                 fabric.print(
                     f"warning: resuming with world size {self.world_size} (was {self.state.world_size}); "

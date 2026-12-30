@@ -259,7 +259,9 @@ def test_evaluate_windows_command(
     assert code == 0
     metrics = json.loads((tmp_path / "eval/metrics.json").read_text())
     assert metrics["metrics"]["windows"] == 5 and metrics["settings"]["width"] == 480
-    assert metrics["separator_in_vocabulary"]
+    assert metrics["separator_in_vocabulary"] and metrics["min_confidence"] == 0.5
+    assert metrics["alignments"] is None and metrics["unterminated_windows"] is not None
+    assert metrics["max_output_tokens"] == load_checkpoint(checkpoint).config.model.decoder.max_length
     assert len((tmp_path / "eval/windows.jsonl").read_text().splitlines()) == 5
     assert '"windows": 5' in capsys.readouterr().out
     # Windows come only from aligned lines; a dataset without any is an error.
