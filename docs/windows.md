@@ -151,5 +151,8 @@ predictions = reader.read_page(records)  # the LineRecords of one page in readin
   Lines are grouped into pages by the index (`page`, `reading_order`); lines without a page are read alone.
 - **Confidence.** Each line gets its window's confidence, or the lowest confidence of its chunks.
 
+On B-MOD, windowed reading matched whole lines (1.23% against 1.22% CER) and was 1.6 times faster; 63% of the
+lines read in 1024 px chunks lost nothing measurable ([report](experiments/2026_12_31_windowed_inference_on_bmod.md)).
+
 `metrics.json` records the settings and counts under `inference.windows`: windows, chunked lines, mismatched windows
 and re-read lines. A model trained without windows is refused: it never writes `\n`.

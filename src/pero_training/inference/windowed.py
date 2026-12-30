@@ -53,7 +53,7 @@ class WindowedSettings:
     max_lines: int | None = None
     separator: str = "\n"
     on_mismatch: Literal["reread", "keep"] = "reread"
-    batch_size: int = 16
+    batch_size: int = 64
 
     def __post_init__(self) -> None:
         if self.width < 1 or self.line_height < 1 or self.batch_size < 1:

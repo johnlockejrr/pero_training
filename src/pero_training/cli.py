@@ -1081,7 +1081,7 @@ def _add_evaluate_commands(commands: argparse._SubParsersAction[argparse.Argumen
         "--window-overlap", type=int, default=384, help="windowed: least overlap of the chunks of long lines"
     )
     model.add_argument("--window-max-lines", type=int, help="windowed: most lines per window")
-    model.add_argument("--window-batch-size", type=int, default=16, help="windowed: windows per batch")
+    model.add_argument("--window-batch-size", type=int, default=64, help="windowed: windows per batch")
     model.add_argument(
         "--on-mismatch",
         choices=["reread", "keep"],
