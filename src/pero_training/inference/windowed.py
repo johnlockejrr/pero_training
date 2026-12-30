@@ -24,7 +24,8 @@ from __future__ import annotations
 
 import dataclasses
 import time
-from collections.abc import Sequence
+from collections import deque
+from collections.abc import Iterable, Iterator, Sequence
 from difflib import SequenceMatcher
 from typing import Any, Literal
 
@@ -154,30 +155,55 @@ def resized_line(record: LineRecord, line_height: int) -> np.ndarray:
     return image
 
 
-def render(plan: WindowPlan, records: Sequence[LineRecord], images: Sequence[np.ndarray]) -> Window:
-    """The window image of ``plan`` over the page's ``records`` (with their resized ``images``), and its
-    placement (no label)."""
+@dataclasses.dataclass(frozen=True, slots=True)
+class PreparedPage:
+    """The lines of one page resized to the line height (``images``), with their IDs and source widths,
+    and the windows over them (``plans`` and the rendered ``windows``): the CPU work, done by
+    :func:`prepare_page` (in loader workers by :func:`evaluate_windowed`)."""
+
+    line_ids: tuple[str, ...]
+    widths: tuple[int, ...]  # of the source crops
+    images: tuple[np.ndarray, ...]
+    plans: tuple[WindowPlan, ...]
+    windows: tuple[Window, ...]
+
+
+def render(
+    plan: WindowPlan, line_ids: Sequence[str], widths: Sequence[int], images: Sequence[np.ndarray]
+) -> Window:
+    """The window image of ``plan`` over a page's resized line ``images`` (source crops ``widths`` wide),
+    and its placement (no label)."""
     height = images[0].shape[0]
     canvas = np.zeros((height, plan.width, 3), dtype=np.uint8)
     slices = []
     for piece in plan.pieces:
-        record, image = records[piece.line], images[piece.line]
+        image, width = images[piece.line], widths[piece.line]
         canvas[:, piece.x : piece.x + piece.end - piece.start] = image[:, piece.start : piece.end]
-        scale = image.shape[1] / record.plain_width
+        scale = image.shape[1] / width
         slices.append(
             SourceSlice(
-                record.line_id,
+                line_ids[piece.line],
                 piece.start / scale,
-                min(piece.end / scale, float(record.plain_width)),
+                min(piece.end / scale, float(width)),
                 0,
                 0,
                 float(piece.x),
                 scale,
-                record.plain_width,
-                len(record.text),
+                width,
+                0,  # the text is not known at inference
             )
         )
     return Window(canvas, "", SamplePlacement(tuple(slices), plan.width))
+
+
+def prepare_page(records: Sequence[LineRecord], settings: WindowedSettings) -> PreparedPage:
+    """Resize the lines of one page (``records`` in reading order) and render its windows."""
+    images = tuple(resized_line(record, settings.line_height) for record in records)
+    line_ids = tuple(record.line_id for record in records)
+    widths = tuple(record.plain_width for record in records)
+    plans = tuple(plan_windows([image.shape[1] for image in images], settings))
+    windows = tuple(render(plan, line_ids, widths, images) for plan in plans)
+    return PreparedPage(line_ids, widths, images, plans, windows)
 
 
 @dataclasses.dataclass(slots=True)
@@ -226,18 +252,45 @@ class WindowedReader:
 
     def read_page(self, records: Sequence[LineRecord]) -> list[Prediction]:
         """Predictions for the lines of one page, ``records`` in reading order."""
+        return next(self.read_pages([prepare_page(records, self.settings)]))[1]
+
+    def read_pages(self, pages: Iterable[PreparedPage]) -> Iterator[tuple[PreparedPage, list[Prediction]]]:
+        """Each of ``pages`` with the predictions of its lines, in order. The windows of consecutive pages
+        share batches of ``batch_size``; a page is yielded once all its windows are read."""
+        size = self.settings.batch_size
+        waiting: list[tuple[list[Prediction], Window]] = []
+        pending: deque[tuple[PreparedPage, list[Prediction]]] = deque()
+
+        def run(count: int) -> None:
+            batch = waiting[:count]
+            del waiting[:count]
+            for (out, _), prediction in zip(batch, self._recognize([w for _, w in batch]), strict=True):
+                out.append(prediction)
+
+        for page in pages:
+            out: list[Prediction] = []
+            pending.append((page, out))
+            waiting.extend((out, window) for window in page.windows)
+            while len(waiting) >= size:
+                run(size)
+            while pending and len(pending[0][1]) == len(pending[0][0].windows):
+                page_done, done = pending.popleft()
+                yield page_done, self._finish(page_done, done)
+        while waiting:
+            run(size)
+        for page_done, done in pending:
+            yield page_done, self._finish(page_done, done)
+
+    def _finish(self, page: PreparedPage, predictions: list[Prediction]) -> list[Prediction]:
         settings = self.settings
-        images = [resized_line(record, settings.line_height) for record in records]
-        plans = plan_windows([image.shape[1] for image in images], settings)
-        windows = [render(plan, records, images) for plan in plans]
-        predictions = self._recognize(windows)
+        count = len(page.line_ids)
         first_window = self.stats.windows
-        self.stats.windows += len(plans)
-        texts: list[str | None] = [None] * len(records)
-        confidences: list[float | None] = [None] * len(records)
+        self.stats.windows += len(page.plans)
+        texts: list[str | None] = [None] * count
+        confidences: list[float | None] = [None] * count
         chunks: dict[int, list[tuple[Piece, Prediction]]] = {}
         reread: list[int] = []
-        for number, (plan, prediction) in enumerate(zip(plans, predictions, strict=True)):
+        for number, (plan, prediction) in enumerate(zip(page.plans, predictions, strict=True)):
             for piece in plan.pieces:
                 shown = {
                     "window": first_window + number,
@@ -245,7 +298,7 @@ class WindowedReader:
                     "start": piece.start,
                     "end": piece.end,
                 }
-                self.pieces.setdefault(records[piece.line].line_id, []).append(shown)
+                self.pieces.setdefault(page.line_ids[piece.line], []).append(shown)
             if plan.chunk:
                 self.stats.chunk_windows += 1
                 chunks.setdefault(plan.pieces[0].line, []).append((plan.pieces[0], prediction))
@@ -267,10 +320,15 @@ class WindowedReader:
         for line, parts_of_line in chunks.items():
             self.stats.long_lines += 1
             texts[line], confidences[line] = self._merge_chunks(parts_of_line)
-        if reread:
+        if reread:  # rare: read at once, in batches of their own
             self.stats.reread_lines += len(reread)
             alone = [
-                render(WindowPlan((Piece(line, 0, images[line].shape[1], 0),)), records, images)
+                render(
+                    WindowPlan((Piece(line, 0, page.images[line].shape[1], 0),)),
+                    page.line_ids,
+                    page.widths,
+                    page.images,
+                )
                 for line in reread
             ]
             self.stats.windows += len(alone)
@@ -313,19 +371,44 @@ def page_groups(dataset: Any, samples: np.ndarray) -> list[list[int]]:
     return [[sample for _, sample in sorted(group)] for group in groups.values()]
 
 
-def evaluate_windowed(dataset: Any, reader: WindowedReader, samples: np.ndarray, settings: Any = None) -> Any:
+class _Pages:
+    """The prepared pages of ``groups`` (sample lists) of ``dataset``: a map-style dataset for loader
+    workers."""
+
+    def __init__(self, dataset: Any, groups: list[list[int]], settings: WindowedSettings) -> None:
+        self.dataset, self.groups, self.settings = dataset, groups, settings
+
+    def __len__(self) -> int:
+        return len(self.groups)
+
+    def __getitem__(self, number: int) -> PreparedPage:
+        return prepare_page([self.dataset[sample] for sample in self.groups[number]], self.settings)
+
+
+def _same(page: PreparedPage) -> PreparedPage:
+    return page
+
+
+def evaluate_windowed(
+    dataset: Any, reader: WindowedReader, samples: np.ndarray, settings: Any = None, workers: int = 0
+) -> Any:
     """Read ``samples`` of ``dataset`` page by page with ``reader`` and score them like
     `pero_training.evaluation.evaluate_predictions`; the evaluation's timing and info get the window
-    statistics."""
+    statistics. ``workers`` loader processes read and prepare the pages."""
     from pero_training.evaluation.evaluator import evaluate_predictions
 
     predictions: dict[str, Prediction] = {}
     begin = time.perf_counter()
     groups = page_groups(dataset, samples)
-    for group in groups:
-        records = [dataset[sample] for sample in group]
-        for record, prediction in zip(records, reader.read_page(records), strict=True):
-            predictions[record.line_id] = prediction
+    loader: torch.utils.data.DataLoader[PreparedPage] = torch.utils.data.DataLoader(
+        _Pages(dataset, groups, reader.settings),  # type: ignore[arg-type]
+        batch_size=None,
+        collate_fn=_same,  # type: ignore[arg-type]
+        num_workers=workers,
+        prefetch_factor=4 if workers else None,
+    )
+    for page, page_predictions in reader.read_pages(loader):
+        predictions.update(zip(page.line_ids, page_predictions, strict=True))
     total = time.perf_counter() - begin
     evaluation = evaluate_predictions(dataset, predictions, samples, settings)
     stats = dataclasses.asdict(reader.stats)

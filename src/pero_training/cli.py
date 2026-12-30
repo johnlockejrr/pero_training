@@ -572,7 +572,7 @@ def _evaluate_model(args: argparse.Namespace) -> int:
             sys.stderr.write(f"error: {error}\n")
             return 2
         reader = WindowedReader(recognizer, window_settings, device, config.preprocessing.channel_order)
-        evaluation = evaluate_windowed(dataset, reader, samples, settings)
+        evaluation = evaluate_windowed(dataset, reader, samples, settings, workers=args.workers)
         evaluation.timing["conditions"] = {
             "checkpoint": str(Path(args.checkpoint).resolve()),
             "precision": precision,

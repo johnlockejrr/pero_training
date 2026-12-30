@@ -31,6 +31,7 @@ from pero_training.inference.windowed import (
     merge_overlap,
     page_groups,
     plan_windows,
+    prepare_page,
     resized_line,
 )
 from pero_training.models import load_checkpoint
@@ -344,6 +345,15 @@ def test_windowed_reader_reconstructs_lines(data_root: Path) -> None:
     assert reader.stats.long_lines >= 1 and reader.stats.packed_windows >= 1
     assert reader.stats.mismatched_windows == 0 and all(p.confidence == 0.9 for p in predictions)
     assert set(reader.pieces) == {record.line_id for record in records}
+    # The windows of several pages share batches; the pages come out in order.
+    pages = [[dataset[sample] for sample in group] for group in groups]
+    prepared = [prepare_page(page, settings) for page in pages]
+    count = sum(len(page.windows) for page in prepared)
+    recognizer = _Reader([record for page in pages for record in page])
+    reader = WindowedReader(recognizer, dataclasses.replace(settings, batch_size=count // 2 + 1))
+    read = list(reader.read_pages(prepared))
+    assert recognizer.calls == 2 and all(a is b for (a, _), b in zip(read, prepared, strict=True))
+    assert [[p.text for p in predictions] for _, predictions in read] == [[r.text for r in p] for p in pages]
     # A window whose prediction misses a line break: its lines are read again alone, or kept in order.
     wide = dataclasses.replace(settings, width=sum(widths) + 12 * 6)
     reader = WindowedReader(_Reader(records, merge_above=1), wide)
