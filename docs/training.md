@@ -46,6 +46,8 @@ training:
   training lines, or every pass repeats the same batches. Lines that cannot fit a batch are excluded and reported
   at startup.
 - `data.validation_lines` validates on a fixed random subset.
+- **Windows:** with `data.windows.fraction`, part of the batches show several lines of a page; datasets need
+  [alignments](alignment.md) for them. See [multi-line windows](windows.md#training).
 
 ## Steps
 
@@ -70,10 +72,10 @@ lines is an error. Checkpoints are written atomically and are ordinary [model ch
 |---|---|
 | `config.yaml` | resolved config |
 | `run.json` | per session: environment, command, seed, data and tokenizer fingerprints, parameter count |
-| `log.jsonl` | one object per report: `{"step", "group": "train" \| "validation", ...}` |
+| `log.jsonl` | one object per report: `{"step", "group": "train" \| "validation" \| "validation_windows", ...}` |
 | `checkpoints/latest.pt` | every `checkpoint_every` steps and at the end |
 | `checkpoints/best.pt` | the best validation CER |
-| `validation/step_XXXXXXXX/` | `metrics.json`, `lines.jsonl`, `examples.png` |
+| `validation/step_XXXXXXXX/` | `metrics.json`, `lines.jsonl`, `examples.png`; with validation windows also `windows.jsonl` |
 
 Every `log_every` steps the log gets loss, learning rate, gradient norm, feasible, excluded and skipped counts,
 throughput, data wait and GPU memory. With an [auxiliary CTC loss](models.md#auxiliary-ctc-loss) it also gets the parts

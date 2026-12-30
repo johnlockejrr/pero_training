@@ -36,7 +36,15 @@ import torch
 
 from pero_training.augment import PixelAugmenter, model_input
 from pero_training.config import Config, _leaves, dump_config
+from pero_training.data.windows import WindowCollator
 from pero_training.evaluation import EvaluationSettings, evaluate_recognizer, gather, summarize
+from pero_training.evaluation.windows import (
+    draw_windows,
+    evaluate_windows,
+    gather_windows,
+    summarize_windows,
+    window_record,
+)
 from pero_training.models import (
     build_model,
     build_recognizer,
@@ -48,11 +56,14 @@ from pero_training.text.normalization import NormalizationPolicy
 from pero_training.text.tokenizer import CharTokenizer
 from pero_training.training.data import (
     RunData,
+    check_window_tokenizer,
     new_tokenizer,
     open_mixture,
     select_run_data,
     training_loader,
     validation_limits,
+    validation_windows,
+    windows_per_batch,
 )
 from pero_training.training.report import ClearMLReporter, LocalReporter, NullReporter, Reporters
 from pero_training.training.step import build_objective, learning_rate, optimizer_step
@@ -94,6 +105,7 @@ RESUMABLE = (
     "data.workers",
     "evaluation.examples",
     "data.datasets.*.path",
+    "data.datasets.*.alignments",  # moved with its dataset; its content is in the data fingerprint
 )
 
 
@@ -104,9 +116,8 @@ def _flatten(config: Config) -> dict[str, Any]:
     flat["data.datasets"] = [d["name"] for d in datasets]  # names and order
     for entry in datasets:
         for key, value in entry.items():
-            flat[f"data.datasets.*.{key}" if key == "path" else f"data.datasets.{entry['name']}.{key}"] = (
-                value
-            )
+            paths = ("path", "alignments")
+            flat[f"data.datasets.*.{key}" if key in paths else f"data.datasets.{entry['name']}.{key}"] = value
     return flat
 
 
@@ -116,6 +127,14 @@ def resume_changes(stored: Config, new: Config) -> list[str]:
     old, current = _flatten(stored), _flatten(new)
     changed = sorted(k for k in old.keys() | current.keys() if old.get(k) != current.get(k))
     return [k for k in changed if not any(k == p or k.startswith(p + ".") for p in RESUMABLE)]
+
+
+def finish_distributed() -> None:
+    """End a distributed run: wait for all ranks, then destroy the process group, so no communication
+    thread is alive when a rank's process exits (Lightning Fabric leaves the group open)."""
+    if torch.distributed.is_available() and torch.distributed.is_initialized():
+        torch.distributed.barrier()
+        torch.distributed.destroy_process_group()
 
 
 def make_fabric(config: Config) -> Any:
@@ -170,7 +189,7 @@ def _parameter_groups(model: torch.nn.Module, weight_decay: float) -> list[dict[
 
 
 class Trainer:
-    """Train a CTC model with ``config`` into ``output`` (see the module docs). ``fabric`` must be
+    """Train a model with ``config`` into ``output`` (see the module docs). ``fabric`` must be
     launched; every rank constructs a Trainer and calls :meth:`fit`."""
 
     def __init__(
@@ -219,12 +238,14 @@ class Trainer:
             if init_encoder is not None:
                 copied = initialize_encoder(model, tokenizer, config, load_checkpoint(init_encoder, "cpu"))
                 fabric.print(f"initialized {', '.join(copied)} from {init_encoder}")
+        check_window_tokenizer(config, tokenizer)
         self.config, self.tokenizer, self.model = config, tokenizer, model
         training = config.training
         if self.device.type == "cuda" and training.tf32:
             torch.set_float32_matmul_precision("high")  # TF32 matmuls; cuDNN convolutions use TF32 by default
 
         self.data: RunData = select_run_data(config, open_mixture(config))
+        self.validation_windows = validation_windows(config, self.data)
         optimizer = torch.optim.AdamW(
             _parameter_groups(model, training.optimizer.weight_decay),
             lr=training.optimizer.lr,
@@ -236,7 +257,9 @@ class Trainer:
             saved = stored.training
             self.state = TrainingState(**saved["state"])
             if saved["data_fingerprint"] != self.data.mixture.fingerprint():
-                raise TrainingError("cannot resume: the training data changed (dataset fingerprints differ)")
+                raise TrainingError(
+                    "cannot resume: the training data changed (dataset or alignment fingerprints differ)"
+                )
             if self.state.world_size != self.world_size:
                 fabric.print(
                     f"warning: resuming with world size {self.world_size} (was {self.state.world_size}); "
@@ -339,15 +362,38 @@ class Trainer:
         finally:
             self.model.train()
         evaluation = gather(evaluation)
+        windows = self._validate_windows(recognizer)
         if not evaluation.lines:
             raise TrainingError(
                 f"validation evaluated no line: all {len(self.data.validation)} lines exceed the batch "
                 "limits (raise data.validation_max_pixels)"
             )
         summary = summarize(evaluation, self.settings)
+        if windows is not None:
+            summary["windows"] = summarize_windows(windows)
         if self.fabric.is_global_zero:
-            self._write_validation(summary, evaluation)
+            self._write_validation(summary, evaluation, windows)
         return summary
+
+    def _validate_windows(self, recognizer: Any) -> list[Any] | None:
+        """Scored validation windows of all ranks (each rank recognizes its part), or None."""
+        if self.validation_windows is None:
+            return None
+        count = self.config.data.windows.validation_windows
+        windows = draw_windows(self.validation_windows, count, self.rank, self.world_size)
+        collator = WindowCollator(self.validation_windows.settings, self.config.preprocessing.channel_order)
+        try:
+            results, _ = evaluate_windows(
+                recognizer,
+                windows,
+                collator,
+                windows_per_batch(self.config),
+                self.device,
+                self.settings.policy,
+            )
+        finally:
+            self.model.train()
+        return gather_windows(results)
 
     def synchronize_buffers(self) -> None:
         """Copy the buffers (BatchNorm running statistics) of rank 0 to all ranks. DDP broadcasts them at
@@ -357,13 +403,29 @@ class Trainer:
             for buffer in self.model.buffers():
                 torch.distributed.broadcast(buffer.data, src=0)
 
-    def _write_validation(self, summary: dict[str, Any], evaluation: Any) -> None:
+    def _write_validation(
+        self, summary: dict[str, Any], evaluation: Any, windows: list[Any] | None = None
+    ) -> None:
         import cv2
 
         from pero_training.evaluation.report import render_examples, worst_lines, write_results
 
         directory = self.output / "validation" / f"step_{self.state.step:08d}"
         write_results(directory, summary, evaluation, self.settings)
+        if windows is not None:
+            with (directory / "windows.jsonl").open("w", encoding="utf-8") as file:
+                for result in windows:
+                    file.write(json.dumps(window_record(result), ensure_ascii=False) + "\n")
+            window_metrics = summary["windows"]
+            self.reporter.scalars(
+                self.state.step,
+                "validation_windows",
+                {
+                    k: window_metrics[k]
+                    for k in ("cer", "cer_without_breaks", "line_count_accuracy", "line_cer")
+                    if window_metrics[k] is not None
+                },
+            )
         overall = summary["metrics"]["diplomatic"]["overall"]
         values = {k: overall[k] for k in ("cer", "wer", "line_accuracy")}
         values.update(evaluated=summary["evaluated"], too_large=summary["excluded"].get("too_large", 0))

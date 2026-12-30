@@ -458,6 +458,11 @@ class DatasetEntry(Section):
         "in the dataset); every source with training lines must be listed. Default: lines are drawn "
         "uniformly from the whole dataset.",
     )
+    alignments: Path | None = Field(
+        None,
+        description="Alignment set of this dataset (pero-training data align). Windows (data.windows) "
+        "use only lines with an alignment: from this set or stored with the records (PAGE geometry).",
+    )
     train_splits: tuple[str, ...] = Field(("train",), description="Splits used for training (may be empty).")
     validation_splits: tuple[str, ...] = Field((), description="Splits used for validation (may be empty).")
 
@@ -469,6 +474,34 @@ class DatasetEntry(Section):
             if not any(w > 0 for w in self.source_weights.values()):
                 raise ValueError("at least one source weight must be positive")
         return self
+
+
+class WindowsConfig(Section):
+    """Multi-line windows in training and validation (see pero_training/data/windows.py and
+    docs/windows.md). Lengths in model-input columns unless noted. Lines of a window are joined by a line
+    break (``\\n``), which is added to the vocabulary of new models that use windows."""
+
+    fraction: float = Field(
+        0.0, ge=0, le=1, description="Share of training batches that are window batches (0 = none)."
+    )
+    width: int = Field(3072, gt=0, description="Window width (at most; the rest is right padding).")
+    gap: int = Field(32, ge=0, description="Black columns between neighbouring lines.")
+    min_lines: int = Field(2, ge=1, description="Windows showing fewer lines are rejected.")
+    edge_margin: float = Field(
+        0.1, ge=0, description="Least distance of a cut from the characters' spans (line heights)."
+    )
+    min_confidence: float = Field(
+        0.5, ge=0, le=1, description="Least alignment confidence of the characters on both sides of a cut."
+    )
+    max_samples: int | None = Field(
+        None,
+        gt=0,
+        description="Windows per batch (default: as many as data.max_pixels allows, at most "
+        "data.max_samples).",
+    )
+    validation_windows: int = Field(
+        0, ge=0, description="Windows drawn from the validation lines and evaluated at each validation."
+    )
 
 
 class DataConfig(Section):
@@ -489,6 +522,7 @@ class DataConfig(Section):
     pool_size: int = Field(2048, gt=0, description="Samples sorted by width together when forming batches.")
     block_size: int = Field(1, gt=0, description="Shuffle blocks of consecutive samples (read locality).")
     replacement: bool = Field(False, description="Draw samples with replacement instead of per-pass.")
+    windows: WindowsConfig = WindowsConfig()
 
     @model_validator(mode="after")
     def _unique_names(self) -> DataConfig:
@@ -496,6 +530,11 @@ class DataConfig(Section):
         if len(set(names)) != len(names):
             raise ValueError(f"dataset names must be unique, got {names}")
         return self
+
+    @property
+    def uses_windows(self) -> bool:
+        """Whether training or validation uses windows (and the model needs the line separator)."""
+        return self.windows.fraction > 0 or self.windows.validation_windows > 0
 
 
 class OptimizerConfig(Section):
