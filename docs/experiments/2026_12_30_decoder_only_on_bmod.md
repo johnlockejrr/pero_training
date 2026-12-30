@@ -23,7 +23,7 @@ settings of the [auxiliary CTC report](2026_12_29_auxiliary_ctc_loss.md): 20,000
 | Config | [encoder_decoder_plain.yaml](2026_12_30_decoder_only_on_bmod/encoder_decoder_plain.yaml) | [decoder_only.yaml](2026_12_30_decoder_only_on_bmod/decoder_only.yaml) |
 
 - Neither model has the auxiliary CTC loss, because the decoder-only model has no encoder output to put it on. The
-  encoder–decoder with it comes from the [window report](2026_12_30_window_training_on_bmod.md) (`lines` run, a
+  encoder–decoder with it comes from the window report of [#52](https://github.com/michal-hradis/pero_training/pull/52) (`lines` run, a
   different GPU) as a reference.
 - Both runs used an RTX 4090 in bf16, one after the other.
 - Evaluation used the last checkpoint on the whole validation set in bf16 (`evaluate model --precision bf16`), with
