@@ -148,6 +148,14 @@ def resume_changes(stored: Config, new: Config) -> list[str]:
     return [k for k in changed if not any(k == p or k.startswith(p + ".") for p in RESUMABLE)]
 
 
+def finish_distributed() -> None:
+    """End a distributed run: wait for all ranks, then destroy the process group, so no communication
+    thread is alive when a rank's process exits (Lightning Fabric leaves the group open)."""
+    if torch.distributed.is_available() and torch.distributed.is_initialized():
+        torch.distributed.barrier()
+        torch.distributed.destroy_process_group()
+
+
 def make_fabric(config: Config) -> Any:
     """A Fabric for ``config.training`` (not launched)."""
     from lightning_fabric import Fabric

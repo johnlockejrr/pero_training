@@ -39,6 +39,7 @@ from pero_training.training import (
     SequenceObjective,
     Trainer,
     TrainingError,
+    finish_distributed,
     learning_rate,
     optimizer_step,
 )
@@ -171,6 +172,7 @@ def _rank_step(fabric: Any, output: Path) -> dict[str, Any]:
         # Fabric joins the processes before it reads their return values, so large results must not go
         # through its queue (a full pipe blocks the process).
         torch.save(update, output)
+    finish_distributed()  # no communication thread may outlive the rank (#55)
     return dataclasses.asdict(result)  # frozen dataclasses cannot be returned
 
 
@@ -442,7 +444,9 @@ def test_training_stops_after_too_many_skipped_steps(data_root: Path, tmp_path: 
 
 
 def _ddp_fit(fabric: Fabric, config: Config, output: Path) -> dict[str, Any]:
-    return Trainer(config, output, fabric).fit()
+    result = Trainer(config, output, fabric).fit()
+    finish_distributed()  # no communication thread may outlive the rank (#55)
+    return result
 
 
 def test_ddp_training_with_an_empty_validation_partition(data_root: Path, tmp_path: Path) -> None:
