@@ -414,16 +414,24 @@ class ModelConfig(Section):
 
     ``ctc``: backbone, sequence encoder and a 1D convolution to per-frame logits (``output_kernel``).
     ``encoder_decoder``: backbone, sequence encoder and an autoregressive ``decoder``; optionally an
-    ``auxiliary_ctc`` loss on the encoder."""
+    ``auxiliary_ctc`` loss on the encoder.
+    ``decoder_only``: backbone and sequence encoder (usually ``none``) give a visual prefix of one
+    Transformer stack (``decoder`` settings) that then generates the text (``prefix_attention``)."""
 
-    type: Literal["ctc", "encoder_decoder"] = "ctc"
+    type: Literal["ctc", "encoder_decoder", "decoder_only"] = "ctc"
     backbone: BackboneConfig = BackboneConfig()
     encoder: Annotated[
         Annotated[EncoderConfig, Tag("recurrent")] | Annotated[TransformerEncoderConfig, Tag("transformer")],
         Discriminator(_encoder_kind),
     ] = EncoderConfig()
     output_kernel: int = Field(3, ge=1, description="Width of the 1D convolution producing the logits (odd).")
-    decoder: DecoderConfig | None = Field(None, description="encoder_decoder only (defaults filled in).")
+    decoder: DecoderConfig | None = Field(
+        None, description="encoder_decoder and decoder_only only (defaults filled in)."
+    )
+    prefix_attention: Literal["bidirectional", "causal"] = Field(
+        "bidirectional",
+        description="decoder_only: visual tokens attend to all visual tokens, or only to earlier ones.",
+    )
     auxiliary_ctc: AuxiliaryCtcConfig | None = Field(
         None, description="encoder_decoder only: CTC loss on the encoder (default: none)."
     )
@@ -431,7 +439,8 @@ class ModelConfig(Section):
     @model_validator(mode="before")
     @classmethod
     def _default_decoder(cls, data: Any) -> Any:
-        if isinstance(data, dict) and data.get("type") == "encoder_decoder" and data.get("decoder") is None:
+        autoregressive = ("encoder_decoder", "decoder_only")
+        if isinstance(data, dict) and data.get("type") in autoregressive and data.get("decoder") is None:
             data = {**data, "decoder": {}}
         return data
 
@@ -439,10 +448,14 @@ class ModelConfig(Section):
     def _consistent(self) -> ModelConfig:
         if self.output_kernel % 2 == 0:
             raise ValueError("output_kernel must be odd (centred on its frame)")
-        if (self.type == "encoder_decoder") != (self.decoder is not None):
-            raise ValueError("model.decoder is required by type encoder_decoder and allowed only there")
+        if (self.type != "ctc") != (self.decoder is not None):
+            raise ValueError(
+                "model.decoder is required by types encoder_decoder and decoder_only, and allowed only there"
+            )
         if self.auxiliary_ctc is not None and self.type != "encoder_decoder":
             raise ValueError("model.auxiliary_ctc is allowed only with type encoder_decoder")
+        if self.prefix_attention != "bidirectional" and self.type != "decoder_only":
+            raise ValueError("model.prefix_attention: causal is allowed only with type decoder_only")
         return self
 
 

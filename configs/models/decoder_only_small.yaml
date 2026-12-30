@@ -1,0 +1,29 @@
+# Small decoder-only model (9.0M parameters with 511 characters): the VGG backbone of
+# encoder_decoder_small.yaml (horizontal stride 8) gives the visual prefix of one stack of 8 Transformer
+# layers of width 256, which then writes the text (docs/models.md#decoder-only). Native only: there is no
+# PERO OCR engine for it. Use it like the encoder-decoder preset, e.g.
+#   pero-training train -c configs/models/decoder_only_small.yaml -o training.vocabulary=... \
+#     -o "data.datasets=[{name: d, path: /data/d}]" --output runs/do_small
+format_version: 1
+model:
+  type: decoder_only
+  prefix_attention: bidirectional
+  backbone:
+    type: vgg
+    blocks:
+      - {channels: 64, convs: 2, pool: [2, 2], activation: relu}
+      - {channels: 128, convs: 2, pool: [2, 2], activation: relu}
+      - {channels: 256, convs: 2, pool: [2, 2], activation: relu}
+      - {channels: 256, convs: 2, pool: [2, 1], activation: leaky_relu}
+    batch_norm: true
+    dropout: 0.1
+  encoder:
+    type: none
+  decoder:
+    dim: 256
+    heads: 4
+    layers: 8
+    ff: 1024
+    dropout: 0.1
+    label_smoothing: 0.0
+    max_length: 512

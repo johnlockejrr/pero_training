@@ -105,6 +105,9 @@ def network_problems(config: Config) -> list[str]:
     model = config.model
     if config.preprocessing.channel_order != "bgr":
         problems.append("preprocessing.channel_order must be bgr (the engine feeds BGR)")
+    if model.type == "decoder_only":
+        problems.append("decoder_only models have no PERO OCR engine (use the native bundle)")
+        return problems
     if model.type == "encoder_decoder":
         if model.encoder.type not in ("transformer", "none"):
             problems.append(f"encoder {model.encoder.type}: the export supports transformer and none")

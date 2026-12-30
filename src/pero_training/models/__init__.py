@@ -17,6 +17,11 @@ from pero_training.models.ctc import (
     greedy_decode,
     token_spans,
 )
+from pero_training.models.decoder_only import (
+    DecoderOnlyModel,
+    DecoderOnlyRecognizer,
+    build_decoder_only_model,
+)
 from pero_training.models.encoder_decoder import (
     DecoderOutput,
     EncoderDecoderModel,
@@ -36,6 +41,8 @@ __all__ = [
     "CtcOutput",
     "CtcRecognizer",
     "DecodedLine",
+    "DecoderOnlyModel",
+    "DecoderOnlyRecognizer",
     "DecoderOutput",
     "EncoderDecoderModel",
     "EncoderDecoderRecognizer",
@@ -44,6 +51,7 @@ __all__ = [
     "OcrModel",
     "SequenceLoss",
     "build_ctc_model",
+    "build_decoder_only_model",
     "build_encoder_decoder_model",
     "build_model",
     "build_recognizer",

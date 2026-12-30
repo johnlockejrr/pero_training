@@ -7,6 +7,11 @@ import torch
 from pero_training.config import ModelConfig
 from pero_training.evaluation.evaluator import Recognizer
 from pero_training.models.ctc import CtcModel, CtcRecognizer, build_ctc_model
+from pero_training.models.decoder_only import (
+    DecoderOnlyModel,
+    DecoderOnlyRecognizer,
+    build_decoder_only_model,
+)
 from pero_training.models.encoder_decoder import (
     EncoderDecoderModel,
     EncoderDecoderRecognizer,
@@ -14,7 +19,7 @@ from pero_training.models.encoder_decoder import (
 )
 from pero_training.text.tokenizer import CharTokenizer, LayoutKind
 
-OcrModel = CtcModel | EncoderDecoderModel
+OcrModel = CtcModel | EncoderDecoderModel | DecoderOnlyModel
 
 
 def layout_kind(config: ModelConfig) -> LayoutKind:
@@ -25,6 +30,8 @@ def layout_kind(config: ModelConfig) -> LayoutKind:
 def build_model(config: ModelConfig, tokenizer: CharTokenizer) -> OcrModel:
     if config.type == "ctc":
         return build_ctc_model(config, tokenizer)
+    if config.type == "decoder_only":
+        return build_decoder_only_model(config, tokenizer)
     return build_encoder_decoder_model(config, tokenizer)
 
 
@@ -34,4 +41,6 @@ def build_recognizer(
     """Native greedy recognition (validation and ``evaluate model --preset native``)."""
     if isinstance(model, CtcModel):
         return CtcRecognizer(model, tokenizer, dtype)
+    if isinstance(model, DecoderOnlyModel):
+        return DecoderOnlyRecognizer(model, tokenizer, dtype)
     return EncoderDecoderRecognizer(model, tokenizer, dtype)

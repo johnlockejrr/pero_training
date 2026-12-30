@@ -445,7 +445,7 @@ def _evaluate_model(args: argparse.Namespace) -> int:
     from pero_training.data.batching import BatchLimits
     from pero_training.data.lmdb import LineDataset
     from pero_training.evaluation import EvaluationSettings, Recognizer, evaluate_recognizer
-    from pero_training.models import EncoderDecoderRecognizer, build_recognizer
+    from pero_training.models import DecoderOnlyRecognizer, EncoderDecoderRecognizer, build_recognizer
     from pero_training.models.bundle import load_model
     from pero_training.models.checkpoint import CheckpointError
     from pero_training.models.pero import (
@@ -466,7 +466,7 @@ def _evaluate_model(args: argparse.Namespace) -> int:
     preset = args.preset or ("pero-0.8.0" if engine_file else "native")
     recognizer: Recognizer
     pero: PeroEngineRecognizer | PeroTransformerEngineRecognizer | None = None
-    native_decoder: EncoderDecoderRecognizer | None = None
+    native_decoder: EncoderDecoderRecognizer | DecoderOnlyRecognizer | None = None
     try:
         if engine_file and preset == "native":
             raise ValueError("an exported PERO engine runs only with a pero-* preset")
@@ -522,7 +522,7 @@ def _evaluate_model(args: argparse.Namespace) -> int:
             if preset == "native":
                 dtype = {"fp32": None, "bf16": torch.bfloat16, "fp16": torch.float16}[args.precision]
                 recognizer = build_recognizer(loaded.model, loaded.tokenizer, dtype)
-                if isinstance(recognizer, EncoderDecoderRecognizer):
+                if isinstance(recognizer, EncoderDecoderRecognizer | DecoderOnlyRecognizer):
                     native_decoder = recognizer
             else:
                 network = network_from_model(config, loaded.model.eval())
