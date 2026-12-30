@@ -124,6 +124,7 @@ RESUMABLE = (
     "data.workers",
     "evaluation.examples",
     "data.datasets.*.path",
+    "data.datasets.*.alignments",  # moved with its dataset; its content is in the data fingerprint
 )
 
 
@@ -134,9 +135,8 @@ def _flatten(config: Config) -> dict[str, Any]:
     flat["data.datasets"] = [d["name"] for d in datasets]  # names and order
     for entry in datasets:
         for key, value in entry.items():
-            flat[f"data.datasets.*.{key}" if key == "path" else f"data.datasets.{entry['name']}.{key}"] = (
-                value
-            )
+            paths = ("path", "alignments")
+            flat[f"data.datasets.*.{key}" if key in paths else f"data.datasets.{entry['name']}.{key}"] = value
     return flat
 
 
@@ -218,6 +218,16 @@ class Trainer:
             raise TrainingError("--resume and --init are exclusive")
         if init_encoder is not None and (resume or init is not None):
             raise TrainingError("--init-encoder starts a new model: it excludes --resume and --init")
+        if config.training.finetune.lora is not None and not resume and init is None:
+            raise TrainingError(
+                "training.finetune.lora adapts a trained model: give it with --init (with --init-encoder or "
+                "without a checkpoint, the adapters would sit on randomly initialized layers)"
+            )
+        if config.training.finetune.extend_vocabulary and not resume and init is None:
+            raise TrainingError(
+                "training.finetune.extend_vocabulary extends the vocabulary of an --init checkpoint; "
+                "a new model gets its vocabulary from training.vocabulary"
+            )
 
         self.state = TrainingState(world_size=self.world_size)
         self.extension: dict[str, Any] = {}
@@ -247,6 +257,7 @@ class Trainer:
                 fabric.print(f"initialized {', '.join(copied)} from {init_encoder}")
         check_window_tokenizer(config, tokenizer)
         self.frozen = freeze(model, config.training.finetune.freeze)
+        self._check_new_rows_train(model)
         self.lora: dict[str, Any] | None = None
         if config.training.finetune.lora is not None:
             saved_lora = stored.training.get("lora") if resume and stored and stored.training else None
@@ -269,7 +280,9 @@ class Trainer:
             saved = stored.training
             self.state = TrainingState(**saved["state"])
             if saved["data_fingerprint"] != self.data.mixture.fingerprint():
-                raise TrainingError("cannot resume: the training data changed (dataset fingerprints differ)")
+                raise TrainingError(
+                    "cannot resume: the training data changed (dataset or alignment fingerprints differ)"
+                )
             if self.state.world_size != self.world_size:
                 fabric.print(
                     f"warning: resuming with world size {self.world_size} (was {self.state.world_size}); "
@@ -304,8 +317,14 @@ class Trainer:
         wanted = list(load_vocabulary(config.training.vocabulary)) if config.training.vocabulary else []
         if config.data.uses_windows:
             wanted.append(LINE_SEPARATOR)
+        if not wanted:
+            raise TrainingError(
+                "training.finetune.extend_vocabulary has nothing to add: set training.vocabulary (or train "
+                "with windows, which add the line separator)"
+            )
         added = extended_symbols(tokenizer, wanted)
         if not added:
+            self.fabric.print("extend_vocabulary: the checkpoint already has every symbol")
             self.extension = {"added_symbols": []}
             return model, tokenizer
         extended = CharTokenizer.from_dict(
@@ -327,12 +346,26 @@ class Trainer:
         assert lora is not None
         check_prefixes(model, lora.trainable, "training.finetune.lora.trainable")
         base = saved["base_fingerprint"] if saved is not None else state_fingerprint(model.state_dict())
+        # The rows of symbols added by extend_vocabulary must train (stored for --resume).
+        resized = (
+            list(saved.get("resized_parameters", []))
+            if saved is not None
+            else list(self.extension.get("resized_parameters", []))
+        )
         others = [
-            name for name, _ in model.named_parameters() if not any(_matches(name, p) for p in lora.trainable)
+            name
+            for name, _ in model.named_parameters()
+            if name not in resized and not any(_matches(name, p) for p in lora.trainable)
         ]
         freeze(model, others)
         torch.manual_seed(config.run.seed)  # adapter initialization: reproducible
         adapted = apply_lora(model, lora.targets, lora.rank, lora.alpha, lora.dropout)
+        overlap = [n for n in adapted if any(_matches(n, p) for p in config.training.finetune.freeze)]
+        if overlap:
+            raise TrainingError(
+                f"training.finetune.freeze covers layers that lora.targets adapt ({', '.join(overlap[:3])}"
+                f"{', ...' if len(overlap) > 3 else ''}); narrow the targets or the frozen prefixes"
+            )
         if saved is not None:
             load_lora_state(model, saved["state"])
         trains_others = any(
@@ -341,7 +374,27 @@ class Trainer:
             if not n.rsplit(".", 1)[-1].startswith("lora_")
         )
         self.fabric.print(f"LoRA rank {lora.rank} on {len(adapted)} linear layers")
-        return {"base_fingerprint": base, "adapted": adapted, "adapter_only": not trains_others}
+        return {
+            "base_fingerprint": base,
+            "adapted": adapted,
+            "resized_parameters": resized,
+            "adapter_only": not trains_others,
+        }
+
+    def _check_new_rows_train(self, model: Any) -> None:
+        """The parameters resized by ``extend_vocabulary`` hold the rows of the new symbols: they must
+        train, or the new symbols keep their random initialization."""
+        parameters = dict(model.named_parameters())
+        frozen = [
+            n
+            for n in self.extension.get("resized_parameters", [])
+            if n in parameters and not parameters[n].requires_grad
+        ]
+        if frozen:
+            raise TrainingError(
+                f"training.finetune.freeze covers {', '.join(frozen)}, which hold the rows of the added "
+                f"symbols {self.extension['added_symbols']!r}; they would keep their random initialization"
+            )
 
     def _train_mode(self) -> None:
         """Training mode, except BatchNorm layers of frozen parameters (their statistics are kept)."""

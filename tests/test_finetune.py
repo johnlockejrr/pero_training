@@ -19,6 +19,7 @@ from pero_training.testing.datasets import rendered_units
 from pero_training.text.tokenizer import CharTokenizer, LayoutKind
 from pero_training.text.vocabulary import Vocabulary
 from pero_training.training import Trainer
+from pero_training.training.trainer import TrainingError
 
 ALPHABET = "abcdeklmnorstx"
 CTC = (
@@ -189,3 +190,25 @@ def test_init_with_an_extended_vocabulary_and_resume(data_root: Path, tmp_path: 
     )
     with pytest.raises(ValueError, match="extend_vocabulary"):
         _fit(_config(data_root, *windows, model=SEQ), tmp_path / "windows", init=checkpoint)
+
+
+def test_extend_vocabulary_misuse_is_an_error(data_root: Path, tmp_path: Path) -> None:
+    _fit(_config(data_root, "training.steps=1", model=SEQ), tmp_path / "base")
+    checkpoint = tmp_path / "base/checkpoints/latest.pt"
+    more = (f"training.vocabulary={data_root / 'more.json'}", "training.finetune.extend_vocabulary=true")
+    with pytest.raises(TrainingError, match="--init"):
+        _fit(_config(data_root, *more, model=SEQ), tmp_path / "scratch")
+    with pytest.raises(TrainingError, match="nothing to add"):
+        _fit(
+            _config(
+                data_root, "training.vocabulary=null", "training.finetune.extend_vocabulary=true", model=SEQ
+            ),
+            tmp_path / "nothing",
+            init=checkpoint,
+        )
+    with pytest.raises(TrainingError, match="random initialization"):
+        _fit(
+            _config(data_root, *more, "training.finetune.freeze=[decoder]", model=SEQ),
+            tmp_path / "frozen",
+            init=checkpoint,
+        )

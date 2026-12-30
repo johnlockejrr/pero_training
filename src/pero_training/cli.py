@@ -649,9 +649,15 @@ def _evaluate_windows(args: argparse.Namespace) -> int:
         "settings": {
             k: getattr(settings, k) for k in ("width", "gap", "line_height", "min_lines", "edge_margin")
         },
+        "alignments": None if dataset.alignments is None else str(dataset.alignments.path.resolve()),
+        "alignments_fingerprint": None if dataset.alignments is None else dataset.alignments.fingerprint(),
+        "min_confidence": settings.min_confidence,
         "separator_in_vocabulary": settings.separator in loaded.tokenizer.vocabulary,
         "precision": args.precision,
         "metrics": summarize_windows(results),
+        # Windows cut by the decoder's token limit (model.decoder.max_length); None for CTC models.
+        "max_output_tokens": None if config.model.decoder is None else config.model.decoder.max_length,
+        "unterminated_windows": getattr(recognizer, "unterminated", None),
         "timing": timing,
     }
     output = Path(args.output)

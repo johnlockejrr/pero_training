@@ -20,6 +20,7 @@ from pero_training.testing.datasets import rendered_units
 from pero_training.text.tokenizer import CharTokenizer, LayoutKind
 from pero_training.text.vocabulary import Vocabulary
 from pero_training.training import Trainer
+from pero_training.training.trainer import TrainingError
 
 ALPHABET = "abcdeklmnorstx"
 SEQ = (
@@ -75,6 +76,7 @@ def data_root(tmp_path_factory: pytest.TempPathFactory) -> Path:
     )
     writer.close({})
     (root / "vocab.json").write_text(json.dumps(sorted(set(ALPHABET + " "))), encoding="utf-8")
+    (root / "more.json").write_text(json.dumps(sorted(set(ALPHABET + " QZ"))), encoding="utf-8")
     return root
 
 
@@ -191,3 +193,62 @@ def test_adapter_file_needs_a_pure_lora_run(
         )
         == 2
     )
+
+
+def test_lora_trains_the_rows_of_added_symbols_and_refuses_misuse(
+    data_root: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _fit(_config(data_root, "training.steps=2"), tmp_path / "base")
+    base_path = tmp_path / "base/checkpoints/latest.pt"
+    extended = (
+        LORA,
+        f"training.vocabulary={data_root / 'more.json'}",
+        "training.finetune.extend_vocabulary=true",
+    )
+    _fit(_config(data_root, *extended), tmp_path / "tuned", init=base_path)
+    tuned = load_checkpoint(tmp_path / "tuned/checkpoints/latest.pt")
+    lora = tuned.training["lora"]  # type: ignore[index]
+    assert "decoder.embedding.weight" in lora["resized_parameters"] and not lora["adapter_only"]
+    # The rows of Q and Z trained: they differ from a fresh extension with the same seed.
+    torch.manual_seed(0)
+    from pero_training.models.finetune import extend_vocabulary
+
+    base = load_checkpoint(base_path)
+    fresh, _ = extend_vocabulary(base.model, base.config.model, base.tokenizer, tuned.tokenizer)
+    q = tuned.tokenizer.vocabulary.symbols.index("Q")
+    assert not torch.equal(
+        tuned.model.state_dict()["decoder.embedding.weight"][q],
+        fresh.state_dict()["decoder.embedding.weight"][q],
+    )
+    capsys.readouterr()
+    assert (
+        main(
+            [
+                "model",
+                "adapter",
+                str(tmp_path / "tuned/checkpoints/latest.pt"),
+                "--output",
+                str(tmp_path / "a.pt"),
+            ]
+        )
+        == 2
+    )
+    assert "other than the adapters" in capsys.readouterr().err
+    # Resumed: equal to the uninterrupted run, the resized parameters still train.
+    Trainer(
+        _config(data_root, *extended),
+        tmp_path / "resumed",
+        Fabric(accelerator="cpu", devices=1),
+        init=base_path,
+    ).fit(until=2)
+    _fit(_config(data_root, *extended), tmp_path / "resumed", resume=True)
+    resumed = torch.load(tmp_path / "resumed/checkpoints/latest.pt", weights_only=True)["model"]
+    assert all(torch.equal(v, resumed[k]) for k, v in tuned.model.state_dict().items())
+    with pytest.raises(TrainingError, match="--init"):
+        _fit(_config(data_root, LORA), tmp_path / "scratch")
+    with pytest.raises(TrainingError, match=r"lora\.targets adapt"):
+        _fit(
+            _config(data_root, LORA, "training.finetune.freeze=[decoder]"),
+            tmp_path / "overlap",
+            init=base_path,
+        )
