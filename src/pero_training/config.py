@@ -454,6 +454,8 @@ class ModelConfig(Section):
             )
         if self.auxiliary_ctc is not None and self.type != "encoder_decoder":
             raise ValueError("model.auxiliary_ctc is allowed only with type encoder_decoder")
+        if self.prefix_attention != "bidirectional" and self.type != "decoder_only":
+            raise ValueError("model.prefix_attention: causal is allowed only with type decoder_only")
         return self
 
 

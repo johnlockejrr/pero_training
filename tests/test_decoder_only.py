@@ -61,6 +61,8 @@ def test_config_and_attention_mask() -> None:
     assert config.model.decoder is not None and config.model.prefix_attention == "bidirectional"
     with pytest.raises(ConfigError, match="decoder"):
         load_config(None, ["model.decoder={dim: 8}"])
+    with pytest.raises(ConfigError, match="prefix_attention"):
+        load_config(None, ["model.prefix_attention=causal"])
     assert network_problems(config) and "no PERO OCR engine" in network_problems(config)[-1]
     # Prefix of 2 context tokens padded to 3, then 2 text tokens.
     mask = attention_mask(torch.tensor([2]), 3, 2, bidirectional=True)[0, 0].int().tolist()
