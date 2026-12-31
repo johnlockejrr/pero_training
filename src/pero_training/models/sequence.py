@@ -12,21 +12,30 @@ from torch import nn
 from torch.nn.utils.rnn import pack_padded_sequence, pad_packed_sequence
 
 from pero_training.config import EncoderConfig, TransformerEncoderConfig
-from pero_training.contracts import VisualSequence
+from pero_training.contracts import VisualSequence, to_device
 from pero_training.models.attention import TransformerEncoder
 
 
 def _run(rnn: nn.LSTM | nn.GRU, features: torch.Tensor, lengths: torch.Tensor) -> torch.Tensor:
-    """``rnn`` over ``features`` ``[B, T, D]`` with per-sample ``lengths``; zeros beyond each length."""
+    """``rnn`` over ``features`` ``[B, T, D]`` with per-sample ``lengths`` (on the CPU: packing reads them
+    there, and reading them from the GPU would wait for it); zeros beyond each length."""
     total = features.shape[1]
+    lengths = lengths.cpu()  # a no-op for CPU lengths
     nonempty = lengths > 0
     if bool(nonempty.all()):
-        packed = pack_padded_sequence(features, lengths.cpu(), batch_first=True, enforce_sorted=False)
+        # Sorted here, with the order copied by to_device: with enforce_sorted=False, packing and unpacking
+        # copy their sort indices to the GPU from pageable memory, which waits for the GPU.
+        sorted_lengths, order = lengths.sort(descending=True)
+        order_on_device = to_device(order, features.device)
+        packed = pack_padded_sequence(features[order_on_device], sorted_lengths, batch_first=True)
         output, _ = rnn(packed)
-        return pad_packed_sequence(output, batch_first=True, total_length=total)[0]
+        padded = pad_packed_sequence(output, batch_first=True, total_length=total)[0]
+        return torch.empty_like(padded).index_copy_(0, order_on_device, padded)
     result = features.new_zeros(features.shape[0], total, 2 * rnn.hidden_size)
     if bool(nonempty.any()):
-        result[nonempty] = _run(rnn, features[nonempty], lengths[nonempty])
+        rows = nonempty.nonzero().flatten()
+        on_device = to_device(rows, features.device)
+        result[on_device] = _run(rnn, features[on_device], lengths[rows])
     return result
 
 
@@ -77,19 +86,22 @@ class MultiscaleRecurrent(nn.Module):
         x = nn.functional.pad(features, (0, 0, 0, padded - total))
         result = features.new_zeros(features.shape[0], padded, self.output_size)
         scale_lengths = lengths
+        host_lengths = sequence.cpu_lengths()  # for packing, without waiting for the GPU
+        scale_host = host_lengths
         for number, layer in enumerate(self.layers):
             if number:
                 fill = torch.finfo(x.dtype).min
                 x = x.masked_fill(~valid[..., None], fill)
                 x = nn.functional.max_pool1d(x.transpose(1, 2), 2).transpose(1, 2)
                 scale_lengths = (scale_lengths + 1) // 2
+                scale_host = (scale_host + 1) // 2
                 valid = torch.arange(x.shape[1], device=x.device)[None, :] < scale_lengths[:, None]
                 x = x.masked_fill(~valid[..., None], 0.0)
-            output = _run(layer, x, scale_lengths)
+            output = _run(layer, x, scale_host)
             result = result + output.repeat_interleave(2**number, dim=1)
         result = result[:, :total]
         if self.final_layer is not None:
-            result = _run(self.final_layer, result, lengths)
+            result = _run(self.final_layer, result, host_lengths)
         return VisualSequence(result, lengths, sequence.stride, sequence.offset, sequence.host_lengths)
 
 

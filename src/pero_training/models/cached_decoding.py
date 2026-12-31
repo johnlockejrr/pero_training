@@ -19,6 +19,9 @@ So a step has fixed shapes and no host synchronization, and on CUDA it is captur
 otherwise limited by the launch rate of the host, not by the GPU. Whether all lines have ended is checked
 every ``check_every`` steps; steps after a line's end do not change its result.
 
+Without a graph (on the CPU, or ``graphs=False``) fixed shapes gain nothing: each step attends only to the
+filled cache slots and the end is checked after every step, as rerunning or a growing cache would do.
+
 The results are those of ``greedy_generate`` (rerunning the whole sequence) up to floating-point rounding
 (attention over a masked cache sums in another order). It lives apart from ``attention.py``, which must stay
 TorchScript-compatible for the PERO export.
@@ -77,10 +80,16 @@ class _GreedySteps:
         self.log_probability = torch.zeros(batch, dtype=torch.float64, device=device)
         self.produced = torch.zeros(batch, dtype=torch.int64, device=device)
         self.graph: torch.cuda.CUDAGraph | None = None
-        if graphs and device.type == "cuda" and max_length > 0:
+        self.slots: int | None = None  # cache slots a step attends to; None: all (fixed shapes for graphs)
+        # A batch of empty lines decodes nothing: capturing would cost more than the whole batch.
+        if graphs and device.type == "cuda" and max_length > 0 and not bool(self.empty.all()):
             self._capture()
 
     def _logits(self) -> torch.Tensor:
+        raise NotImplementedError
+
+    def _filled(self, step: int) -> int:
+        """The cache slots filled once step ``step`` (from 0) has written its token."""
         raise NotImplementedError
 
     def _reset(self) -> None:
@@ -107,7 +116,8 @@ class _GreedySteps:
         stream = torch.cuda.Stream()  # type: ignore[no-untyped-call]
         stream.wait_stream(torch.cuda.current_stream())
         with torch.no_grad(), torch.cuda.stream(stream):
-            for _ in range(2):  # warm up (lazy initialization of kernels and workspaces)
+            # Warm up (lazy initialization of kernels and workspaces), within the buffers of max_length steps.
+            for _ in range(min(2, self.max_length)):
                 self._step()
         torch.cuda.current_stream().wait_stream(stream)
         self._reset()
@@ -120,12 +130,15 @@ class _GreedySteps:
     def run(self) -> list[GeneratedLine]:
         with torch.no_grad():
             for step in range(self.max_length):
-                if step % self.check_every == 0 and bool(self.done.all()):
+                check = self.check_every if self.graph is not None else 1
+                if step % check == 0 and bool(self.done.all()):
                     break
                 if self.graph is not None:
                     self.graph.replay()
                 else:
+                    self.slots = self._filled(step)
                     self._step()
+            self.slots = None
         return self._lines()
 
     def _lines(self) -> list[GeneratedLine]:
@@ -213,12 +226,16 @@ class CachedGreedyDecoder(_GreedySteps):
         self.key_positions = torch.arange(max(max_length, 1), device=device)
         self._start(lengths, boundary, pad, max_length, graphs, check_every)
 
+    def _filled(self, step: int) -> int:
+        return step + 1
+
     def _logits(self) -> torch.Tensor:
         decoder = self.decoder
         at = self.position.view(1)
         embedded = decoder.embedding(self.token)[:, None]
         x = embedded + self.table.index_select(0, at).to(embedded.dtype)[None]
-        self_mask = (self.key_positions <= self.position)[None, None, None, :]
+        end = self.slots
+        self_mask = (self.key_positions[:end] <= self.position)[None, None, None, :]
         for layer, (keys, values), (cross_keys, cross_values) in zip(
             self.layers, self.caches, self.cross, strict=True
         ):
@@ -227,7 +244,7 @@ class CachedGreedyDecoder(_GreedySteps):
             new_keys, new_values = attention.key_value(normed).chunk(2, dim=-1)
             keys.index_copy_(2, at, _heads(new_keys, self.heads).to(keys.dtype))
             values.index_copy_(2, at, _heads(new_values, self.heads).to(values.dtype))
-            x = x + _attend(attention, self.heads, normed, keys, values, self_mask)
+            x = x + _attend(attention, self.heads, normed, keys[:, :, :end], values[:, :, :end], self_mask)
             normed = layer.cross_attention_norm(x)
             x = x + _attend(
                 layer.cross_attention, self.heads, normed, cross_keys, cross_values, self.memory_mask
@@ -317,6 +334,10 @@ class CachedDecoderOnly(_GreedySteps):
         super()._reset()
         self.last.copy_(self.first)
 
+    def _filled(self, step: int) -> int:
+        # The step chooses text token step + 1 and runs it in slot T + step + 1 (after prefix and boundary).
+        return self.steps + step + 2
+
     def _logits(self) -> torch.Tensor:
         model = self.model
         logits: torch.Tensor = model.output(model.norm(self.last))[:, -1].float()
@@ -331,7 +352,8 @@ class CachedDecoderOnly(_GreedySteps):
         position = self.lengths + self.position
         x = x + self.table.index_select(0, position).to(x.dtype)[:, None] + model.types[1]
         filled = (self.key_positions >= self.steps) & (self.key_positions <= slot)
-        mask = (self.prefix_mask | filled[None, :])[:, None, None, :]
+        end = self.slots
+        mask = (self.prefix_mask | filled[None, :])[:, None, None, :end]
         for layer, (keys, values) in zip(self.layers, self.caches, strict=True):
-            x = self._block(layer, x, keys, values, slot.view(1), mask)
+            x = self._block(layer, x, keys, values, slot.view(1), mask, end)
         self.last.copy_(x)

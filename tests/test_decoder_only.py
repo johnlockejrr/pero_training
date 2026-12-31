@@ -125,6 +125,9 @@ def test_cached_decoding_with_graphs_matches_full_decoding(device: str) -> None:
             assert [line.confidence for line in lines] == pytest.approx(
                 [line.confidence for line in expected], rel=1e-4
             )
+        short = greedy_generate(model.decode, memory, model.boundary, model.pad, 1)
+        lines = CachedDecoderOnly(model, memory, 1).run()  # warm-up steps stay within one step's buffers
+        assert [line.ids for line in lines] == [line.ids for line in short]
     with pytest.raises(ValueError, match="eval mode"):
         CachedDecoderOnly(model.train(), memory, 20)
 

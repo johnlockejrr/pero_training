@@ -86,7 +86,8 @@ class CtcObjective:
             # No sample has a valid frame, so the recurrent layers did not run. Keep every parameter in
             # the graph (with zero gradient) so that DDP's gradient reduction sees all of them.
             total = total + 0.0 * sum(p.sum() for p in model.parameters() if p.requires_grad)
-        return ObjectiveOutput(total, _counts(loss.feasible, targets.lengths))
+        # ctc_loss decides feasibility on the CPU; the counts belong on the loss's device.
+        return ObjectiveOutput(total, _counts(to_device(loss.feasible, total.device), targets.lengths))
 
 
 class SequenceObjective:
@@ -189,9 +190,9 @@ def optimizer_step(
             output = objective(model, batch)
             fabric.backward(output.total)
         loss_sum += output.total.detach().double()
-        local += output.counts.to(fabric.device)
+        local += to_device(output.counts, fabric.device)
         for name, value in output.extra.items():
-            value = value.to(fabric.device).double()
+            value = to_device(value, fabric.device).double()
             extra_sums[name] = extra_sums[name] + value if name in extra_sums else value
     names = sorted(extra_sums)
     reduced = torch.cat([loss_sum[None], local, *(extra_sums[n][None] for n in names)])

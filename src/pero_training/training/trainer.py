@@ -200,6 +200,28 @@ def environment(fabric: Any) -> dict[str, Any]:
     }
 
 
+def adapt_optimizer_state(optimizer: torch.optim.Optimizer, fused: bool) -> None:
+    """Fit a loaded AdamW state to this run. ``load_state_dict`` keeps the stored ``fused`` flag and the
+    moments' memory layout, which may come from another device: a checkpoint of a CUDA run has channels-last
+    moments of the backbone's convolutions, and a fused kernel walks the raw memory without comparing strides,
+    so mismatched layouts would silently update the wrong weights. Set ``fused`` for this device, give every
+    moment its parameter's layout and put ``step`` where the chosen kernel expects it."""
+    inner = getattr(optimizer, "optimizer", optimizer)  # unwrap Fabric's optimizer
+    for group in inner.param_groups:
+        group["fused"] = fused
+        if fused:
+            group["foreach"] = None  # fused and foreach exclude each other
+        for parameter in group["params"]:
+            state = inner.state.get(parameter, {})
+            for key, value in list(state.items()):
+                if not isinstance(value, torch.Tensor):
+                    continue
+                if key == "step":
+                    state[key] = value.to(parameter.device if fused else "cpu", torch.float32)
+                elif value.shape == parameter.shape:
+                    state[key] = torch.empty_like(parameter, dtype=value.dtype).copy_(value)
+
+
 class Trainer:
     """Train a model with ``config`` into ``output`` (see the module docs). ``fabric`` must be
     launched; every rank constructs a Trainer and calls :meth:`fit`."""
@@ -306,6 +328,7 @@ class Trainer:
         self.train_model, self.optimizer = fabric.setup(model, optimizer)
         if resume:  # after setup: the state is moved to the device of the (now placed) parameters
             self.optimizer.load_state_dict(saved["optimizer"])
+            adapt_optimizer_state(self.optimizer, fused=self.device.type == "cuda")
         self.objective = build_objective(config.model, tokenizer)
         pixel = config.augmentation.pixel
         device_ops = [

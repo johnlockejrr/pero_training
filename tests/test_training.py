@@ -553,3 +553,37 @@ def test_local_reporter_and_missing_clearml(tmp_path: Path, monkeypatch: pytest.
     monkeypatch.setitem(sys.modules, "clearml", None)  # not installed
     with pytest.raises(RuntimeError, match="pip install"):
         ClearMLReporter(load_config().training.clearml, "task", {})
+
+
+@pytest.mark.parametrize("fused", [False, True])
+def test_resumed_optimizer_state_takes_the_layout_of_its_parameters(fused: bool) -> None:
+    """A CUDA run stores channels-last moments of its convolutions; a resumed run with NCHW weights must
+    apply them to the right weights, also with the fused kernel, which ignores strides."""
+    from pero_training.training.trainer import adapt_optimizer_state
+
+    torch.manual_seed(0)
+    stored = torch.nn.Conv2d(3, 4, 3)
+    resumed = copy.deepcopy(stored)
+    stored.to(memory_format=torch.channels_last)
+    gradients = [[torch.randn_like(p) for p in resumed.parameters()] for _ in range(2)]
+
+    def step(model: torch.nn.Module, optimizer: torch.optim.Optimizer, number: int) -> None:
+        for parameter, gradient in zip(model.parameters(), gradients[number], strict=True):
+            parameter.grad = torch.empty_like(parameter).copy_(gradient)  # in the parameter's layout
+        optimizer.step()
+
+    source = torch.optim.AdamW(stored.parameters(), lr=0.1, fused=True)  # as a CUDA run stores it
+    step(stored, source, 0)
+    target = torch.optim.AdamW(resumed.parameters(), lr=0.1, fused=fused)
+    step(resumed, target, 0)  # the same first update, in NCHW
+    target.load_state_dict(copy.deepcopy(source.state_dict()))  # as from a file: no shared tensors
+    adapt_optimizer_state(target, fused)
+    for parameter in resumed.parameters():
+        state = target.state[parameter]
+        assert state["exp_avg"].stride() == parameter.stride()
+        assert state["exp_avg_sq"].stride() == parameter.stride()
+    assert all(group["fused"] == fused for group in target.param_groups)
+    step(stored, source, 1)
+    step(resumed, target, 1)
+    for a, b in zip(stored.parameters(), resumed.parameters(), strict=True):
+        assert torch.allclose(a, b, atol=1e-6)

@@ -265,5 +265,8 @@ def test_cached_decoding_matches_full_decoding(device: str) -> None:
         assert [line.ids for line in lines] == [line.ids for line in expected]
         assert [line.terminated for line in lines] == [line.terminated for line in expected]
         assert [line.confidence for line in lines] == pytest.approx([line.confidence for line in expected])
+    short = greedy_generate(decode, memory, boundary, pad, 1)
+    lines = CachedGreedyDecoder(decoder, memory.features, memory.lengths, boundary, pad, 1).run()
+    assert [line.ids for line in lines] == [line.ids for line in short]
     with pytest.raises(ValueError, match="eval mode"):
         CachedGreedyDecoder(decoder.train(), memory.features, memory.lengths, boundary, pad, 20)
