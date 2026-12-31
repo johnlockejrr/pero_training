@@ -489,10 +489,10 @@ class Trainer:
                 rank=self.rank,
                 world_size=self.world_size,
             )
+            windows = self._validate_windows(recognizer)  # also in eval mode (no dropout)
         finally:
             self._train_mode()
         evaluation = gather(evaluation)
-        windows = self._validate_windows(recognizer)
         if not evaluation.lines:
             raise TrainingError(
                 f"validation evaluated no line: all {len(self.data.validation)} lines exceed the batch "
@@ -512,17 +512,9 @@ class Trainer:
         count = self.config.data.windows.validation_windows
         windows = draw_windows(self.validation_windows, count, self.rank, self.world_size)
         collator = WindowCollator(self.validation_windows.settings, self.config.preprocessing.channel_order)
-        try:
-            results, _ = evaluate_windows(
-                recognizer,
-                windows,
-                collator,
-                windows_per_batch(self.config),
-                self.device,
-                self.settings.policy,
-            )
-        finally:
-            self._train_mode()
+        results, _ = evaluate_windows(
+            recognizer, windows, collator, windows_per_batch(self.config), self.device, self.settings.policy
+        )
         return gather_windows(results)
 
     def synchronize_buffers(self) -> None:
