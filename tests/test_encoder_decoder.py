@@ -238,3 +238,32 @@ def test_layout_and_recognizer_errors(tmp_path: Path) -> None:
         save_checkpoint(
             tmp_path / "x.pt", config, CharTokenizer(Vocabulary(list("abcd")), LayoutKind.CTC), model
         )
+
+
+@pytest.mark.parametrize(
+    "device",
+    ["cpu", pytest.param("cuda", marks=pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA"))],
+)
+def test_cached_decoding_matches_full_decoding(device: str) -> None:
+    from pero_training.models.attention import TransformerDecoder
+    from pero_training.models.cached_decoding import CachedGreedyDecoder
+
+    torch.manual_seed(2)  # lines that end at various steps, or at the limit
+    classes, boundary, pad = 12, 10, 11
+    decoder = TransformerDecoder(classes, 24, 32, 4, 2, 64, 0.0).to(device).eval()
+    memory = VisualSequence(torch.randn(5, 9, 24).to(device), torch.tensor([9, 4, 0, 7, 1]), 8)
+
+    def decode(sequence: VisualSequence, tokens: torch.Tensor) -> torch.Tensor:
+        return decoder(tokens, sequence.features, sequence.lengths)
+
+    expected = greedy_generate(decode, memory, boundary, pad, 20)
+    assert [len(line.ids) for line in expected] == [7, 20, 0, 20, 4]
+    for graphs in (False, True):
+        cached = CachedGreedyDecoder(decoder, memory.features, memory.lengths, boundary, pad, 20, graphs, 3)
+        assert (cached.graph is not None) == (graphs and device == "cuda")
+        lines = cached.run()
+        assert [line.ids for line in lines] == [line.ids for line in expected]
+        assert [line.terminated for line in lines] == [line.terminated for line in expected]
+        assert [line.confidence for line in lines] == pytest.approx([line.confidence for line in expected])
+    with pytest.raises(ValueError, match="eval mode"):
+        CachedGreedyDecoder(decoder.train(), memory.features, memory.lengths, boundary, pad, 20)

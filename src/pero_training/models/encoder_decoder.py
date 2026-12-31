@@ -221,7 +221,11 @@ def greedy_generate(
 class EncoderDecoderRecognizer:
     """A :class:`~pero_training.evaluation.Recognizer` for an encoder–decoder model: greedy decoding in
     eval mode, optionally under autocast with ``dtype``, up to ``max_length`` tokens per line (default:
-    ``model.decoder.max_length``). ``unterminated`` counts lines cut by that limit."""
+    ``model.decoder.max_length``). ``unterminated`` counts lines cut by that limit.
+
+    ``cached`` (default): decode with a key/value cache, and on CUDA with the step replayed as a CUDA
+    graph unless ``graphs`` is False (`pero_training.models.cached_decoding`); otherwise rerun the decoder
+    over the whole prefix at every step (:func:`greedy_generate`)."""
 
     def __init__(
         self,
@@ -229,6 +233,8 @@ class EncoderDecoderRecognizer:
         tokenizer: CharTokenizer,
         dtype: torch.dtype | None = None,
         max_length: int | None = None,
+        cached: bool = True,
+        graphs: bool = True,
     ) -> None:
         if tokenizer.layout.kind is not LayoutKind.AUTOREGRESSIVE or tokenizer.layout.size != model.classes:
             raise ValueError(
@@ -240,6 +246,7 @@ class EncoderDecoderRecognizer:
         self.tokenizer = tokenizer
         self.dtype = dtype
         self.max_length = max_length or model.config.decoder.max_length
+        self.cached, self.graphs = cached, graphs
         self.unterminated = 0
 
     def __call__(self, batch: LineBatch) -> Sequence[Prediction]:
@@ -249,9 +256,23 @@ class EncoderDecoderRecognizer:
         )
         with torch.no_grad(), autocast:
             memory = self.model.encode(batch.images, batch.context_widths().to(device))
-            lines = greedy_generate(
-                self.model.decode, memory, self.model.boundary, self.model.pad, self.max_length
-            )
+            if self.cached:
+                from pero_training.models.cached_decoding import CachedGreedyDecoder
+
+                decoder = CachedGreedyDecoder(
+                    self.model.decoder,
+                    memory.features,
+                    memory.lengths,
+                    self.model.boundary,
+                    self.model.pad,
+                    self.max_length,
+                    graphs=self.graphs,
+                )
+                lines = decoder.run()
+            else:
+                lines = greedy_generate(
+                    self.model.decode, memory, self.model.boundary, self.model.pad, self.max_length
+                )
         self.unterminated += sum(not line.terminated for line in lines)
         return [Prediction(self.tokenizer.decode(line.ids), line.confidence) for line in lines]
 
