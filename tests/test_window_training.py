@@ -408,7 +408,11 @@ def test_evaluate_model_windowed_preset(data_root: Path, tmp_path: Path) -> None
         ]
     )  # fmt: skip
     assert code == 2
-    for options in (["--window-overlap", "100"], ["--max-pixels", "100000", "--preset", "windowed"]):
+    for options in (
+        ["--window-overlap", "100"],
+        ["--max-pixels", "100000", "--preset", "windowed"],
+        ["--max-lines", "8", "--preset", "windowed"],
+    ):
         code = main(
             [
                 "evaluate", "model", str(tmp_path / "run/checkpoints/latest.pt"), str(data_root / "pages"),

@@ -489,8 +489,10 @@ def _evaluate_model(args: argparse.Namespace) -> int:
         ]
         if window_options and preset != "windowed":
             raise ValueError(f"{', '.join(window_options)} apply only to the windowed preset")
-        if args.max_pixels is not None and preset == "windowed":
-            raise ValueError("--max-pixels does not apply to the windowed preset (use --window-batch-size)")
+        if (args.max_pixels is not None or args.max_lines is not None) and preset == "windowed":
+            raise ValueError(
+                "--max-pixels and --max-lines do not apply to the windowed preset (use --window-batch-size)"
+            )
         if args.pero_batch_size is not None and preset != "pero-0.8.0":
             raise ValueError("--pero-batch-size applies only to the pero-0.8.0 preset")
         # Transformer engines: the engine's 210 tokens per line, or (pero-unbounded) the model's limit.
@@ -564,7 +566,9 @@ def _evaluate_model(args: argparse.Namespace) -> int:
     variants = ("diplomatic", "relaxed") if config.evaluation.relaxed else ("diplomatic",)
     settings = EvaluationSettings(NormalizationPolicy(config.text.normalization), variants)
     limits = BatchLimits(
-        line_height=config.preprocessing.line_height, max_pixels=args.max_pixels or 2_000_000
+        line_height=config.preprocessing.line_height,
+        max_samples=args.max_lines or 32,
+        max_pixels=args.max_pixels or 2_000_000,
     )
     precision = args.precision if preset in ("native", "windowed") else "fp32"
     windowed: dict[str, object] | None = None
@@ -1116,6 +1120,9 @@ def _add_evaluate_commands(commands: argparse._SubParsersAction[argparse.Argumen
         "--max-pixels",
         type=int,
         help="input pixels per batch (default 2,000,000; not for the windowed preset)",
+    )
+    model.add_argument(
+        "--max-lines", type=int, help="lines per batch (default 32; not for the windowed preset)"
     )
     model.add_argument("--workers", type=int, default=2, help="data loader workers")
     model.add_argument("-c", "--config", help="YAML config (evaluation section)")

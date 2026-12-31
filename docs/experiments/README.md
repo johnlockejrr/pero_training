@@ -4,7 +4,7 @@ One dated report per experiment. Guides link here for evidence; they do not repe
 
 | Report | Outcome |
 |---|---|
-| [2026-12-31 Windowed inference on B-MOD](2026_12_31_windowed_inference_on_bmod.md) | Reading pages through windows matches whole lines (1.228% against 1.222% CER, difference within ±0.03) and is 1.6× faster with the cached decoder; long lines read in overlapping chunks lose nothing measurable. |
+| [2026-12-31 Windowed inference on B-MOD](2026_12_31_windowed_inference_on_bmod.md) | Reading pages through windows matches whole lines (1.230% against 1.222% CER) but is not faster (456 against 605 lines/s at equal batch size); long lines read in overlapping chunks lose nothing measurable. CUDA graphs decode a batch of windows 6.5× faster. |
 | [2026-12-30 Decoder-only on B-MOD](2026_12_30_decoder_only_on_bmod.md) | Validation CER 2.75% against 2.22% for the encoder–decoder of the same size after 20,000 steps, with the gap still closing; the auxiliary CTC loss (1.19%) matters more than the architecture. |
 | [2026-12-30 Window training on B-MOD](2026_12_30_window_training_on_bmod.md) | Windows read at 0.96% CER with 99.95% correct line counts; single-line CER 1.19% → 1.22% with half of the batches spent on windows. |
 | [2026-12-29 Window labels on real lines](2026_12_29_window_labels_on_real_lines.md) | No label errors visible at cuts, which are made only next to confidently read characters; 11% (Brno) and 23% (B-MOD) of the draws are rejected. |
