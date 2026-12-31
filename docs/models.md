@@ -52,9 +52,9 @@ cross-attention. Any encoder works natively; the PERO export needs `transformer`
 - **Inference:** greedy, until the boundary token or `max_length` tokens (default 512). Lines cut by the limit are
   reported as `unterminated`. `EncoderDecoderRecognizer` decodes with a key/value cache, and on CUDA each step is
   replayed as a CUDA graph (`models/cached_decoding.py`; `graphs=False` turns graphs off, `cached=False` reruns the
-  whole prefix each step). A small decoder is otherwise limited by how fast the host launches kernels: graphs made a
-  batch of 64 windows 5.8 times faster. The results equal those without the cache in FP32 (tested). Under BF16, rare
-  near-ties may break differently because the sums are rounded in another order.
+  whole prefix each step). A small decoder is otherwise limited by how fast the host launches kernels, which graphs
+  avoid. The results equal those without the cache in FP32 (tested). Under BF16, rare near-ties may break
+  differently because the sums are rounded in another order.
 - **Reference model:** `configs/models/encoder_decoder_small.yaml`, stride 8, 4 + 4 layers of width 256, 10.0M
   parameters.
 
