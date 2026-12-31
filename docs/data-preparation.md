@@ -49,7 +49,8 @@ in training and test.
 
 ## Line crops
 
-A line needs a baseline and its heights above and below it (PERO's `custom="heights_v2:[up,down]"`). Missing
+A line needs a baseline and its heights above and below it (PERO's `custom="heights_v2:[up,down]"`, or
+`{"heights": [up, down]}` of newer versions). Missing
 heights are estimated from the line polygon and counted under `notes`.
 
 The cropper (`curved-arc@1`, `pero_training/prepare/transform.py`) rectifies curved lines: crop columns follow
@@ -101,7 +102,7 @@ annotations.
 
 - **Skipped input is counted by reason** (`bad_page_xml`, `missing_image`, `unreadable_image`,
   `image_size_mismatch`, `bad_line_id`, `no_text`, `empty_text`, `no_baseline`, `no_heights`, `bad_geometry`,
-  `too_narrow`, `invalid_record`). The first 1000 messages are kept in `dataset.json`.
+  `too_narrow`, `too_wide` (a crop beyond OpenCV's 32,767 columns: broken geometry), `invalid_record`). The first 1000 messages are kept in `dataset.json`.
 - **Line IDs must be unique.** LMDB datasets detect duplicates between units only at the end, and then stay
   unfinished; directory datasets stop at the first one.
 - **`--workers N`** does not change the output or its order, and memory stays bounded.

@@ -2,7 +2,8 @@
 read as well (:mod:`pero_training.prepare.alto`).
 
 Only what line preparation needs is read: page image name and size, text lines in reading order with
-their baseline, polygon, heights (PERO's ``custom="heights_v2:[up,down]"``), transcription and optional
+their baseline, polygon, heights (PERO's ``custom="heights_v2:[up,down]"`` or ``{"heights": [up, down]}``),
+transcription and optional
 word and glyph geometry (``TextLine/Word/Glyph``). Problems that make a line unusable are reported per
 line, not raised for the page.
 """
@@ -102,13 +103,15 @@ def _text(element: ET.Element) -> str | None:
     return unicode.text or ""
 
 
+# PERO OCR writes ``heights_v2:[up,down]``, newer versions a JSON object ``{"heights": [up, down]}``.
 _HEIGHTS_V2 = re.compile(r"heights_v2:\s*(\[[^\]]*\])")
+_HEIGHTS_JSON = re.compile(r"\"heights\"\s*:\s*(\[[^\]]*\])")
 
 
 def _heights(custom: str | None) -> tuple[float, float] | None:
     if not custom:
         return None
-    match = _HEIGHTS_V2.search(custom)
+    match = _HEIGHTS_V2.search(custom) or _HEIGHTS_JSON.search(custom)
     if match is None:
         return None
     try:
