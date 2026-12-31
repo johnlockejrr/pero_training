@@ -14,7 +14,16 @@ from pathlib import Path
 from typing import Annotated, Any, Literal
 
 import yaml
-from pydantic import BaseModel, ConfigDict, Discriminator, Field, Tag, ValidationError, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Discriminator,
+    Field,
+    Tag,
+    ValidationError,
+    ValidationInfo,
+    model_validator,
+)
 
 #: Version of the config file format. Bump it when a change makes old files invalid or changes meaning.
 CONFIG_FORMAT_VERSION: Literal[1] = 1
@@ -148,6 +157,14 @@ class PixelAugmentation(Section):
     tint: PixelOperation = _operation(0.92, 1.08, "per-channel gain")
     noise: PixelOperation = _operation(0.005, 0.03, "Gaussian noise standard deviation")
     jpeg: PixelOperation = _operation(40, 90, "JPEG quality (applied with OpenCV in the loader workers)")
+    stroke: PixelOperation = _operation(-0.5, 0.5, "stroke width: < 0 thinner, > 0 bolder ink (3x3 blend)")
+    saturation: PixelOperation = _operation(0.5, 1.5, "colour saturation factor")
+    grayscale: PixelOperation = _operation(1.0, 1.0, "blend towards the channel mean (1 = grey)")
+    shading: PixelOperation = _operation(0.0, 0.3, "darkening at the dark end of an illumination ramp")
+    binarize: PixelOperation = _operation(0.35, 0.65, "threshold between background and ink levels")
+    quantize: PixelOperation = _operation(4, 16, "number of grey levels")
+    invert: PixelOperation = _operation(1.0, 1.0, "light text on dark (the strength is unused)")
+    speckle: PixelOperation = _operation(0.001, 0.005, "fraction of pixels set to black or white")
 
     @model_validator(mode="before")
     @classmethod
@@ -183,6 +200,14 @@ _PIXEL_BOUNDS: dict[str, tuple[float, float]] = {
     "tint": (0.0, 5.0),
     "noise": (0.0, 1.0),
     "jpeg": (1.0, 100.0),
+    "stroke": (-1.0, 1.0),
+    "saturation": (0.0, 5.0),
+    "grayscale": (0.0, 1.0),
+    "shading": (0.0, 1.0),
+    "binarize": (0.0, 1.0),
+    "quantize": (2.0, 256.0),
+    "invert": (0.0, 1.0),
+    "speckle": (0.0, 0.5),
 }
 
 
@@ -196,6 +221,13 @@ _PIXEL_PRESET: dict[str, Any] = {
     "tint": {"probability": 0.3},
     "noise": {"probability": 0.3},
     "jpeg": {"probability": 0.3},
+    "stroke": {"probability": 0.2},
+    "saturation": {"probability": 0.2},
+    "grayscale": {"probability": 0.15},
+    "shading": {"probability": 0.2},
+    "binarize": {"probability": 0.03},
+    "quantize": {"probability": 0.03},
+    "speckle": {"probability": 0.05},
 }
 
 #: Values of the augmentation presets; explicitly configured values take precedence.
@@ -267,7 +299,9 @@ class AugmentationConfig(Section):
     """Training-time augmentation; never applied in validation, evaluation or inference.
 
     ``preset`` fills in the values it defines; values set explicitly take precedence. The resolved config
-    lists every value, so a stored run does not depend on the preset definitions."""
+    lists every value, so a stored run does not depend on the preset definitions: a config read as resolved
+    (``config_from_dict(..., resolved=True)``) gets no preset values, and a key added after it was stored
+    takes its default, so a resumed run does not start new operations of its preset."""
 
     preset: Literal["none", "printed", "handwriting"] = "none"
     geometry: GeometryAugmentation = GeometryAugmentation()
@@ -275,9 +309,11 @@ class AugmentationConfig(Section):
 
     @model_validator(mode="before")
     @classmethod
-    def _apply_preset(cls, data: Any) -> Any:
+    def _apply_preset(cls, data: Any, info: ValidationInfo) -> Any:
         if not isinstance(data, dict) or not isinstance(data.get("preset", "none"), str):
             return data  # field validation reports the error
+        if info.context and info.context.get("resolved"):
+            return data
         preset = AUGMENTATION_PRESETS.get(data.get("preset", "none"))
         if not preset:
             return data
@@ -694,15 +730,21 @@ def apply_override(data: dict[str, Any], override: str) -> None:
         raise ConfigError(f"override {override!r}: the value is not valid YAML ({problem})") from None
 
 
-def config_from_dict(data: dict[str, Any], origin: str = "<dict>") -> Config:
+def config_from_dict(data: dict[str, Any], origin: str = "<dict>", resolved: bool = False) -> Config:
+    """Validate a config. ``resolved``: ``data`` is a resolved config (a run's ``config.yaml``, the config of
+    a checkpoint or bundle), whose augmentation preset must not fill in values again
+    (`AugmentationConfig`)."""
     try:
-        return Config.model_validate(data)
+        return Config.model_validate(data, context={"resolved": resolved})
     except ValidationError as error:
         raise ConfigError(_format_validation_error(error, origin)) from None
 
 
-def load_config(path: str | Path | None = None, overrides: list[str] | None = None) -> Config:
-    """Load and validate a config file (or the defaults when ``path`` is None), then apply overrides."""
+def load_config(
+    path: str | Path | None = None, overrides: list[str] | None = None, resolved: bool = False
+) -> Config:
+    """Load and validate a config file (or the defaults when ``path`` is None), then apply overrides;
+    ``resolved``: see :func:`config_from_dict`."""
     data: dict[str, Any] = {}
     origin = "<defaults>"
     if path is not None:
@@ -722,7 +764,7 @@ def load_config(path: str | Path | None = None, overrides: list[str] | None = No
         apply_override(data, override)
     if overrides:
         origin += " (with overrides)"
-    return config_from_dict(data, origin)
+    return config_from_dict(data, origin, resolved)
 
 
 def dump_config(config: Config) -> str:

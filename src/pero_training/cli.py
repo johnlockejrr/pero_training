@@ -785,7 +785,7 @@ def _train(args: argparse.Namespace) -> int:
             sys.stderr.write("error: --resume takes the config and output from the run directory\n")
             return 2
         output = Path(args.resume)
-        config = load_config(output / "config.yaml", args.override)
+        config = load_config(output / "config.yaml", args.override, resolved=True)
     else:
         if not args.config:
             sys.stderr.write("error: give a config (-c) or --resume RUN_DIR\n")

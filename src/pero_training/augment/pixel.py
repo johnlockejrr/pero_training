@@ -4,13 +4,16 @@
 Batches travel from the loader workers as ``uint8`` and become float on the device
 (:func:`model_input`). :class:`PixelAugmenter` then applies, each with its own probability per sample and
 in this order: low resolution (downscale and upscale, factors in steps of 0.05), Gaussian blur, motion
-blur, contrast, brightness, gamma, per-channel tint and Gaussian noise (blur filters from kornia). JPEG
+blur, stroke width, contrast, brightness, gamma, per-channel tint, saturation, grayscale, shading,
+binarization, quantization, inversion, Gaussian noise and speckle (blur filters from kornia). JPEG
 compression is applied in the loader workers (`pero_training.augment.record`).
 
 Batch padding is filled with each line's last column before filtering, so blur does not smear
 black padding into the line end; contrast uses the mean of the line's own pixels; padding is zero again
 afterwards. Strength parameters are drawn from a CPU generator and noise from a device generator, both
 seeded from the batch (:func:`batch_seed`), so results do not depend on the number of loader workers.
+The operations added later (stroke width to inversion, and speckle) draw from generators of their own, so
+configs that do not use them get exactly the results of earlier versions.
 """
 
 from __future__ import annotations
@@ -40,6 +43,9 @@ class PixelAugmenter:
         device = images.device
         params = torch.Generator().manual_seed(seed)
         noise_generator = torch.Generator(device=device).manual_seed(seed)
+        extra_seed = (seed * 0x9E3779B1 + 0x5EED) % 2**63
+        extra = torch.Generator().manual_seed(extra_seed)
+        extra_noise = torch.Generator(device=device).manual_seed(extra_seed)
         widths = widths.clamp(1, width)
         columns = torch.arange(width)
         valid = to_device(columns[None, :] < widths[:, None], device)[:, None, None, :]
@@ -53,10 +59,15 @@ class PixelAugmenter:
 
         x = refill(images)
 
-        def draw(operation: PixelOperation) -> tuple[torch.Tensor, torch.Tensor]:
-            chosen = torch.rand(batch, generator=params) < operation.probability
+        def draw(
+            operation: PixelOperation, generator: torch.Generator = params
+        ) -> tuple[torch.Tensor, torch.Tensor]:
+            chosen = torch.rand(batch, generator=generator) < operation.probability
             low, high = operation.range
-            return chosen, low + torch.rand(batch, generator=params) * (high - low)
+            return chosen, low + torch.rand(batch, generator=generator) * (high - low)
+
+        def rows(chosen: torch.Tensor) -> torch.Tensor:
+            return to_device(chosen.nonzero().flatten(), device)
 
         c = self.config
         chosen, factor = draw(c.low_resolution)
@@ -99,6 +110,18 @@ class PixelAugmenter:
                 "replicate",
             )
 
+        chosen, strength = draw(c.stroke, extra)
+        if chosen.any():
+            # Grey-level dilation of the ink (minimum filter) makes strokes bolder, erosion (maximum filter)
+            # thinner; blending with the original by |strength| gives sub-pixel changes.
+            x = refill(x)
+            selected = rows(chosen)
+            part = F.pad(x[selected], (1, 1, 1, 1), mode="replicate")
+            bolder, thinner = -F.max_pool2d(-part, 3, stride=1), F.max_pool2d(part, 3, stride=1)
+            amount = to_device(strength[chosen], device)[:, None, None, None]
+            filtered = torch.where(amount > 0, bolder, thinner)
+            x[selected] = x[selected] + amount.abs() * (filtered - x[selected])
+
         def per_sample(chosen: torch.Tensor, values: torch.Tensor, neutral: float) -> torch.Tensor:
             return to_device(torch.where(chosen, values, torch.full_like(values, neutral)), device)[
                 :, None, None, None
@@ -120,10 +143,77 @@ class PixelAugmenter:
         gains = low + torch.rand(batch, 3, generator=params) * (high - low)
         gains = to_device(torch.where(chosen[:, None], gains, torch.ones_like(gains)), device)
         x = x * gains[:, :, None, None]
+
+        def gray(images: torch.Tensor) -> torch.Tensor:
+            return images.mean(dim=1, keepdim=True)  # the channel mean: independent of BGR or RGB order
+
+        chosen, factor = draw(c.saturation, extra)
+        if chosen.any():
+            mean = gray(x)
+            x = mean + (x - mean) * per_sample(chosen, factor, 1.0)
+        chosen, amount = draw(c.grayscale, extra)
+        if chosen.any():
+            mean = gray(x)
+            x = x + (mean - x) * per_sample(chosen, amount, 0.0)
+        chosen, depth = draw(c.shading, extra)
+        angle = torch.rand(batch, generator=extra) * (2 * np.pi)
+        if chosen.any():
+            # A linear illumination ramp in a random direction of the line's normalized coordinates, from 1
+            # at its brightest corner to 1 - depth at the darkest.
+            u = to_device(columns[None, :] / (widths[:, None] - 1).clamp(min=1), device)  # [B, W]
+            v = torch.linspace(0.0, 1.0, height, device=device)  # [H]
+            cos, sin = torch.cos(angle), torch.sin(angle)
+            offset = torch.minimum(cos, torch.zeros(())) + torch.minimum(sin, torch.zeros(()))
+            span = cos.abs() + sin.abs()
+            ramp = (
+                to_device(cos, device)[:, None, None] * u[:, None, :]
+                + to_device(sin, device)[:, None, None] * v[None, :, None]
+                - to_device(offset, device)[:, None, None]
+            ) / to_device(span, device)[:, None, None]
+            x = x * (1.0 - per_sample(chosen, depth, 0.0) * ramp.clamp(0.0, 1.0)[:, None])
+
+        def levels(row: int) -> tuple[torch.Tensor, torch.Tensor]:
+            """The background and ink levels of a line: 5th and 95th percentiles of its valid grey values."""
+            level = gray(x[row : row + 1])[0, 0, :, : int(widths[row])].flatten().float()
+            low_level, high_level = torch.quantile(level, torch.tensor([0.05, 0.95], device=device))
+            return low_level, torch.maximum(high_level, low_level + 1 / 255)
+
+        chosen, threshold = draw(c.binarize, extra)
+        if chosen.any():
+            # A bitonal scan: the threshold lies between the line's background and ink levels.
+            x = x.clamp(0.0, 1.0)
+            for row in chosen.nonzero().flatten().tolist():
+                low_level, high_level = levels(row)
+                cut = low_level + float(threshold[row]) * (high_level - low_level)
+                x[row] = (gray(x[row : row + 1])[0] > cut).to(x.dtype).expand(3, -1, -1)
+
+        def mask(chosen: torch.Tensor) -> torch.Tensor:
+            return to_device(chosen, device)[:, None, None, None]
+
+        chosen, count = draw(c.quantize, extra)
+        if chosen.any():
+            # Few levels spread between the line's background and ink levels (as after automatic levels),
+            # so that the text survives also on a line of low contrast.
+            x = x.clamp(0.0, 1.0)
+            for row in chosen.nonzero().flatten().tolist():
+                low_level, high_level = levels(row)
+                steps = round(float(count[row])) - 1
+                scaled = ((x[row] - low_level) / (high_level - low_level)).clamp(0.0, 1.0)
+                x[row] = low_level + torch.round(scaled * steps) / steps * (high_level - low_level)
+        chosen, _ = draw(c.invert, extra)
+        if chosen.any():
+            x = torch.where(mask(chosen), 1.0 - x.clamp(0.0, 1.0), x)
         chosen, std = draw(c.noise)
         if chosen.any():
             noise = torch.randn(x.shape, generator=noise_generator, device=device, dtype=x.dtype)
             x = x + noise * per_sample(chosen, std, 0.0)
+        chosen, fraction = draw(c.speckle, extra)
+        if chosen.any():
+            # Salt and pepper: dots of white or black, the same in all channels.
+            shape = (batch, 1, height, width)
+            hit = torch.rand(shape, generator=extra_noise, device=device) < per_sample(chosen, fraction, 0.0)
+            white = torch.rand(shape, generator=extra_noise, device=device) < 0.5
+            x = torch.where(hit, white.to(x.dtype), x)
         x = x.clamp(0.0, 1.0)
 
         return x * valid

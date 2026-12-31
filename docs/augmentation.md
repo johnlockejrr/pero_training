@@ -6,7 +6,7 @@ augment. The text never changes.
 | Stage | Where | What |
 |---|---|---|
 | per record | loader workers, `RecordAugmenter` in `LineCollator` | geometry, then JPEG |
-| per batch | training device, `PixelAugmenter` in `model_input` | low resolution, blur, motion blur, contrast, brightness, gamma, tint, noise |
+| per batch | training device, `PixelAugmenter` in `model_input` | low resolution, blur, motion blur, stroke width, contrast, brightness, gamma, tint, saturation, grayscale, shading, binarization, quantization, inversion, noise, speckle |
 
 Preview the settings on your data before training:
 
@@ -64,21 +64,44 @@ by many pixels.
 ## Pixel operations
 
 Each operation has a `probability` per sample and a `range` for its strength, drawn uniformly. Values refer to
-images in [0, 1] at model input height.
+images in [0, 1] at model input height. They run in the order of the table.
 
 | Key | Strength |
 |---|---|
+| `jpeg` | JPEG quality; applied in the loader workers, before resizing |
 | `low_resolution` | downscale factor before upscaling back (steps of 0.05) |
 | `blur` | Gaussian sigma in pixels |
 | `motion_blur` | odd kernel size in pixels; random angle |
+| `stroke` | < 0 thinner, > 0 bolder ink: a blend of the line with its 3×3 grey-level erosion or dilation |
 | `contrast` | factor around the line's mean |
 | `brightness` | offset |
 | `gamma` | exponent |
 | `tint` | gain per channel |
+| `saturation` | colour saturation factor (0 = grey) |
+| `grayscale` | blend towards the channel mean (1 = grey; the mean does not depend on BGR or RGB order) |
+| `shading` | darkening at the dark end of a linear illumination ramp in a random direction |
+| `binarize` | threshold, as a position between the line's background and ink levels (5th and 95th percentiles) |
+| `quantize` | number of grey levels, spread between the line's background and ink levels |
+| `invert` | light text on dark; the strength is unused |
 | `noise` | Gaussian standard deviation |
-| `jpeg` | JPEG quality; applied in the workers, before resizing |
+| `speckle` | fraction of pixels set to black or white (salt and pepper) |
 
-Batch padding does not leak into filters or the contrast mean, and is zero again afterwards.
+Every operation is off by default. The presets enable stroke width, saturation and shading at 0.2, grayscale at
+0.15, speckle at 0.05, binarization and quantization at 0.03, and leave inversion off. The operations added later
+(`stroke`, `saturation`, `grayscale`, `shading`, `binarize`, `quantize`, `invert`, `speckle`) draw from random
+generators of their own, so a config that does not use them gets exactly the results of earlier versions.
+
+A run's resolved config is read without its preset: an operation added to a preset later stays off when an old
+run is resumed or its checkpoint is loaded.
+
+Operations are drawn independently; nothing checks that the combined result still shows the text. On B-MOD, blur
+and low resolution barely affect a trained model even on blurred lines, while low contrast and noise hurt weak
+lines far more than sharp ones, and image statistics measured after augmentation do not predict reading errors
+([measurements](experiments/2026_12_31_line_quality_and_degradation_on_bmod.md)). Quality-aware strengths are
+open in [#62](https://github.com/michal-hradis/pero_training/issues/62).
+
+Batch padding does not leak into filters, the contrast mean or the levels of binarization and quantization, and
+is zero again afterwards. The preset adds about 2 ms per batch of 64 lines of 1,400 px on an RTX 4090 (6 → 8 ms).
 
 ## Reproducibility and cost
 
