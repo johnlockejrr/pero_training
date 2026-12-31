@@ -86,22 +86,35 @@ images in [0, 1] at model input height. They run in the order of the table.
 | `noise` | Gaussian standard deviation |
 | `speckle` | fraction of pixels set to black or white (salt and pepper) |
 
-Every operation is off by default. The presets enable stroke width, saturation and shading at 0.2, grayscale at
-0.15, speckle at 0.05, binarization and quantization at 0.03, and leave inversion off. The operations added later
-(`stroke`, `saturation`, `grayscale`, `shading`, `binarize`, `quantize`, `invert`, `speckle`) draw from random
-generators of their own, so a config that does not use them gets exactly the results of earlier versions.
+The presets do not use `stroke`, `saturation`, `grayscale`, `shading`, `binarize`, `quantize`, `invert` and
+`speckle`; enable them explicitly, for example:
 
-A run's resolved config is read without its preset: an operation added to a preset later stays off when an old
-run is resumed or its checkpoint is loaded.
+```yaml
+augmentation:
+  preset: printed
+  pixel:
+    stroke: {probability: 0.2}
+    shading: {probability: 0.2}
+    binarize: {probability: 0.03}
+```
 
-Operations are drawn independently; nothing checks that the combined result still shows the text. On B-MOD, blur
-and low resolution barely affect a trained model even on blurred lines, while low contrast and noise hurt weak
-lines far more than sharp ones, and image statistics measured after augmentation do not predict reading errors
-([measurements](experiments/2026_12_31_line_quality_and_degradation_on_bmod.md)). Quality-aware strengths are
-open in [#62](https://github.com/michal-hradis/pero_training/issues/62).
+These operations draw from random generators of their own, so enabling them leaves the draws of the other
+operations unchanged. Binarization and quantization take a sample's background and ink levels (5th and 95th
+percentiles of its grey values) from its content columns, without margins, the gaps of a window and batch
+padding; a sample whose two levels differ by less than about 10 grey levels (almost no ink) is left unchanged.
 
-Batch padding does not leak into filters, the contrast mean or the levels of binarization and quantization, and
-is zero again afterwards. The preset adds about 2 ms per batch of 64 lines of 1,400 px on an RTX 4090 (6 → 8 ms).
+Operations are drawn independently; nothing checks that the combined result still shows the text
+([measurements](experiments/2026_12_31_line_quality_and_degradation_on_bmod.md)).
+
+Batch padding does not leak into filters or the contrast mean, and is zero again afterwards.
+
+### Presets and stored runs
+
+A resolved config (a run's `config.yaml`, the output of `config show`) lists every value and marks the preset as
+applied (`augmentation.preset_applied: true`), so the preset does not fill in values again: an operation added to
+a preset later stays off when a run is resumed or started again with `-c runs/<name>/config.yaml`. Checkpoints and
+bundles are read the same way. Config files written before the marker existed get the preset's new values when
+used with `-c`, though not on `--resume`.
 
 ## Reproducibility and cost
 

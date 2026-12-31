@@ -4,15 +4,19 @@ well image statistics measured after the degradation predict the errors.
     python degradations.py DATASET CHECKPOINT SHARPNESS_JSON OUTPUT_JSON
 
 ``SHARPNESS_JSON``: the output of ``sharpness_and_cer.py``. 400 random lines of each sharpness decile are
-degraded with fixed strengths (the pixel augmenter with one or more operations at probability 1).
+degraded with fixed strengths (the pixel augmenter with one or more operations at probability 1). If
+``OUTPUT_JSON`` exists, its per-line results are read instead of running the model again. Correlations are
+Spearman's, with average ranks for ties (most lines have no error).
 """
 
 import itertools
 import json
 import sys
+from pathlib import Path
 
 import numpy as np
 import torch
+from scipy.stats import spearmanr
 
 from pero_training.augment.pixel import PixelAugmenter, model_input
 from pero_training.config import PixelAugmentation, PixelOperation
@@ -64,11 +68,7 @@ def statistics(images: torch.Tensor, widths: torch.Tensor) -> list[tuple[float, 
     return result
 
 
-def ranks(values: np.ndarray) -> np.ndarray:
-    return np.argsort(np.argsort(values))
-
-
-if __name__ == "__main__":
+def degrade() -> list[tuple[str, int, float, float, float, float, int, int]]:
     loaded = load_checkpoint(CHECKPOINT, "cuda")
     recognizer = build_recognizer(loaded.model.cuda().eval(), loaded.tokenizer, torch.bfloat16)
     with open(SHARPNESS, encoding="utf-8") as file:
@@ -79,7 +79,9 @@ if __name__ == "__main__":
     dataset, collate = LineDataset(DATASET), LineCollator(48)
     records = [dataset[int(sample)] for sample in table[picked, 0]]
     before = table[picked, 1]
-    results = []  # condition, line, sharpness before, sharpness, contrast, noise after, errors, length
+    results: list[
+        tuple[str, int, float, float, float, float, int, int]
+    ] = []  # condition, line, sharpness before, sharpness, contrast, noise after, errors, length
     for name, operations in CONDITIONS.items():
         augmenter = PixelAugmenter(PixelAugmentation(**operations)) if operations else None
         for start in range(0, len(records), 64):
@@ -91,8 +93,18 @@ if __name__ == "__main__":
             ):
                 counts = edit_counts(record.text, prediction.text)
                 results.append((name, start + k, before[start + k], *after, counts.errors, len(record.text)))
-    with open(OUTPUT, "w", encoding="utf-8") as file:
-        json.dump(results, file)
+    return results
+
+
+if __name__ == "__main__":
+    if Path(OUTPUT).exists():
+        with open(OUTPUT, encoding="utf-8") as file:
+            results = [tuple(result) for result in json.load(file)]
+    else:
+        results = degrade()
+        with open(OUTPUT, "w", encoding="utf-8") as file:
+            json.dump(results, file)
+    before = np.array([r[2] for r in results if r[0] == "none"])
 
     limits = np.quantile(before, np.linspace(0, 1, 6))
     fifths = [(before >= low) & (before <= high) for low, high in itertools.pairwise(limits)]
@@ -115,5 +127,5 @@ if __name__ == "__main__":
         (None, "contrast / noise after"),
     ]:
         values = snr if column is None else rows[:, column]
-        correlation = np.corrcoef(ranks(values), ranks(line_cer))[0, 1]
+        correlation = spearmanr(values, line_cer).statistic
         print(f"Spearman correlation of line CER with {name}: {correlation:.2f}")

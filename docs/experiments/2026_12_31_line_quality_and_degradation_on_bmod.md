@@ -36,8 +36,16 @@ shows its text, either by adapting the strength to the line or by checking the r
 | deciles 4–10 | 0.15–0.75% | 0.0–0.5% |
 
 Even the blurriest 0.5% (261 lines) have a median line CER of 16.7%, and only 1% of them are more than half
-wrong. On the whole set, 37 lines have a CER above 50%; 8 of them are sharp, which points to transcription
-errors rather than image quality. Contrast separates difficulty as well: lines with a contrast below 40/255 have
+wrong. On the whole set, 37 lines have a CER above 50%. 29 of them have a sharpness below 0.15 (the 3rd decile
+starts at 0.129; the median is 0.21). Of the other 8, inspected by eye:
+
+- 4 are copies of one small-caps line ("SUBJ be(AUX) gO-PAST.PARTICIPLE"), transcribed in capitals and read in
+  lower case;
+- 1 crop lacks the first two words of its transcription;
+- 2 are the short word "cess.";
+- 1 has a contrast of 26/255.
+
+So most of these 8 are transcription or cropping problems, not image quality. Contrast separates difficulty as well: lines with a contrast below 40/255 have
 9.8% CER, those above 80/255 have 0.23%.
 
 ### Which degradations matter
@@ -56,34 +64,60 @@ CER (%) by the sharpness fifth of the line before degradation:
 | contrast ×0.4 + noise σ 0.05 | 18.1 | 5.6 | 1.9 | 1.6 | 0.5 |
 | blur σ 1 + contrast ×0.4 + noise σ 0.05 | 19.5 | 6.4 | 2.2 | 1.7 | 0.6 |
 
-The full table, with weaker blur and the other combinations, is printed by the script.
+<details>
+<summary>All conditions, with the median sharpness after degradation</summary>
 
-### Statistics after augmentation do not predict errors
+| Degradation | 1 | 2 | 3 | 4 | 5 | Median sharpness after |
+|---|---|---|---|---|---|---|
+| none | 4.5 | 0.9 | 0.4 | 0.4 | 0.2 | 0.210 |
+| blur σ 0.7 | 4.5 | 0.8 | 0.4 | 0.4 | 0.2 | 0.190 |
+| blur σ 1.0 | 4.5 | 0.9 | 0.4 | 0.4 | 0.2 | 0.178 |
+| blur σ 1.5 | 4.5 | 0.9 | 0.4 | 0.4 | 0.2 | 0.157 |
+| blur σ 2.0 | 4.7 | 1.0 | 0.5 | 0.5 | 0.2 | 0.135 |
+| low resolution ×0.5 | 4.6 | 0.9 | 0.5 | 0.4 | 0.2 | 0.175 |
+| low resolution ×0.35 | 4.8 | 1.0 | 0.5 | 0.5 | 0.2 | 0.159 |
+| noise σ 0.05 | 6.7 | 1.3 | 0.5 | 0.6 | 0.2 | 0.336 |
+| noise σ 0.1 | 13.7 | 3.8 | 1.3 | 1.1 | 0.4 | 0.473 |
+| contrast ×0.4 | 7.1 | 1.4 | 0.7 | 0.7 | 0.3 | 0.210 |
+| contrast ×0.25 | 14.9 | 3.4 | 1.4 | 1.2 | 0.4 | 0.210 |
+| blur σ 1 + low resolution ×0.5 | 4.6 | 0.9 | 0.5 | 0.4 | 0.2 | 0.157 |
+| blur σ 1 + noise σ 0.05 | 6.9 | 1.4 | 0.6 | 0.5 | 0.2 | 0.327 |
+| contrast ×0.4 + noise σ 0.05 | 18.1 | 5.6 | 1.9 | 1.6 | 0.5 | 0.529 |
+| blur σ 1 + contrast ×0.4 + noise σ 0.05 | 19.5 | 6.4 | 2.2 | 1.7 | 0.6 | 0.542 |
 
-Spearman correlation of a line's CER, over all degraded versions:
+</details>
+
+### Statistics after augmentation predict errors poorly
+
+Spearman correlation (average ranks for ties: 77% of the degraded lines have no error) of a line's CER with
+statistics of its image, over all 60,000 degraded versions:
 
 | Measured | Correlation |
 |---|---|
-| sharpness before degradation | −0.33 |
-| sharpness after | −0.24 |
-| contrast after | −0.10 |
-| contrast / estimated noise after | +0.14 (wrong sign) |
+| sharpness before degradation | −0.37 |
+| sharpness after | +0.02 |
+| contrast after | −0.27 |
+| contrast / estimated noise after | −0.20 |
 
-Noise raises the measured sharpness (median 0.21 → 0.47 at σ 0.1) while reading gets worse. The noise estimate
-(median of the absolute Laplacian response) is dominated by blur and compression: it is tiny on clean lines, so
-the ratio is meaningless.
+Sharpness measured after degradation does not separate readable from unreadable versions at all: noise raises
+it (median 0.21 → 0.47 at σ 0.1) while reading gets worse, and blur lowers it without hurting. Contrast after
+degradation carries some signal, less than sharpness before. The noise estimate (median of the absolute
+Laplacian response) is dominated by blur and compression, so the ratio adds nothing over contrast.
 
 ## Conclusion
 
 - **Do not filter B-MOD by sharpness.** Blurred photographs are hard examples that the model mostly reads.
-  Lines that fail completely are rare, and partly transcription errors; a model-based check (the CER of a trained
-  model, as the [alignment](../alignment.md) reports give it) suits them better than an image statistic.
+  Lines that fail completely are rare, and partly transcription or cropping errors; a model-based check (the CER
+  of a trained model, as the [alignment](../alignment.md) reports give it) suits them better than an image
+  statistic.
 - **Blur and low resolution are safe at the strengths of the presets and well beyond**, even on blurred lines.
   Contrast loss and noise interact with line quality: they hurt weak lines several times more than sharp ones.
-  If strength is adapted to the line, it should be for these operations (and for binarization and stroke
-  thinning, which also remove ink), based on the line's contrast and sharpness measured *before* augmentation.
-- **A filter on image statistics after augmentation would not work**: it would keep noisy, unreadable versions and
-  reject harmless blurred ones. Whether adapting strength helps training at all is open in #62; it needs short
-  training runs and a degraded validation set.
+  If strength is adapted to the line, it should be for these operations, based on the line's contrast and
+  sharpness measured *before* augmentation. Binarization and stroke thinning also remove ink and may behave the
+  same way; they were not measured here.
+- **A filter on image statistics after augmentation would be weak**: sharpness after degradation carries no
+  signal, and contrast after less than the line's quality before. Whether adapting strength helps training at
+  all is open in #62; it needs short training runs and a degraded validation set, on the target data rather
+  than B-MOD.
 - This model was trained with the `printed` preset (contrast ≥ ×0.75, noise ≤ 0.03); a model trained with
   stronger degradation may tolerate more.

@@ -10,15 +10,19 @@ compression is applied in the loader workers (`pero_training.augment.record`).
 
 Batch padding is filled with each line's last column before filtering, so blur does not smear
 black padding into the line end; contrast uses the mean of the line's own pixels; padding is zero again
-afterwards. Strength parameters are drawn from a CPU generator and noise from a device generator, both
-seeded from the batch (:func:`batch_seed`), so results do not depend on the number of loader workers.
-The operations added later (stroke width to inversion, and speckle) draw from generators of their own, so
-configs that do not use them get exactly the results of earlier versions.
+afterwards. Binarization and quantization place their levels between the background and ink levels of
+the sample's content columns (without the gaps of a window).
+
+Strength parameters are drawn from a CPU generator and noise from a device generator, both seeded from the
+batch (:func:`batch_seed`), so results do not depend on the number of loader workers.
+Stroke width, saturation, grayscale, shading, binarization, quantization, inversion and speckle draw from
+generators of their own, so enabling them leaves the draws of the other operations unchanged.
 """
 
 from __future__ import annotations
 
 import dataclasses
+from collections.abc import Callable
 
 import numpy as np
 import torch
@@ -29,6 +33,10 @@ from pero_training.config import PixelAugmentation, PixelOperation
 from pero_training.contracts import LineBatch, to_device
 from pero_training.data.batching import batch_seed
 
+#: Binarization and quantization leave a sample unchanged when its background and ink levels differ by
+#: less than this (about 10 grey levels): there is too little ink to place a threshold.
+MIN_LEVEL_SPAN = 0.04
+
 
 class PixelAugmenter:
     """Applies :class:`~pero_training.config.PixelAugmentation` to float ``[B, 3, H, W]`` batches in [0, 1];
@@ -37,8 +45,18 @@ class PixelAugmenter:
     def __init__(self, config: PixelAugmentation) -> None:
         self.config = config
 
-    def __call__(self, images: torch.Tensor, widths: torch.Tensor, seed: int) -> torch.Tensor:
-        """Augment ``images`` whose samples have ``widths`` valid columns (CPU int64 ``[B]``)."""
+    def __call__(
+        self,
+        images: torch.Tensor,
+        widths: torch.Tensor,
+        seed: int,
+        content: Callable[[], torch.Tensor] | None = None,
+    ) -> torch.Tensor:
+        """Augment ``images`` whose samples have ``widths`` valid columns (CPU int64 ``[B]``). ``content``
+        gives a bool ``[B, W]`` mask of the columns with line content
+        (:meth:`~pero_training.contracts.LineBatch.content_mask`), called only when binarization or
+        quantization needs it: they take a sample's levels from these columns, not from the gaps of a
+        window. Without it, all valid columns count."""
         batch, _, height, width = images.shape
         device = images.device
         params = torch.Generator().manual_seed(seed)
@@ -172,20 +190,35 @@ class PixelAugmenter:
             ) / to_device(span, device)[:, None, None]
             x = x * (1.0 - per_sample(chosen, depth, 0.0) * ramp.clamp(0.0, 1.0)[:, None])
 
-        def levels(row: int) -> tuple[torch.Tensor, torch.Tensor]:
-            """The background and ink levels of a line: 5th and 95th percentiles of its valid grey values."""
-            level = gray(x[row : row + 1])[0, 0, :, : int(widths[row])].flatten().float()
-            low_level, high_level = torch.quantile(level, torch.tensor([0.05, 0.95], device=device))
-            return low_level, torch.maximum(high_level, low_level + 1 / 255)
+        quantiles: torch.Tensor | None = None
+        content_mask: torch.Tensor | None = None
+
+        def levels(row: int) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+            """The background and ink levels of a sample (5th and 95th percentiles of the grey values of its
+            content columns), and whether they are too close for a threshold (a line with almost no ink,
+            such as a dash). Index tensors are prepared on the CPU, so the host does not wait."""
+            nonlocal quantiles, content_mask
+            if quantiles is None:
+                quantiles = to_device(torch.tensor([0.05, 0.95]), device)
+                content_mask = None if content is None else content().cpu()[:, :width]
+            used = columns < widths[row]
+            if content_mask is not None and (content_mask[row] & used).any():
+                used = content_mask[row] & used
+            selected = to_device(used.nonzero().flatten(), device)
+            level = gray(x[row : row + 1])[0, 0].index_select(1, selected).flatten().float()
+            low_level, high_level = torch.quantile(level, quantiles)
+            flat = high_level - low_level < MIN_LEVEL_SPAN
+            return low_level, torch.maximum(high_level, low_level + 1 / 255), flat
 
         chosen, threshold = draw(c.binarize, extra)
         if chosen.any():
             # A bitonal scan: the threshold lies between the line's background and ink levels.
             x = x.clamp(0.0, 1.0)
             for row in chosen.nonzero().flatten().tolist():
-                low_level, high_level = levels(row)
+                low_level, high_level, flat = levels(row)
                 cut = low_level + float(threshold[row]) * (high_level - low_level)
-                x[row] = (gray(x[row : row + 1])[0] > cut).to(x.dtype).expand(3, -1, -1)
+                bitonal = (gray(x[row : row + 1])[0] > cut).to(x.dtype).expand(3, -1, -1)
+                x[row] = torch.where(flat, x[row], bitonal)
 
         def mask(chosen: torch.Tensor) -> torch.Tensor:
             return to_device(chosen, device)[:, None, None, None]
@@ -196,10 +229,11 @@ class PixelAugmenter:
             # so that the text survives also on a line of low contrast.
             x = x.clamp(0.0, 1.0)
             for row in chosen.nonzero().flatten().tolist():
-                low_level, high_level = levels(row)
+                low_level, high_level, flat = levels(row)
                 steps = round(float(count[row])) - 1
                 scaled = ((x[row] - low_level) / (high_level - low_level)).clamp(0.0, 1.0)
-                x[row] = low_level + torch.round(scaled * steps) / steps * (high_level - low_level)
+                levelled = low_level + torch.round(scaled * steps) / steps * (high_level - low_level)
+                x[row] = torch.where(flat, x[row], levelled)
         chosen, _ = draw(c.invert, extra)
         if chosen.any():
             x = torch.where(mask(chosen), 1.0 - x.clamp(0.0, 1.0), x)
@@ -232,5 +266,5 @@ def model_input(
         images = images.float().div_(255.0)
     if augmenter is not None:
         seed = batch.seed if batch.seed is not None else batch_seed(0, batch.sample_ids, stream=1)
-        images = augmenter(images, batch.context_widths(), seed)
+        images = augmenter(images, batch.context_widths(), seed, batch.content_mask)
     return dataclasses.replace(batch, images=images)

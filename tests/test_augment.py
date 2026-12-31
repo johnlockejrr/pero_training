@@ -7,6 +7,7 @@ import cv2
 import numpy as np
 import pytest
 import torch
+import yaml
 
 from pero_training.augment import (
     GeometryAugmenter,
@@ -26,6 +27,7 @@ from pero_training.config import (
     PixelAugmentation,
     PixelOperation,
     config_from_dict,
+    dump_config,
     load_config,
 )
 from pero_training.contracts import AlignedSpan, Alignment, AlignmentSource, AlignmentStatus, LineRecord
@@ -240,14 +242,36 @@ def test_binarize_quantize_and_speckle() -> None:
 
 
 def test_new_operations_leave_earlier_results_unchanged() -> None:
-    """The new operations draw from their own generators: enabling them at probability 0 changes nothing,
-    and the earlier operations get the same draws with or without them."""
+    """The new operations draw from their own generators: with inversion enabled, the earlier operations get
+    the same draws, so the result is exactly the inverted reference."""
     images = torch.rand(4, 3, 24, 60, generator=torch.Generator().manual_seed(1))
     widths = torch.tensor([60, 50, 30, 10])
-    earlier = {name: {"probability": 0.5} for name in ("blur", "contrast", "brightness", "gamma", "noise")}
+    earlier = {name: {"probability": 0.5} for name in ("low_resolution", "blur", "contrast", "brightness")}
+    earlier |= {"gamma": {"probability": 0.5}, "tint": {"probability": 0.5}}
     reference = PixelAugmenter(PixelAugmentation(**earlier))(images.clone(), widths, seed=5)
-    with_zero = PixelAugmentation(**earlier, stroke={"probability": 0.0}, speckle={"probability": 0.0})
-    assert torch.equal(PixelAugmenter(with_zero)(images.clone(), widths, seed=5), reference)
+    inverted = PixelAugmentation(**earlier, invert={"probability": 1.0})
+    valid = (torch.arange(60)[None, :] < widths[:, None])[:, None, None, :]
+    result = PixelAugmenter(inverted)(images.clone(), widths, seed=5)
+    assert torch.allclose(result, (1.0 - reference) * valid)
+
+
+def test_levels_ignore_window_gaps_and_lines_without_ink() -> None:
+    """Binarization takes the levels from the content columns: black gaps of a window do not become the
+    ink level, so a faint line keeps its strokes; a sample with almost no ink is left unchanged."""
+    images = torch.full((2, 3, 24, 60), 0.8)
+    for start in (5, 13, 21):
+        images[:, :, 6:18, start : start + 3] = 0.7  # faint strokes
+    images[:, :, :, 30:60] = 0.0  # a black gap (half of the window)
+    content = torch.ones(2, 60, dtype=torch.bool)
+    content[:, 30:] = False
+    images[1, :, :, :30] = 0.8  # no ink at all
+    binarize = only("binarize", 0.5, 0.5)
+    out = binarize(images.clone(), torch.tensor([60, 60]), seed=0, content=lambda: content)
+    strokes = out[0, 0, 10, :30]
+    assert strokes.min() == 0.0 and strokes.max() == 1.0  # strokes and paper separated
+    assert torch.allclose(out[1, :, :, :30], images[1, :, :, :30])  # unchanged
+    gaps_counted = binarize(images.clone(), torch.tensor([60, 60]), seed=0)[0, 0, 10, :30]
+    assert gaps_counted.min() == 1.0  # the gap as the ink level: the faint strokes vanish
 
 
 def test_model_input_converts_uint8_on_the_device() -> None:
@@ -342,12 +366,18 @@ def test_presets_fill_values_and_explicit_values_win() -> None:
         load_config(None, ["augmentation.preset=[a]"])
 
 
-def test_a_resolved_config_gets_no_new_preset_values() -> None:
-    """A stored run (resolved config) keeps the operations it ran with when the preset gains new ones."""
-    stored = load_config(None, ["augmentation.preset=printed"]).model_dump(mode="json")
-    del stored["augmentation"]["pixel"]["stroke"]  # as stored before the operation existed
+def test_a_resolved_config_gets_no_new_preset_values(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A stored run (resolved config) keeps the operations it ran with when the preset gains new ones: a
+    run's config.yaml through its marker, a checkpoint's config when read as resolved."""
+    config = load_config(None, ["augmentation.preset=printed"])
+    saved = yaml.safe_load(dump_config(config))
+    stored = config.model_dump(mode="json")
+    for data in saved, stored:
+        del data["augmentation"]["pixel"]["stroke"]  # as stored before the operation existed
+    monkeypatch.setitem(AUGMENTATION_PRESETS["printed"]["pixel"], "stroke", {"probability": 0.2})
+    assert config_from_dict(saved).augmentation.pixel.stroke.probability == 0
     assert config_from_dict(stored, resolved=True).augmentation.pixel.stroke.probability == 0
-    assert config_from_dict(stored).augmentation.pixel.stroke.probability > 0  # a hand-written config
+    assert config_from_dict(stored).augmentation.pixel.stroke.probability == 0.2  # a hand-written config
 
 
 @pytest.mark.parametrize(

@@ -221,13 +221,6 @@ _PIXEL_PRESET: dict[str, Any] = {
     "tint": {"probability": 0.3},
     "noise": {"probability": 0.3},
     "jpeg": {"probability": 0.3},
-    "stroke": {"probability": 0.2},
-    "saturation": {"probability": 0.2},
-    "grayscale": {"probability": 0.15},
-    "shading": {"probability": 0.2},
-    "binarize": {"probability": 0.03},
-    "quantize": {"probability": 0.03},
-    "speckle": {"probability": 0.05},
 }
 
 #: Values of the augmentation presets; explicitly configured values take precedence.
@@ -282,7 +275,7 @@ def _leaves(data: dict[str, Any], prefix: str = "") -> dict[str, Any]:
 def _preset_values(name: str) -> dict[str, Any]:
     """All flattened augmentation values that preset ``name`` resolves to (JSON types)."""
     resolved = AugmentationConfig.model_validate({"preset": name}).model_dump(mode="json")
-    return _leaves({k: v for k, v in resolved.items() if k != "preset"})
+    return _leaves({k: v for k, v in resolved.items() if k not in ("preset", "preset_applied")})
 
 
 def _merge(base: dict[str, Any], override: dict[str, Any]) -> dict[str, Any]:
@@ -299,11 +292,18 @@ class AugmentationConfig(Section):
     """Training-time augmentation; never applied in validation, evaluation or inference.
 
     ``preset`` fills in the values it defines; values set explicitly take precedence. The resolved config
-    lists every value, so a stored run does not depend on the preset definitions: a config read as resolved
-    (``config_from_dict(..., resolved=True)``) gets no preset values, and a key added after it was stored
-    takes its default, so a resumed run does not start new operations of its preset."""
+    lists every value and ``preset_applied: true``, so a stored run does not depend on the preset
+    definitions: a config with this marker, or read as resolved (``config_from_dict(..., resolved=True)``,
+    for checkpoints and bundles stored before the marker existed), gets no preset values, and a key added
+    after it was stored takes its default. A run started or resumed from it does not start operations
+    added to its preset later."""
 
     preset: Literal["none", "printed", "handwriting"] = "none"
+    preset_applied: bool = Field(
+        False,
+        description="Written as true in resolved config files: the preset's values are already filled in, "
+        "and the preset is not applied again. A marker of the file; always false once read.",
+    )
     geometry: GeometryAugmentation = GeometryAugmentation()
     pixel: PixelAugmentation = PixelAugmentation()
 
@@ -312,8 +312,8 @@ class AugmentationConfig(Section):
     def _apply_preset(cls, data: Any, info: ValidationInfo) -> Any:
         if not isinstance(data, dict) or not isinstance(data.get("preset", "none"), str):
             return data  # field validation reports the error
-        if info.context and info.context.get("resolved"):
-            return data
+        applied = bool(data.get("preset_applied")) or bool(info.context and info.context.get("resolved"))
+        data = {k: v for k, v in data.items() if k != "preset_applied"}
         preset = AUGMENTATION_PRESETS.get(data.get("preset", "none"))
         if not preset:
             return data
@@ -334,7 +334,7 @@ class AugmentationConfig(Section):
                         stacklevel=2,
                     )
                     break
-        return _merge(preset, data)
+        return data if applied else _merge(preset, data)
 
 
 class EvaluationConfig(Section):
@@ -768,5 +768,8 @@ def load_config(
 
 
 def dump_config(config: Config) -> str:
-    """The resolved config as YAML, with every default written out."""
-    return yaml.safe_dump(config.model_dump(mode="json"), sort_keys=False, allow_unicode=True)
+    """The resolved config as YAML, with every default written out and the augmentation preset marked as
+    applied (`AugmentationConfig`)."""
+    data = config.model_dump(mode="json")
+    data["augmentation"]["preset_applied"] = True
+    return yaml.safe_dump(data, sort_keys=False, allow_unicode=True)
