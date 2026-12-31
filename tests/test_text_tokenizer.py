@@ -88,6 +88,16 @@ class TestTokenizer:
         with pytest.raises(TokenizationError, match=r"needs U\+0021"):
             self.tokenizer(unknown=UnknownPolicy.REPLACE, unknown_symbol="!")
 
+    def test_encode_ids_equals_encode(self) -> None:
+        tokenizer = self.tokenizer()
+        for raw in [*TEXTS, "", "Pr\u030ci\u0301"]:
+            assert tokenizer.encode_ids(raw) == tokenizer.encode(raw).ids
+        with pytest.raises(TokenizationError, match=r"U\+0058 LATIN CAPITAL LETTER X.*offset 2"):
+            tokenizer.encode_ids("abX")
+        replacing = self.tokenizer(unknown=UnknownPolicy.REPLACE)
+        assert replacing.encode_ids("abXY") == replacing.encode("abXY").ids
+        assert tokenizer.targets(["kůň", ""]).lengths.tolist() == [3, 0]
+
     def test_rejects_vocabulary_inconsistent_with_normalization(self) -> None:
         with pytest.raises(TokenizationError, match="changed by nfc"):
             CharTokenizer(Vocabulary(["a", "\u212b"]), LayoutKind.CTC)

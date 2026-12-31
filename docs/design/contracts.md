@@ -138,6 +138,8 @@ Backbones and sequence encoders return a `VisualSequence`: `features` `[B, T, D]
 `[0, context_width)`, as defined by `tokens_within(context_widths, stride, offset)`. `padding_mask()`
 returns `[B, T]`, True on padding, which is the convention of PyTorch attention masks. Objective heads
 (CTC, autoregressive decoder, position heads) consume this type, so backbones and heads combine freely.
+Backbones compute the lengths on the CPU from CPU context widths and also keep them there (`host_lengths`,
+read by `cpu_lengths()`), so a head that needs them on the host, like the CTC loss, does not wait for the GPU.
 Where text lies in the sequence is found by mapping slice input intervals with `token_range`.
 
 ## Inference results

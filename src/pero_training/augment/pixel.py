@@ -23,7 +23,7 @@ import torch.nn.functional as F
 from kornia.filters import gaussian_blur2d, motion_blur
 
 from pero_training.config import PixelAugmentation, PixelOperation
-from pero_training.contracts import LineBatch
+from pero_training.contracts import LineBatch, to_device
 from pero_training.data.batching import batch_seed
 
 
@@ -42,10 +42,10 @@ class PixelAugmenter:
         noise_generator = torch.Generator(device=device).manual_seed(seed)
         widths = widths.clamp(1, width)
         columns = torch.arange(width)
-        valid = (columns[None, :] < widths[:, None]).to(device)[:, None, None, :]
+        valid = to_device(columns[None, :] < widths[:, None], device)[:, None, None, :]
         # Before each filter, the padding is filled with each line's current last column, so filters see
         # neither black padding nor the filtered padding of an earlier filter.
-        source = torch.minimum(columns[None, :], widths[:, None] - 1).to(device)
+        source = to_device(torch.minimum(columns[None, :], widths[:, None] - 1), device)
         source = source[:, None, None, :].expand(batch, 3, height, width)
 
         def refill(images: torch.Tensor) -> torch.Tensor:
@@ -62,7 +62,7 @@ class PixelAugmenter:
         chosen, factor = draw(c.low_resolution)
         factor = (factor * 20).round() / 20  # a few buckets, each resampled in one call
         for value in torch.unique(factor[chosen]).tolist():
-            selected = (chosen & (factor == value)).nonzero().flatten().to(device)
+            selected = to_device((chosen & (factor == value)).nonzero().flatten(), device)
             size = (max(2, round(height * value)), max(2, round(width * value)))
             small = F.interpolate(x[selected], size=size, mode="area")
             x[selected] = F.interpolate(small, size=(height, width), mode="bilinear", align_corners=False)
@@ -70,11 +70,14 @@ class PixelAugmenter:
         chosen, sigma = draw(c.blur)
         if chosen.any():
             x = refill(x)
-            selected = chosen.nonzero().flatten().to(device)
+            selected = to_device(chosen.nonzero().flatten(), device)
             sigmas = sigma[chosen].clamp(min=0.05)
             radius = int(np.ceil(3 * float(sigmas.max())))
             x[selected] = gaussian_blur2d(
-                x[selected], 2 * radius + 1, sigmas[:, None].repeat(1, 2).to(device), border_type="replicate"
+                x[selected],
+                2 * radius + 1,
+                to_device(sigmas[:, None].repeat(1, 2), device),
+                border_type="replicate",
             )
 
         chosen, kernel = draw(c.motion_blur)
@@ -87,23 +90,23 @@ class PixelAugmenter:
             group = chosen & (sizes == kernel_size)
             if kernel_size < 3 or not group.any():
                 continue
-            selected = group.nonzero().flatten().to(device)
+            selected = to_device(group.nonzero().flatten(), device)
             x[selected] = motion_blur(
                 x[selected],
                 int(kernel_size),
-                angle[group].to(device),
-                direction[group].to(device),
+                to_device(angle[group], device),
+                to_device(direction[group], device),
                 "replicate",
             )
 
         def per_sample(chosen: torch.Tensor, values: torch.Tensor, neutral: float) -> torch.Tensor:
-            return torch.where(chosen, values, torch.full_like(values, neutral)).to(device)[
+            return to_device(torch.where(chosen, values, torch.full_like(values, neutral)), device)[
                 :, None, None, None
             ]
 
         chosen, contrast = draw(c.contrast)
         if chosen.any():
-            pixels = widths.to(device, x.dtype)[:, None, None, None] * (3 * height)
+            pixels = to_device(widths.to(x.dtype), device)[:, None, None, None] * (3 * height)
             mean = (x * valid).sum(dim=(1, 2, 3), keepdim=True) / pixels
             x = (x - mean) * per_sample(chosen, contrast, 1.0) + mean
         chosen, brightness = draw(c.brightness)
@@ -115,7 +118,7 @@ class PixelAugmenter:
         chosen, _ = draw(c.tint)
         low, high = c.tint.range
         gains = low + torch.rand(batch, 3, generator=params) * (high - low)
-        gains = torch.where(chosen[:, None], gains, torch.ones_like(gains)).to(device)
+        gains = to_device(torch.where(chosen[:, None], gains, torch.ones_like(gains)), device)
         x = x * gains[:, :, None, None]
         chosen, std = draw(c.noise)
         if chosen.any():

@@ -29,7 +29,7 @@ import torch
 from torch import nn
 
 from pero_training.config import ModelConfig
-from pero_training.contracts import LineBatch, TargetBatch, VisualSequence
+from pero_training.contracts import LineBatch, TargetBatch, VisualSequence, to_device
 from pero_training.evaluation.evaluator import Prediction
 from pero_training.models.attention import TransformerDecoder
 from pero_training.models.backbone import build_backbone
@@ -145,7 +145,7 @@ def sequence_loss(
 ) -> SequenceLoss:
     """Cross-entropy of ``logits`` ``[B, L, C]`` against ``outputs`` ``[B, L]`` (``pad`` ignored) in FP32.
     Lines whose memory is empty (``memory_lengths`` 0) are excluded."""
-    outputs = outputs.to(logits.device)
+    outputs = to_device(outputs, logits.device)
     with torch.autocast(logits.device.type, enabled=False):
         per_token = nn.functional.cross_entropy(
             logits.float().transpose(1, 2),

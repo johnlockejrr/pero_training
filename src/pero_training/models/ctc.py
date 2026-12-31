@@ -20,7 +20,14 @@ import torch
 from torch import nn
 
 from pero_training.config import ModelConfig
-from pero_training.contracts import LineBatch, SamplePlacement, TargetBatch, TokenSpan, VisualSequence
+from pero_training.contracts import (
+    LineBatch,
+    SamplePlacement,
+    TargetBatch,
+    TokenSpan,
+    VisualSequence,
+    to_device,
+)
 from pero_training.evaluation.evaluator import Prediction
 from pero_training.models.backbone import build_backbone
 from pero_training.models.sequence import build_encoder
@@ -36,6 +43,10 @@ class CtcOutput:
     lengths: torch.Tensor
     stride: float
     offset: float
+    host_lengths: torch.Tensor | None = None  # the lengths on the CPU, if known (see VisualSequence)
+
+    def cpu_lengths(self) -> torch.Tensor:
+        return self.host_lengths if self.host_lengths is not None else self.lengths.cpu()
 
     @property
     def blank(self) -> int:
@@ -53,7 +64,7 @@ def frame_logits(output: nn.Conv1d, sequence: VisualSequence) -> CtcOutput:
     """Per-frame CTC logits of an encoder ``sequence`` (padding zeroed) by the convolution ``output``."""
     features = sequence.features.masked_fill(sequence.padding_mask()[..., None], 0.0)
     logits = output(features.transpose(1, 2)).transpose(1, 2)
-    return CtcOutput(logits, sequence.lengths, sequence.stride, sequence.offset)
+    return CtcOutput(logits, sequence.lengths, sequence.stride, sequence.offset, sequence.host_lengths)
 
 
 class CtcModel(nn.Module):
@@ -108,21 +119,23 @@ class CtcLoss:
 def ctc_loss(output: CtcOutput, targets: TargetBatch) -> CtcLoss:
     """CTC loss in FP32 (autocast disabled). Samples that cannot be aligned to their frames are
     excluded from the loss and reported in ``feasible``; an empty target (all blanks) is valid."""
-    lengths = output.lengths.to(targets.lengths.device)
-    feasible = required_frames(targets.ids, targets.lengths) <= lengths
+    # Lengths on the CPU: CUDA's ctc_loss reads them on the host, and would otherwise synchronize to copy them
+    # there (in the forward and in the backward pass).
+    lengths, target_lengths = output.cpu_lengths(), targets.lengths.cpu()
+    feasible = required_frames(targets.ids.cpu(), target_lengths) <= lengths
     with torch.autocast(output.logits.device.type, enabled=False):
         log_probs = output.log_probs().transpose(0, 1)  # [T, B, C]
         per_sample = nn.functional.ctc_loss(
             log_probs,
-            targets.ids.to(log_probs.device),
-            output.lengths,
-            targets.lengths.to(log_probs.device),
+            to_device(targets.ids, log_probs.device),
+            lengths,
+            target_lengths,
             blank=output.blank,
             reduction="none",
             zero_infinity=True,
         )
-    weights = feasible.to(per_sample.device).float()
-    normalized = per_sample / targets.lengths.to(per_sample.device).clamp(min=1)
+    weights = to_device(feasible, per_sample.device).float()
+    normalized = per_sample / to_device(targets.lengths, per_sample.device).clamp(min=1)
     total = (normalized * weights).sum()
     return CtcLoss(total / weights.sum().clamp(min=1), feasible, total)
 

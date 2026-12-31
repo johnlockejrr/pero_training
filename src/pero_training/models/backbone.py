@@ -22,7 +22,7 @@ import torch
 from torch import nn
 
 from pero_training.config import BackboneConfig
-from pero_training.contracts import VisualSequence, tokens_within
+from pero_training.contracts import VisualSequence, to_device, tokens_within
 
 
 class VggBackbone(nn.Module):
@@ -65,7 +65,7 @@ class VggBackbone(nn.Module):
         if width != images.shape[3]:
             images = nn.functional.pad(images, (0, width - images.shape[3]))
         padded = bool((context_widths < width).any())  # usually a CPU tensor: no device sync
-        widths = context_widths.to(images.device)
+        widths = to_device(context_widths, images.device)
 
         def masked(x: torch.Tensor) -> torch.Tensor:
             columns = torch.arange(x.shape[3], device=x.device)
@@ -80,7 +80,13 @@ class VggBackbone(nn.Module):
                 x = masked(x)
         features = x.amax(dim=2).transpose(1, 2)  # [B, T, D]
         lengths = tokens_within(context_widths.cpu(), self.stride, self.offset).clamp(max=features.shape[1])
-        return VisualSequence(features, lengths.to(features.device), float(self.stride), self.offset)
+        return VisualSequence(
+            features,
+            to_device(lengths, features.device),
+            float(self.stride),
+            self.offset,
+            host_lengths=lengths,
+        )
 
 
 def build_backbone(config: BackboneConfig) -> VggBackbone:

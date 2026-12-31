@@ -24,7 +24,7 @@ import torch
 
 from pero_training.config import TextConfig
 from pero_training.contracts import TargetBatch
-from pero_training.text.normalization import NormalizationPolicy, NormalizedText
+from pero_training.text.normalization import NormalizationPolicy, NormalizedText, normalize
 from pero_training.text.vocabulary import Vocabulary, VocabularyError, describe_symbol
 
 TOKENIZER_FORMAT_VERSION = 1
@@ -131,10 +131,21 @@ class CharTokenizer:
             spans.append(normalized.to_raw_span(position, position + 1))
         return Encoding(tuple(ids), tuple(spans), normalized)
 
+    def encode_ids(self, raw: str) -> tuple[int, ...]:
+        """The token IDs of :meth:`encode` without the offset mapping, which costs most of its time (the
+        training loop needs IDs only). Falls back to :meth:`encode` to report an unknown symbol."""
+        get = self.vocabulary.get
+        ids = [get(symbol) for symbol in normalize(raw, self.normalization)]
+        if None in ids:
+            if self._unknown_id is None:
+                return self.encode(raw).ids  # raises with the raw offset of the symbol
+            ids = [self._unknown_id if token is None else token for token in ids]
+        return tuple(ids)  # type: ignore[arg-type]
+
     def targets(self, texts: Sequence[str]) -> TargetBatch:
         """Padded target IDs of raw ``texts`` (text tokens only; layouts that need BOS/EOS add them in
         the model family)."""
-        encoded = [self.encode(text).ids for text in texts]
+        encoded = [self.encode_ids(text) for text in texts]
         lengths = torch.tensor([len(ids) for ids in encoded], dtype=torch.int64)
         ids = torch.full((len(encoded), max([1, *lengths.tolist()])), self.layout.pad, dtype=torch.int64)
         for row, tokens in enumerate(encoded):

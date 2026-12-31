@@ -90,7 +90,7 @@ class MultiscaleRecurrent(nn.Module):
         result = result[:, :total]
         if self.final_layer is not None:
             result = _run(self.final_layer, result, lengths)
-        return VisualSequence(result, lengths, sequence.stride, sequence.offset)
+        return VisualSequence(result, lengths, sequence.stride, sequence.offset, sequence.host_lengths)
 
 
 class IdentityEncoder(nn.Module):
@@ -116,7 +116,9 @@ class TransformerSequenceEncoder(nn.Module):
     def forward(self, sequence: VisualSequence) -> VisualSequence:
         features = self.core(sequence.features, sequence.lengths)
         features = features.masked_fill(sequence.padding_mask()[..., None], 0.0)
-        return VisualSequence(features, sequence.lengths, sequence.stride, sequence.offset)
+        return VisualSequence(
+            features, sequence.lengths, sequence.stride, sequence.offset, sequence.host_lengths
+        )
 
 
 SequenceEncoder = MultiscaleRecurrent | IdentityEncoder | TransformerSequenceEncoder

@@ -274,6 +274,11 @@ class Trainer:
         training = config.training
         if self.device.type == "cuda" and training.tf32:
             torch.set_float32_matmul_precision("high")  # TF32 matmuls; cuDNN convolutions use TF32 by default
+        backbone = getattr(model, "backbone", None)
+        if self.device.type == "cuda" and isinstance(backbone, torch.nn.Module):
+            # cuDNN's fast convolutions work in NHWC; with NCHW tensors every convolution converts its input
+            # and output (about a fifth of the GPU time of a training step). The values do not change.
+            backbone.to(memory_format=torch.channels_last)
 
         self.data: RunData = select_run_data(config, open_mixture(config))
         self.validation_windows = validation_windows(config, self.data)
@@ -282,6 +287,7 @@ class Trainer:
             lr=training.optimizer.lr,
             betas=training.optimizer.betas,
             eps=training.optimizer.eps,
+            fused=self.device.type == "cuda",  # one kernel per step instead of a few per parameter group
         )
         if resume:
             assert stored is not None and stored.training is not None

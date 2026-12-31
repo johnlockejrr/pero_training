@@ -25,7 +25,6 @@ self-attention and feed-forward), run here with explicit masks and caches.
 from __future__ import annotations
 
 from collections.abc import Sequence
-from typing import cast
 
 import torch
 from torch import nn
@@ -102,7 +101,11 @@ class DecoderOnlyModel(nn.Module):
         """The visual prefix (projected to the stack's width) and its context lengths."""
         sequence: VisualSequence = self.encoder(self.backbone(images, context_widths))
         return VisualSequence(
-            self.projection(sequence.features), sequence.lengths, sequence.stride, sequence.offset
+            self.projection(sequence.features),
+            sequence.lengths,
+            sequence.stride,
+            sequence.offset,
+            sequence.host_lengths,
         )
 
     def _inputs(self, memory: VisualSequence, tokens: torch.Tensor) -> torch.Tensor:
@@ -139,110 +142,18 @@ class DecoderOnlyModel(nn.Module):
 
     # Cached inference ---------------------------------------------------------------------------------
 
-    @staticmethod
-    def _attend(
-        layer: EncoderLayer,
-        x: torch.Tensor,
-        keys: torch.Tensor,
-        values: torch.Tensor,
-        start: int,
-        mask: torch.Tensor,
-    ) -> torch.Tensor:
-        """One block on new tokens ``x`` ``[B, S, D]``: their keys and values are written into the
-        preallocated caches ``[B, heads, total, D / heads]`` at ``start``, and they attend to the cache up to
-        ``start + S`` (a view, no copy) under ``mask``."""
-        attention = layer.attention
-        batch, steps, dim = x.shape
-        heads = attention.heads
-        normed = layer.attention_norm(x)
-        query = attention.query(normed).view(batch, steps, heads, dim // heads).transpose(1, 2)
-        key, value = (
-            attention.key_value(normed)
-            .view(batch, steps, 2, heads, dim // heads)
-            .permute(2, 0, 3, 1, 4)
-            .unbind(0)
-        )
-        end = start + steps
-        keys[:, :, start:end] = key
-        values[:, :, start:end] = value
-        attended = nn.functional.scaled_dot_product_attention(
-            query, keys[:, :, :end], values[:, :, :end], attn_mask=mask
-        )
-        x = x + attention.output(attended.transpose(1, 2).reshape(batch, steps, dim))
-        output: torch.Tensor = x + layer.feed_forward(layer.feed_forward_norm(x))
-        return output
+    def generate(self, memory: VisualSequence, max_length: int, graphs: bool = False) -> list[GeneratedLine]:
+        """Greedy decoding from the boundary token with a key/value cache (eval mode); ``graphs``: replay
+        each step as a CUDA graph (`pero_training.models.cached_decoding`)."""
+        from pero_training.models.cached_decoding import CachedDecoderOnly
 
-    def generate(self, memory: VisualSequence, max_length: int) -> list[GeneratedLine]:
-        """Greedy decoding from the boundary token with a key/value cache (eval mode). The caches and the
-        position table are allocated once; a step reads no value back from the device except whether
-        every line has ended."""
-        boundary, pad = self.boundary, self.pad
-        device = memory.features.device
-        batch, steps = memory.features.shape[:2]
-        lengths = memory.lengths.to(device)
-        tokens = torch.full((batch, 1), boundary, dtype=torch.int64, device=device)
-        x = self._inputs(memory, tokens)
-        total = steps + max_length  # the prefix, the boundary and up to max_length - 1 more tokens
-        layers = cast(list[EncoderLayer], list(self.layers))
-        heads = int(layers[0].attention.heads) if layers else 1
-        shape = (batch, heads, total, self.dim // heads)
-        caches = [
-            (x.new_empty(shape), x.new_empty(shape)) for _ in layers
-        ]  # x has the compute dtype (autocast included)
-        mask = attention_mask(lengths, steps, 1, self.bidirectional)
-        for layer, (keys, values) in zip(layers, caches, strict=True):
-            x = self._attend(layer, x, keys, values, 0, mask)
-        last = x[:, -1:]
-        table = sinusoidal_positions(total + 1, self.dim, device)
-        key_positions = torch.arange(total, device=device)
-        valid_prefix = key_positions[None, :] < lengths.clamp(min=1)[:, None]  # [B, total]
-        done = lengths == 0
-        empty = done.clone()
-        log_probability = torch.zeros(batch, dtype=torch.float64, device=device)
-        produced = torch.zeros(batch, dtype=torch.int64, device=device)
-        for step in range(max_length):
-            if bool(done.all()):
-                break
-            logits = self.output(self.norm(last))[:, -1].float()
-            logits[:, pad] = float("-inf")
-            best, token = logits.log_softmax(dim=-1).max(dim=-1)
-            alive = ~done
-            log_probability += torch.where(alive, best.double(), 0.0)
-            produced += alive.long()
-            done = done | (token == boundary)
-            tokens = torch.cat([tokens, token[:, None]], dim=1)
-            if step == max_length - 1:
-                break
-            # Text token step + 1 sits at position prefix length + step + 1 and attends to the line's
-            # prefix and to all text so far (cache slots steps .. steps + step + 1).
-            filled = steps + step + 2
-            position = lengths + step + 1
-            x = self.embedding(token)[:, None] + table[position].to(last.dtype)[:, None] + self.types[1]
-            step_mask = (valid_prefix[:, :filled] | (key_positions[None, :filled] >= steps))[:, None, None, :]
-            for layer, (keys, values) in zip(layers, caches, strict=True):
-                x = self._attend(layer, x, keys, values, filled - 1, step_mask)
-            last = x
-        lines = []
-        for row, count, total_log, ended, nothing in zip(
-            tokens[:, 1:].tolist(),
-            produced.tolist(),
-            log_probability.tolist(),
-            done.tolist(),
-            empty.tolist(),
-            strict=True,
-        ):
-            if nothing:
-                lines.append(GeneratedLine((), 1.0, True))
-                continue
-            ids = row[: row.index(boundary)] if boundary in row[:count] else row[:count]
-            confidence = float(torch.tensor(total_log / max(count, 1)).exp())
-            lines.append(GeneratedLine(tuple(ids), confidence, bool(ended)))
-        return lines
+        return CachedDecoderOnly(self, memory, max_length, graphs).run()
 
 
 class DecoderOnlyRecognizer:
-    """A :class:`~pero_training.evaluation.Recognizer` for a decoder-only model: cached greedy decoding
-    (``cache=False``: rerun the whole sequence every step), optionally under autocast with ``dtype``."""
+    """A :class:`~pero_training.evaluation.Recognizer` for a decoder-only model: cached greedy decoding, on
+    CUDA with each step replayed as a CUDA graph unless ``graphs`` is False (``cache=False``: rerun the whole
+    sequence every step), optionally under autocast with ``dtype``."""
 
     def __init__(
         self,
@@ -251,6 +162,7 @@ class DecoderOnlyRecognizer:
         dtype: torch.dtype | None = None,
         max_length: int | None = None,
         cache: bool = True,
+        graphs: bool = True,
     ) -> None:
         if tokenizer.layout.kind is not LayoutKind.AUTOREGRESSIVE or tokenizer.layout.size != model.classes:
             raise ValueError(
@@ -262,7 +174,7 @@ class DecoderOnlyRecognizer:
         self.tokenizer = tokenizer
         self.dtype = dtype
         self.max_length = max_length or model.config.decoder.max_length
-        self.cache = cache
+        self.cache, self.graphs = cache, graphs
         self.unterminated = 0
 
     def __call__(self, batch: LineBatch) -> Sequence[Prediction]:
@@ -273,7 +185,7 @@ class DecoderOnlyRecognizer:
         with torch.no_grad(), autocast:
             memory = self.model.encode(batch.images, batch.context_widths().to(device))
             if self.cache:
-                lines = self.model.generate(memory, self.max_length)
+                lines = self.model.generate(memory, self.max_length, self.graphs)
             else:
                 lines = greedy_generate(
                     self.model.decode, memory, self.model.boundary, self.model.pad, self.max_length
