@@ -100,3 +100,13 @@ in at least 99% of validation windows from step 10,000 on.
 - **Next:** windowed inference (long lines and consecutive lines of a page split into windows, then reconstructed per
   line) is the open part of #10. A larger model ([#11](https://github.com/michal-hradis/pero_training/issues/11))
   could be trained with windows from the start.
+
+## Correction (2026-12-31)
+
+The window validation during training ran with dropout on: `Trainer.validate` restored training mode before it
+(fixed in [#57](https://github.com/michal-hradis/pero_training/pull/57)). The 1.32% of the 500 validation windows
+and the window curve in [learning_curves.csv](2026_12_30_window_training_on_bmod/learning_curves.csv) are therefore
+too high. The gap to the 0.96% of `evaluate windows` comes from that, not from the sampling of the windows. Line
+validation and `evaluate windows` were not affected. For a fine-tuned model in the
+[fine-tuning report](2026_12_31_line_to_window_finetuning_on_bmod.md), validation with dropout gave 1.79% against
+1.12% for `evaluate windows`.
