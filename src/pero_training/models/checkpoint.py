@@ -99,7 +99,7 @@ def load_checkpoint(path: str | Path, map_location: str | torch.device = "cpu") 
             f"(expected {CHECKPOINT_FORMAT_VERSION})"
         )
     try:
-        config = config_from_dict(data["config"], origin=f"{path} (stored config)")
+        config = config_from_dict(data["config"], origin=f"{path} (stored config)", resolved=True)
         tokenizer = CharTokenizer.from_dict(data["tokenizer"])
     except (ConfigError, TokenizationError, KeyError) as error:
         raise CheckpointError(f"{path}: {error}") from None

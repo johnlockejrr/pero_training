@@ -6,7 +6,7 @@ augment. The text never changes.
 | Stage | Where | What |
 |---|---|---|
 | per record | loader workers, `RecordAugmenter` in `LineCollator` | geometry, then JPEG |
-| per batch | training device, `PixelAugmenter` in `model_input` | low resolution, blur, motion blur, contrast, brightness, gamma, tint, noise |
+| per batch | training device, `PixelAugmenter` in `model_input` | low resolution, blur, motion blur, stroke width, contrast, brightness, gamma, tint, saturation, grayscale, shading, binarization, quantization, inversion, noise, speckle |
 
 Preview the settings on your data before training:
 
@@ -64,21 +64,57 @@ by many pixels.
 ## Pixel operations
 
 Each operation has a `probability` per sample and a `range` for its strength, drawn uniformly. Values refer to
-images in [0, 1] at model input height.
+images in [0, 1] at model input height. They run in the order of the table.
 
 | Key | Strength |
 |---|---|
+| `jpeg` | JPEG quality; applied in the loader workers, before resizing |
 | `low_resolution` | downscale factor before upscaling back (steps of 0.05) |
 | `blur` | Gaussian sigma in pixels |
 | `motion_blur` | odd kernel size in pixels; random angle |
+| `stroke` | < 0 thinner, > 0 bolder ink: a blend of the line with its 3×3 grey-level erosion or dilation |
 | `contrast` | factor around the line's mean |
 | `brightness` | offset |
 | `gamma` | exponent |
 | `tint` | gain per channel |
+| `saturation` | colour saturation factor (0 = grey) |
+| `grayscale` | blend towards the channel mean (1 = grey; the mean does not depend on BGR or RGB order) |
+| `shading` | darkening at the dark end of a linear illumination ramp in a random direction |
+| `binarize` | threshold, as a position between the line's background and ink levels (5th and 95th percentiles) |
+| `quantize` | number of grey levels, spread between the line's background and ink levels |
+| `invert` | light text on dark; the strength is unused |
 | `noise` | Gaussian standard deviation |
-| `jpeg` | JPEG quality; applied in the workers, before resizing |
+| `speckle` | fraction of pixels set to black or white (salt and pepper) |
+
+The presets do not use `stroke`, `saturation`, `grayscale`, `shading`, `binarize`, `quantize`, `invert` and
+`speckle`; enable them explicitly, for example:
+
+```yaml
+augmentation:
+  preset: printed
+  pixel:
+    stroke: {probability: 0.2}
+    shading: {probability: 0.2}
+    binarize: {probability: 0.03}
+```
+
+These operations draw from random generators of their own, so enabling them leaves the draws of the other
+operations unchanged. Binarization and quantization take a sample's background and ink levels (5th and 95th
+percentiles of its grey values) from its content columns, without margins, the gaps of a window and batch
+padding; a sample whose two levels differ by less than about 10 grey levels (almost no ink) is left unchanged.
+
+Operations are drawn independently; nothing checks that the combined result still shows the text
+([measurements](experiments/2026_12_31_line_quality_and_degradation_on_bmod.md)).
 
 Batch padding does not leak into filters or the contrast mean, and is zero again afterwards.
+
+### Presets and stored runs
+
+A resolved config (a run's `config.yaml`, the output of `config show`) lists every value and marks the preset as
+applied (`augmentation.preset_applied: true`), so the preset does not fill in values again: an operation added to
+a preset later stays off when a run is resumed or started again with `-c runs/<name>/config.yaml`. Checkpoints and
+bundles are read the same way. Config files written before the marker existed get the preset's new values when
+used with `-c`, though not on `--resume`.
 
 ## Reproducibility and cost
 

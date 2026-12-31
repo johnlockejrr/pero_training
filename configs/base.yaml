@@ -51,6 +51,14 @@ augmentation:          # training only; see docs/augmentation.md
   #   tint: {probability: 0.0, range: [0.92, 1.08]}
   #   noise: {probability: 0.0, range: [0.005, 0.03]}
   #   jpeg: {probability: 0.0, range: [40, 90]}
+  #   stroke: {probability: 0.0, range: [-0.5, 0.5]}
+  #   saturation: {probability: 0.0, range: [0.5, 1.5]}
+  #   grayscale: {probability: 0.0, range: [1.0, 1.0]}
+  #   shading: {probability: 0.0, range: [0.0, 0.3]}
+  #   binarize: {probability: 0.0, range: [0.35, 0.65]}
+  #   quantize: {probability: 0.0, range: [4, 16]}
+  #   invert: {probability: 0.0, range: [1.0, 1.0]}
+  #   speckle: {probability: 0.0, range: [0.001, 0.005]}
 evaluation:            # see docs/evaluation.md; texts use text.normalization
   relaxed: false       # also report scores after NFKC and case folding
   examples: 20         # worst lines rendered to examples.png (0 = none)

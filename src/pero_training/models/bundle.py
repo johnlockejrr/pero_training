@@ -138,7 +138,7 @@ def load_bundle(directory: str | Path, map_location: str | torch.device = "cpu")
     if not weights.exists() or _sha256(weights) != data["weights"]["sha256"]:
         raise CheckpointError(f"{root}: the weights file is missing or does not match its checksum")
     try:
-        config = config_from_dict(dict(data["config"]), origin=f"{path} (stored config)")
+        config = config_from_dict(dict(data["config"]), origin=f"{path} (stored config)", resolved=True)
         tokenizer = CharTokenizer.from_dict(data["tokenizer"])
     except (ConfigError, TokenizationError, KeyError) as error:
         raise CheckpointError(f"{root}: {error}") from None

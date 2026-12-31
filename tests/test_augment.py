@@ -7,6 +7,7 @@ import cv2
 import numpy as np
 import pytest
 import torch
+import yaml
 
 from pero_training.augment import (
     GeometryAugmenter,
@@ -26,6 +27,7 @@ from pero_training.config import (
     PixelAugmentation,
     PixelOperation,
     config_from_dict,
+    dump_config,
     load_config,
 )
 from pero_training.contracts import AlignedSpan, Alignment, AlignmentSource, AlignmentStatus, LineRecord
@@ -167,12 +169,109 @@ def test_pixel_augmentation_is_seeded_and_ignores_padding() -> None:
     assert torch.equal(first, augmenter(images.clone(), widths, seed=7))
     assert not torch.equal(first, augmenter(images.clone(), widths, seed=8))
     # The same line in a wider padded batch: padding content does not leak into the filtered line. (Noise
-    # draws depend on the batch shape; low resolution resamples the whole padded width.)
+    # and speckle draws depend on the batch shape; low resolution resamples the whole padded width.)
     off = PixelOperation(range=(0, 1))
-    filters = PixelAugmenter(ALL_PIXEL.model_copy(update={"noise": off, "low_resolution": off}))
+    filters = PixelAugmenter(
+        ALL_PIXEL.model_copy(update={"noise": off, "speckle": off, "low_resolution": off})
+    )
     padded = torch.cat([images, torch.zeros(1, 3, 24, 40)], dim=3)
     alone, wide = filters(images.clone(), widths, seed=7), filters(padded, widths, seed=7)
     assert torch.allclose(wide[..., :60], alone, atol=1e-5)
+
+
+def only(name: str, low: float, high: float) -> PixelAugmenter:
+    """An augmenter that applies operation ``name`` to every sample with strengths in [low, high]."""
+    return PixelAugmenter(PixelAugmentation(**{name: {"probability": 1.0, "range": [low, high]}}))
+
+
+def text_like(batch: int = 2) -> torch.Tensor:
+    """Light-coloured paper with dark vertical strokes 3 px wide."""
+    images = torch.empty(batch, 3, 24, 60)
+    images[:, 0], images[:, 1], images[:, 2] = 0.9, 0.8, 0.7
+    for start in range(5, 55, 8):
+        images[:, :, 6:18, start : start + 3] = 0.1
+    return images
+
+
+def test_stroke_width_makes_ink_bolder_or_thinner() -> None:
+    images, widths = text_like(), torch.tensor([60, 60])
+    ink = (images.mean(1) < 0.5).float().mean()
+    bolder = only("stroke", 1.0, 1.0)(images.clone(), widths, seed=0)
+    thinner = only("stroke", -1.0, -1.0)(images.clone(), widths, seed=0)
+    assert (bolder.mean(1) < 0.5).float().mean() > ink > (thinner.mean(1) < 0.5).float().mean()
+    half = only("stroke", 0.5, 0.5)(images.clone(), widths, seed=0)
+    assert torch.allclose(half, (images + bolder) / 2, atol=1e-6)  # a blend: sub-pixel strength
+
+
+def test_colour_operations() -> None:
+    images, widths = text_like(), torch.tensor([60, 60])
+    for gray in (only("grayscale", 1.0, 1.0), only("saturation", 0.0, 0.0)):
+        out = gray(images.clone(), widths, seed=0)
+        assert torch.allclose(out[:, 0], out[:, 1]) and torch.allclose(out[:, 1], out[:, 2])
+        assert torch.allclose(out.mean(1), images.mean(1), atol=1e-6)
+    stronger = only("saturation", 2.0, 2.0)(images.clone(), widths, seed=0)
+    assert (stronger[:, 0] - stronger[:, 2]).max() > (images[:, 0] - images[:, 2]).max()
+    inverted = only("invert", 1.0, 1.0)(images.clone(), widths, seed=0)
+    assert torch.allclose(inverted, 1 - images)
+
+
+def test_shading_darkens_along_a_ramp() -> None:
+    images, widths = torch.ones(8, 3, 24, 60), torch.full((8,), 60)
+    out = only("shading", 0.4, 0.4)(images, widths, seed=3)
+    for line in out:
+        assert line.max() == pytest.approx(1.0) and line.min() == pytest.approx(0.6, abs=1e-5)
+    # Directions differ between lines; within a line the change is smooth.
+    assert not torch.allclose(out[0], out[1])
+    assert out[:, :, :, 1:].sub(out[:, :, :, :-1]).abs().max() < 0.02
+
+
+def test_binarize_quantize_and_speckle() -> None:
+    images = torch.rand(3, 3, 24, 60, generator=torch.Generator().manual_seed(0)) * 0.5 + 0.25
+    widths = torch.tensor([60, 40, 20])
+    binary = only("binarize", 0.5, 0.5)(images.clone(), widths, seed=0)
+    for line, width in zip(binary, widths.tolist(), strict=True):
+        values = line[:, :, :width].unique()
+        assert set(values.tolist()) == {0.0, 1.0}  # both background and ink survive
+    quantized = only("quantize", 5, 5)(images.clone(), widths, seed=0)
+    for line, width in zip(quantized, widths.tolist(), strict=True):
+        assert line[:, :, :width].unique().numel() <= 5  # levels between the line's own background and ink
+    speckled = only("speckle", 0.2, 0.2)(torch.full((1, 3, 48, 200), 0.5), torch.tensor([200]), seed=0)
+    dots = (speckled[0, 0] != 0.5).float().mean()
+    assert 0.17 < dots < 0.23 and set(speckled.unique().tolist()) == {0.0, 0.5, 1.0}
+    assert torch.equal(speckled[0, 0], speckled[0, 2])  # the same dot in every channel
+
+
+def test_new_operations_leave_earlier_results_unchanged() -> None:
+    """The new operations draw from their own generators: with inversion enabled, the earlier operations get
+    the same draws, so the result is exactly the inverted reference."""
+    images = torch.rand(4, 3, 24, 60, generator=torch.Generator().manual_seed(1))
+    widths = torch.tensor([60, 50, 30, 10])
+    earlier = {name: {"probability": 0.5} for name in ("low_resolution", "blur", "contrast", "brightness")}
+    earlier |= {"gamma": {"probability": 0.5}, "tint": {"probability": 0.5}}
+    reference = PixelAugmenter(PixelAugmentation(**earlier))(images.clone(), widths, seed=5)
+    inverted = PixelAugmentation(**earlier, invert={"probability": 1.0})
+    valid = (torch.arange(60)[None, :] < widths[:, None])[:, None, None, :]
+    result = PixelAugmenter(inverted)(images.clone(), widths, seed=5)
+    assert torch.allclose(result, (1.0 - reference) * valid)
+
+
+def test_levels_ignore_window_gaps_and_lines_without_ink() -> None:
+    """Binarization takes the levels from the content columns: black gaps of a window do not become the
+    ink level, so a faint line keeps its strokes; a sample with almost no ink is left unchanged."""
+    images = torch.full((2, 3, 24, 60), 0.8)
+    for start in (5, 13, 21):
+        images[:, :, 6:18, start : start + 3] = 0.7  # faint strokes
+    images[:, :, :, 30:60] = 0.0  # a black gap (half of the window)
+    content = torch.ones(2, 60, dtype=torch.bool)
+    content[:, 30:] = False
+    images[1, :, :, :30] = 0.8  # no ink at all
+    binarize = only("binarize", 0.5, 0.5)
+    out = binarize(images.clone(), torch.tensor([60, 60]), seed=0, content=lambda: content)
+    strokes = out[0, 0, 10, :30]
+    assert strokes.min() == 0.0 and strokes.max() == 1.0  # strokes and paper separated
+    assert torch.allclose(out[1, :, :, :30], images[1, :, :, :30])  # unchanged
+    gaps_counted = binarize(images.clone(), torch.tensor([60, 60]), seed=0)[0, 0, 10, :30]
+    assert gaps_counted.min() == 1.0  # the gap as the ink level: the faint strokes vanish
 
 
 def test_model_input_converts_uint8_on_the_device() -> None:
@@ -265,6 +364,20 @@ def test_presets_fill_values_and_explicit_values_win() -> None:
         load_config(None, ["augmentation.pixel.blur.range=[2, 1]"])
     with pytest.raises(ConfigError, match="preset"):
         load_config(None, ["augmentation.preset=[a]"])
+
+
+def test_a_resolved_config_gets_no_new_preset_values(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A stored run (resolved config) keeps the operations it ran with when the preset gains new ones: a
+    run's config.yaml through its marker, a checkpoint's config when read as resolved."""
+    config = load_config(None, ["augmentation.preset=printed"])
+    saved = yaml.safe_load(dump_config(config))
+    stored = config.model_dump(mode="json")
+    for data in saved, stored:
+        del data["augmentation"]["pixel"]["stroke"]  # as stored before the operation existed
+    monkeypatch.setitem(AUGMENTATION_PRESETS["printed"]["pixel"], "stroke", {"probability": 0.2})
+    assert config_from_dict(saved).augmentation.pixel.stroke.probability == 0
+    assert config_from_dict(stored, resolved=True).augmentation.pixel.stroke.probability == 0
+    assert config_from_dict(stored).augmentation.pixel.stroke.probability == 0.2  # a hand-written config
 
 
 @pytest.mark.parametrize(
