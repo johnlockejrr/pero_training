@@ -4,9 +4,8 @@
 the model's line height, are laid side by side in reading order; a **window** is a piece of this sequence at most
 `width` columns wide, and may start and end inside a line. Its label is the text of the shown pieces, joined by `\n`.
 
-The [trainer](#training) mixes window batches with line batches, and [`evaluate windows`](#evaluation) measures how a
-model reads windows. Reading long lines or pages in windows at inference time is not implemented yet
-([#10](https://github.com/michal-hradis/pero_training/issues/10)).
+The [trainer](#training) mixes window batches with line batches, [`evaluate windows`](#evaluation) measures how a
+model reads windows, and [windowed inference](#windowed-inference) reads the lines of whole pages through windows.
 
 ```python
 dataset = LineDataset("data/train", alignments="data/train-alignments")
@@ -121,3 +120,42 @@ The prediction is split at line breaks like the label, and each line is compared
 and `unterminated_windows`: windows whose output reached the decoder's token limit `model.decoder.max_length`
 (`max_output_tokens`) and was cut. A full window of printed text has a few hundred characters, so keep this limit
 well above the longest window text; cut windows count as errors.
+
+## Windowed inference
+
+`pero_training.inference.windowed` reads the lines of a page with a window-trained model. No alignment is needed:
+only whole lines are packed, and long lines are cut into overlapping chunks.
+
+```bash
+pero-training evaluate model model.pt /data/bmod/valid --preset windowed --precision bf16 --output eval/windowed
+```
+
+```python
+reader = WindowedReader(
+    build_recognizer(loaded.model, loaded.tokenizer), WindowedSettings(width=3072, gap=32)
+)
+predictions = reader.read_page(records)  # the LineRecords of one page in reading order -> one Prediction each
+```
+
+- **Packing.** The lines of a page, in reading order and resized to the line height, are added to a window while
+  they fit into `width` columns (`--window-max-lines` caps their number). Lines are separated by `gap` black columns,
+  as in training. The prediction is split at `\n`, and the parts go to the window's lines in order.
+- **Mismatch.** If a prediction has a different number of lines from the window, the parts cannot be assigned. With
+  `--on-mismatch reread` (default) each line of that window is read again alone. With `keep`, the parts are assigned
+  in order: missing lines are empty, and surplus parts join the last line.
+- **Long lines.** A line wider than `width` is read in chunks of `width` columns that overlap by at least
+  `--window-overlap` columns (default 384, 8 line heights); the last chunk ends at the line's end. A chunk edge may
+  cut through a character, which the neighbouring chunk then shows whole. Neighbouring chunk texts are joined where they
+  agree. The overlap length is chosen by how well the end of one text matches the start of the next, and among
+  equally good lengths the one closest to the expected overlap wins. So repetitive text (dot leaders, columns of
+  numbers) is neither duplicated nor cut. With `--window-overlap 0` the texts are concatenated.
+- **Defaults.** `width` and `gap` come from the model's `data.windows`, and the line height from its preprocessing.
+  Lines are grouped into pages by the index (`page`, `reading_order`); lines without a page are read alone.
+- **Confidence.** Each line gets its window's confidence, or the lowest confidence of its chunks.
+
+On B-MOD, windowed reading matched whole lines (1.23% against 1.22% CER), and 63% of the lines read in 1024 px
+chunks lost nothing measurable. It was not faster: at equal batch sizes, whole lines were read 1.3 times faster
+([report](experiments/2026_12_31_windowed_inference_on_bmod.md)).
+
+`metrics.json` records the settings and counts under `inference.windows`: windows, chunked lines, mismatched windows
+and re-read lines. A model trained without windows is refused: it never writes `\n`.

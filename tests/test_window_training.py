@@ -1,5 +1,6 @@
 """Training and evaluation on multi-line windows (#44): the mixed batch stream, the line separator in the
-vocabulary, window metrics, the trainer with windows (also resumed) and ``evaluate windows``."""
+vocabulary, window metrics, the trainer with windows (also resumed), ``evaluate windows`` and windowed
+inference (``evaluate model --preset windowed``)."""
 
 from __future__ import annotations
 
@@ -20,8 +21,19 @@ from pero_training.data.batching import BatchLimits, DynamicBatchSampler
 from pero_training.data.lmdb import LineDataset, ShardedLmdbWriter, write_units
 from pero_training.data.mixed import LINES, WINDOWS, BatchKinds, MixedBatchSampler
 from pero_training.data.records import encode_image, record_metadata
+from pero_training.evaluation.evaluator import Prediction
 from pero_training.evaluation.metrics import EditCounts
 from pero_training.evaluation.windows import score_window, summarize_windows
+from pero_training.inference.windowed import (
+    WindowedReader,
+    WindowedSettings,
+    chunk_starts,
+    merge_overlap,
+    page_groups,
+    plan_windows,
+    prepare_page,
+    resized_line,
+)
 from pero_training.models import load_checkpoint
 from pero_training.testing.synthetic import DEFAULT_WORDS, synthetic_lines
 from pero_training.text.normalization import NormalizationPolicy
@@ -266,3 +278,145 @@ def test_evaluate_windows_command(
     assert '"windows": 5' in capsys.readouterr().out
     # Windows come only from aligned lines; a dataset without any is an error.
     assert LineDataset(data_root / "pages").index["alignment"].min() > 0
+
+
+# Windowed inference -----------------------------------------------------------------------------------
+
+
+def test_window_plans_pack_lines_and_chunk_long_ones() -> None:
+    settings = WindowedSettings(width=100, gap=10, overlap=20)
+    plans = plan_windows([40, 40, 30, 250, 20], settings)
+    assert [[(p.line, p.start, p.end, p.x) for p in plan.pieces] for plan in plans] == [
+        [(0, 0, 40, 0), (1, 0, 40, 50)],
+        [(2, 0, 30, 0)],
+        [(3, 0, 100, 0)],
+        [(3, 80, 180, 0)],
+        [(3, 150, 250, 0)],
+        [(4, 0, 20, 0)],
+    ]
+    assert [plan.chunk for plan in plans] == [False, False, True, True, True, False]
+    assert len(plan_windows([10] * 5, dataclasses.replace(settings, max_lines=2))) == 3
+    assert chunk_starts(100, 100, 20) == [0] and chunk_starts(101, 100, 20) == [0, 1]
+    with pytest.raises(ValueError, match="overlap"):
+        WindowedSettings(width=100, overlap=100)
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        "Kapitola prvni " + "." * 60 + " 17",  # dot leader
+        "0,00 " * 8 + "0,00",  # a row of a table
+        "the quick brown fox jumps over the lazy dog",
+    ],
+)
+@pytest.mark.parametrize("overlap", [4, 8, 13])
+def test_overlapping_chunk_texts_are_joined_once(line: str, overlap: int) -> None:
+    cut = len(line) // 2
+    left, right = line[: cut + overlap // 2], line[cut - (overlap - overlap // 2) :]
+    assert merge_overlap(left, right, overlap) == line
+    # An estimate of the overlap off by one still joins text that does not repeat.
+    if "fox" in line:
+        assert merge_overlap(left, right, overlap + 1) == line
+
+
+def test_overlap_merge_edge_cases() -> None:
+    assert merge_overlap("the quick brxwn fox", "brown fox jumps", 9) == "the quick brxwn fox jumps"
+    assert merge_overlap("abc", "xyz123", 3) == "abc123"  # no agreement: drop the expected overlap
+    assert merge_overlap("the cat", " tall man", 0) == "the cat tall man"  # no overlap: concatenate
+
+
+class _Reader:
+    """A recognizer that reads the texts of the shown pieces from the records (in proportion to the columns
+    of chunks) and, for windows of more lines than ``merge_above``, loses one line break."""
+
+    def __init__(self, records: list[Any], merge_above: int = 99) -> None:
+        self.texts = {record.line_id: record.text for record in records}
+        self.merge_above, self.calls = merge_above, 0
+
+    def __call__(self, batch: Any) -> list[Prediction]:
+        self.calls += 1
+        predictions = []
+        for placement in batch.placements:
+            parts = []
+            for piece in placement.slices:
+                text = self.texts[piece.line_id]
+                first = round(piece.crop_start / piece.line_width * len(text))
+                parts.append(text[first : round(piece.crop_end / piece.line_width * len(text))])
+            if len(parts) > self.merge_above:
+                parts = [parts[0] + " " + parts[1], *parts[2:]]
+            predictions.append(Prediction("\n".join(parts), 0.9))
+        return predictions
+
+
+def test_windowed_reader_reconstructs_lines(data_root: Path) -> None:
+    dataset = LineDataset(data_root / "pages")
+    groups = page_groups(dataset, np.arange(len(dataset)))
+    assert len(groups) == 6 and all(len(group) == 6 for group in groups)
+    records = [dataset[sample] for sample in groups[0]]
+    assert [record.reading_order for record in records] == sorted(r.reading_order for r in records)
+    widths = [resized_line(record, 24).shape[1] for record in records]
+    # A window narrower than the widest line: it is read in chunks, the others are packed.
+    settings = WindowedSettings(width=max(widths) - 20, gap=12, line_height=24, overlap=60, batch_size=3)
+    reader = WindowedReader(_Reader(records), settings)
+    predictions = reader.read_page(records)
+    assert [p.text for p in predictions] == [record.text for record in records]
+    assert reader.stats.long_lines >= 1 and reader.stats.packed_windows >= 1
+    assert reader.stats.mismatched_windows == 0 and all(p.confidence == 0.9 for p in predictions)
+    assert set(reader.pieces) == {record.line_id for record in records}
+    # The windows of several pages share batches; the pages come out in order.
+    pages = [[dataset[sample] for sample in group] for group in groups]
+    prepared = [prepare_page(page, settings) for page in pages]
+    count = sum(len(page.windows) for page in prepared)
+    recognizer = _Reader([record for page in pages for record in page])
+    reader = WindowedReader(recognizer, dataclasses.replace(settings, batch_size=count // 2 + 1))
+    read = list(reader.read_pages(prepared))
+    assert recognizer.calls == 2 and all(a is b for (a, _), b in zip(read, prepared, strict=True))
+    assert [[p.text for p in predictions] for _, predictions in read] == [[r.text for r in p] for p in pages]
+    # A window whose prediction misses a line break: its lines are read again alone, or kept in order.
+    wide = dataclasses.replace(settings, width=sum(widths) + 12 * 6)
+    reader = WindowedReader(_Reader(records, merge_above=1), wide)
+    assert [p.text for p in reader.read_page(records)] == [record.text for record in records]
+    assert reader.stats.mismatched_windows == 1 and reader.stats.reread_lines == 6
+    assert all(len(shown) == 2 for shown in reader.pieces.values())  # the window and the re-read
+    reader = WindowedReader(_Reader(records, merge_above=1), dataclasses.replace(wide, on_mismatch="keep"))
+    kept = [p.text for p in reader.read_page(records)]
+    assert kept[0] == records[0].text + " " + records[1].text and kept[-1] == ""
+
+
+def test_evaluate_model_windowed_preset(data_root: Path, tmp_path: Path) -> None:
+    _fit(_config(data_root, "training.steps=2", "data.windows.validation_windows=0"), tmp_path / "run")
+    code = main(
+        [
+            "evaluate", "model", str(tmp_path / "run/checkpoints/latest.pt"), str(data_root / "pages"),
+            "--split", "val", "--preset", "windowed", "--device", "cpu", "--window-batch-size", "2",
+            "--output", str(tmp_path / "eval"),
+        ]
+    )  # fmt: skip
+    assert code == 0
+    metrics = json.loads((tmp_path / "eval/metrics.json").read_text())
+    windows = metrics["inference"]["windows"]
+    assert metrics["inference"]["preset"] == "windowed" and windows["width"] == 480 and windows["gap"] == 12
+    assert windows["windows"] >= windows["packed_windows"] > 0 and metrics["timing"]["pages"] == 2
+    assert len((tmp_path / "eval/lines.jsonl").read_text().splitlines()) == 12
+    # A model trained without windows cannot split its prediction into lines.
+    lines = ("data.windows.fraction=0", "data.windows.validation_windows=0", "training.steps=1")
+    _fit(_config(data_root, *lines), tmp_path / "lines")
+    code = main(
+        [
+            "evaluate", "model", str(tmp_path / "lines/checkpoints/latest.pt"), str(data_root / "pages"),
+            "--preset", "windowed", "--device", "cpu", "--output", str(tmp_path / "eval-lines"),
+        ]
+    )  # fmt: skip
+    assert code == 2
+    for options in (
+        ["--window-overlap", "100"],
+        ["--max-pixels", "100000", "--preset", "windowed"],
+        ["--max-lines", "8", "--preset", "windowed"],
+    ):
+        code = main(
+            [
+                "evaluate", "model", str(tmp_path / "run/checkpoints/latest.pt"), str(data_root / "pages"),
+                "--device", "cpu", "--output", str(tmp_path / "eval-options"), *options,
+            ]
+        )  # fmt: skip
+        assert code == 2

@@ -141,6 +141,7 @@ same within 0.1 percentage points of CER ([comparison](experiments/2026_12_25_li
 | `native` | whole lines with batch padding masked, as in validation | checkpoints, bundles |
 | `pero-0.8.0` | the engine's layout and limits (table above; `--pero-batch-size` sets the width cap) | `ocr_engine.json` |
 | `pero-unbounded` | the engine's layout without limits; encoder–decoders use `decoder.max_length`, or 512 for engines exported elsewhere | – |
+| `windowed` | the lines of each page packed into windows, for window-trained models ([windowed inference](windows.md#windowed-inference)) | – |
 
 - `ocr_engine.json` runs only with the PERO presets and torch < 2.16. Legacy CTC and exported Transformer engines
   work too, except those with a writing-style input (`embed_num`, `embed_id`).
