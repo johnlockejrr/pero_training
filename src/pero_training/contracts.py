@@ -55,6 +55,16 @@ class AlignmentStatus(enum.StrEnum):
     FAILED = "failed"  # alignment was attempted and rejected; no spans
 
 
+def to_device(tensor: torch.Tensor, device: torch.device | str) -> torch.Tensor:
+    """``tensor`` on ``device``. A CPU tensor goes to a CUDA device through pinned memory without blocking:
+    a copy from ordinary (pageable) memory waits until the GPU has finished all queued work, so the small
+    tensors of a training step (lengths, widths, targets) would each stall the host."""
+    device = torch.device(device)
+    if device.type == "cuda" and tensor.device.type == "cpu" and not torch.compiler.is_compiling():
+        return tensor.pin_memory().to(device, non_blocking=True)
+    return tensor.to(device)
+
+
 @dataclass(frozen=True, slots=True)
 class AlignedSpan:
     """A text range ``[text_start, text_end)`` of the raw transcription and its horizontal extent.
@@ -491,18 +501,25 @@ class VisualSequence:
       padding a suffix. Context tokens include margins and gaps: attention may use them and CTC lengths
       count them. Where text is within the sequence follows from the sample's slices through
       :meth:`token_range`.
+    * ``host_lengths``: optionally the same lengths on the CPU (set by backbones, which compute them there),
+      so that consumers that need them on the host (the CTC loss) do not synchronize with the device.
     """
 
     features: torch.Tensor
     lengths: torch.Tensor
     stride: float
     offset: float = 0.0
+    host_lengths: torch.Tensor | None = field(default=None, compare=False, repr=False)
 
     def __post_init__(self) -> None:
         _require(self.features.ndim == 3, "features must be [B, T, D]")
         _require(self.lengths.shape[0:1] == self.features.shape[0:1], "lengths must have B items")
         check_lengths(self.lengths, self.features.shape[1], "visual lengths")
         _require(self.stride > 0, "stride must be positive")
+
+    def cpu_lengths(self) -> torch.Tensor:
+        """``lengths`` on the CPU: ``host_lengths`` if known (no device sync), else a copy."""
+        return self.host_lengths if self.host_lengths is not None else self.lengths.cpu()
 
     def padding_mask(self) -> torch.Tensor:
         """Bool tensor ``[B, T]``, True on padding tokens (the convention of PyTorch attention masks)."""

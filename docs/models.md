@@ -98,8 +98,12 @@ sentence boundary and the text follow in the same sequence. The sequence encoder
   image at every layer through self-attention instead of cross-attention. Sequences are longer (prefix plus text),
   so attention costs grow with both.
 - **Training:** the encoder–decoder's objective (teacher forcing, loss only on text positions).
-- **Inference:** greedy with a key/value cache. The prefix runs once, then each step adds one token (the result
-  equals rerunning the whole sequence; tested).
+- **Inference:** greedy with a key/value cache. The prefix runs once, then each step adds one token; on CUDA the
+  step is replayed as a CUDA graph like the encoder–decoder's (`DecoderOnlyRecognizer(graphs=False)` turns graphs
+  off, `cache=False` reruns the whole sequence each step). The result equals rerunning the whole sequence (tested);
+  a batch of 64 lines of up to 86 tokens decodes 4.8 times faster than without graphs (BF16, the default limit of
+  512), but a batch whose lines all end at once pays about 20 ms for capturing the graph
+  ([benchmark](experiments/2026_12_31_training_throughput_on_bmod.md#decoder-only-decoding)).
 - **Export:** the native [bundle](export.md#inference-bundle) only; there is no PERO OCR engine for it.
 - **Reference model:** `configs/models/decoder_only_small.yaml`, the backbone of the encoder–decoder preset and 8
   layers of width 256, 9.0M parameters.

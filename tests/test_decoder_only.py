@@ -97,6 +97,41 @@ def test_a_line_is_recognized_independently_of_its_batch(prefix: str, width: int
     assert torch.allclose(alone[0], together[0], atol=1e-5)
 
 
+@pytest.mark.parametrize(
+    "device",
+    ["cpu", pytest.param("cuda", marks=pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA"))],
+)
+def test_cached_decoding_with_graphs_matches_full_decoding(device: str) -> None:
+    from pero_training.contracts import VisualSequence
+    from pero_training.models.cached_decoding import CachedDecoderOnly
+    from pero_training.models.encoder_decoder import greedy_generate
+
+    torch.manual_seed(12)  # lines that end at various steps, or at the limit
+    config = load_config(None, [*SEQ, "preprocessing.line_height=24"])
+    model = build_model(config.model, tokenizer_for(["abcdefghi"]))
+    assert isinstance(model, DecoderOnlyModel)
+    model = model.to(device).eval()
+    with torch.no_grad():
+        model.output.bias[model.boundary] -= 0.5
+        memory = VisualSequence(torch.randn(5, 9, 48).to(device), torch.tensor([9, 4, 0, 7, 1]), 8)
+        expected = greedy_generate(model.decode, memory, model.boundary, model.pad, 20)
+        assert [len(line.ids) for line in expected] == [20, 2, 0, 7, 12]
+        for graphs in (False, True):
+            cached = CachedDecoderOnly(model, memory, 20, graphs, check_every=3)
+            assert (cached.graph is not None) == (graphs and device == "cuda")
+            lines = cached.run()
+            assert [line.ids for line in lines] == [line.ids for line in expected]
+            assert [line.terminated for line in lines] == [line.terminated for line in expected]
+            assert [line.confidence for line in lines] == pytest.approx(
+                [line.confidence for line in expected], rel=1e-4
+            )
+        short = greedy_generate(model.decode, memory, model.boundary, model.pad, 1)
+        lines = CachedDecoderOnly(model, memory, 1).run()  # warm-up steps stay within one step's buffers
+        assert [line.ids for line in lines] == [line.ids for line in short]
+    with pytest.raises(ValueError, match="eval mode"):
+        CachedDecoderOnly(model.train(), memory, 20)
+
+
 def test_tiny_decoder_only_overfits_and_the_cache_gives_the_same_results(
     rendered: LineDataset, tmp_path: Path
 ) -> None:

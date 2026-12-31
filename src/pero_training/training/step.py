@@ -27,7 +27,7 @@ import torch
 from torch import nn
 
 from pero_training.config import ModelConfig
-from pero_training.contracts import LineBatch, TargetBatch
+from pero_training.contracts import LineBatch, TargetBatch, to_device
 from pero_training.models.ctc import ctc_loss
 from pero_training.models.encoder_decoder import sequence_loss, teacher_forcing
 from pero_training.text.tokenizer import CharTokenizer
@@ -36,15 +36,35 @@ from pero_training.text.tokenizer import CharTokenizer
 @dataclass(frozen=True, slots=True)
 class ObjectiveOutput:
     """``total``: sum of the per-line loss terms of a microbatch (with a gradient path, also when zero);
-    ``feasible`` / ``excluded``: lines in / out of the loss; ``tokens``: target tokens of feasible lines.
+    ``counts``: float64 ``[feasible, excluded, tokens]`` on the loss's device: lines in / out of the loss and
+    the target tokens of feasible lines. They stay on the device, so that computing them does not wait for the
+    forward pass (``optimizer_step`` reads them once per step); the properties read them (a device sync).
     ``extra``: detached sums over lines for reporting (e.g. the parts of a combined loss); an objective
     returns the same keys for every microbatch on every rank."""
 
     total: torch.Tensor
-    feasible: int
-    excluded: int
-    tokens: int
+    counts: torch.Tensor
     extra: dict[str, torch.Tensor] = field(default_factory=dict)
+
+    @property
+    def feasible(self) -> int:
+        return int(self.counts[0])
+
+    @property
+    def excluded(self) -> int:
+        return int(self.counts[1])
+
+    @property
+    def tokens(self) -> int:
+        return int(self.counts[2])
+
+
+def _counts(feasible: torch.Tensor, lengths: torch.Tensor) -> torch.Tensor:
+    """``[feasible, excluded, tokens]`` (float64, on the device of the bool mask ``feasible``) from the
+    feasible lines and the target ``lengths``, without a device sync."""
+    lengths = to_device(lengths, feasible.device)
+    used = feasible.sum()
+    return torch.stack([used, feasible.numel() - used, (lengths * feasible).sum()]).double()
 
 
 class Objective(Protocol):
@@ -59,20 +79,15 @@ class CtcObjective:
 
     def __call__(self, model: nn.Module, batch: LineBatch) -> ObjectiveOutput:
         targets = self.tokenizer.targets(batch.texts)
-        output = model(batch.images, batch.context_widths().to(batch.images.device))
+        output = model(batch.images, batch.context_widths())  # on the CPU: the backbone needs them there
         loss = ctc_loss(output, targets)
         total = loss.total
-        if int(output.lengths.max()) == 0:
+        if int(output.cpu_lengths().max()) == 0:
             # No sample has a valid frame, so the recurrent layers did not run. Keep every parameter in
             # the graph (with zero gradient) so that DDP's gradient reduction sees all of them.
             total = total + 0.0 * sum(p.sum() for p in model.parameters() if p.requires_grad)
-        feasible = loss.feasible.cpu()
-        return ObjectiveOutput(
-            total,
-            feasible=int(feasible.sum()),
-            excluded=int((~feasible).sum()),
-            tokens=int(targets.lengths[feasible].sum()),
-        )
+        # ctc_loss decides feasibility on the CPU; the counts belong on the loss's device.
+        return ObjectiveOutput(total, _counts(to_device(loss.feasible, total.device), targets.lengths))
 
 
 class SequenceObjective:
@@ -98,9 +113,9 @@ class SequenceObjective:
         targets = self.tokenizer.targets(batch.texts)
         inputs, outputs = teacher_forcing(targets, layout.bos, layout.pad)
         device = batch.images.device
-        output = model(batch.images, batch.context_widths().to(device), inputs.to(device))
+        output = model(batch.images, batch.context_widths(), to_device(inputs, device))
         loss = sequence_loss(output.logits, outputs, output.memory_lengths, layout.pad, self.label_smoothing)
-        feasible = loss.feasible.cpu()
+        feasible = loss.feasible
         total, extra = loss.total, {}
         if self.ctc_weight:
             assert output.ctc is not None
@@ -111,15 +126,9 @@ class SequenceObjective:
             extra = {
                 "loss_decoder": loss.total.detach(),
                 "loss_ctc": ctc.total.detach(),
-                "ctc_infeasible": (feasible & ~ctc.feasible.cpu()).sum(),
+                "ctc_infeasible": (feasible & ~to_device(ctc.feasible, feasible.device)).sum(),
             }
-        return ObjectiveOutput(
-            total,
-            feasible=int(feasible.sum()),
-            excluded=int((~feasible).sum()),
-            tokens=int(targets.lengths[feasible].sum()),
-            extra=extra,
-        )
+        return ObjectiveOutput(total, _counts(feasible, targets.lengths), extra)
 
 
 def build_objective(config: ModelConfig, tokenizer: CharTokenizer) -> Objective:
@@ -169,8 +178,9 @@ def optimizer_step(
             for buffer, saved in zip(buffers, snapshot, strict=True):
                 buffer.copy_(saved)
 
-    loss_sum = torch.zeros((), dtype=torch.float64, device=fabric.device)  # stays on the device
-    local = torch.zeros(3, dtype=torch.float64)  # feasible, excluded, tokens
+    # Sums stay on the device until the one sync after the backward passes.
+    loss_sum = torch.zeros((), dtype=torch.float64, device=fabric.device)
+    local = torch.zeros(3, dtype=torch.float64, device=fabric.device)  # feasible, excluded, tokens
     extra_sums: dict[str, torch.Tensor] = {}
     for number, batch in enumerate(microbatches):
         last = number == len(microbatches) - 1
@@ -180,12 +190,12 @@ def optimizer_step(
             output = objective(model, batch)
             fabric.backward(output.total)
         loss_sum += output.total.detach().double()
-        local += torch.tensor([output.feasible, output.excluded, output.tokens], dtype=torch.float64)
+        local += to_device(output.counts, fabric.device)
         for name, value in output.extra.items():
-            value = value.to(fabric.device).double()
+            value = to_device(value, fabric.device).double()
             extra_sums[name] = extra_sums[name] + value if name in extra_sums else value
     names = sorted(extra_sums)
-    reduced = torch.cat([loss_sum[None], local.to(fabric.device), *(extra_sums[n][None] for n in names)])
+    reduced = torch.cat([loss_sum[None], local, *(extra_sums[n][None] for n in names)])
     summed = fabric.all_reduce(reduced, reduce_op="sum").cpu()
     step_loss_sum = float(summed[0])
     feasible, excluded, tokens = (int(v) for v in summed[1:4].tolist())

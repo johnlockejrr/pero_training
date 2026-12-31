@@ -207,4 +207,12 @@ model that is saved. Tested with two CPU processes; multi-GPU and multi-node run
   128 ([measurements](experiments/2026_12_25_training_throughput.md)).
 - The CLI sets `PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True`; without it, varying widths more than double the
   reserved GPU memory.
-- `torch.compile` and activation checkpointing are not offered; the report explains why.
+- On CUDA the trainer keeps the backbone in the channels-last memory format (cuDNN's convolutions would otherwise
+  convert every tensor), uses the fused AdamW, and copies the small per-batch tensors without waiting for the GPU:
+  together 15–21% more lines per second, with the same losses ([measurements](experiments/2026_12_31_training_throughput_on_bmod.md)).
+- Training is still limited by the host: the GPU idles for about half of a step at 64 lines per batch. Code in the
+  training step should keep lengths and widths on the CPU and copy them with `contracts.to_device`; reading a GPU
+  value (`int(t)`, `.item()`, `.cpu()`) makes the host wait for all queued work.
+- `torch.compile` and activation checkpointing are not offered: see the
+  [first report](experiments/2026_12_25_training_throughput.md); compiling the backbone also gave NaN losses
+  in the [second](experiments/2026_12_31_training_throughput_on_bmod.md#tried-and-not-adopted).
