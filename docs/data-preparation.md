@@ -22,6 +22,13 @@ The output is an [LMDB dataset](datasets.md), or with `--format directory` a
 
 - Any PAGE schema version is read. The page ID is the XML file stem and must be unique across all inputs; line
   IDs are `<page ID>/<TextLine id>`.
+- **ALTO** files (any version, recognized by their root element) are read as well, with `fileName` as the
+  image name:
+  - **Baseline:** `BASELINE` is a point list, or a single y value across the line box.
+  - **Polygon:** `Shape/Polygon`, else the line box.
+  - **Text:** the `String` and `HYP` contents, separated by spaces where an `SP` stands or between `String`s.
+  - **Heights** are estimated (ALTO has none); word boxes are not read.
+  - **Units:** only pixel coordinates (`MeasurementUnit` `pixel` or missing).
 - **Image lookup** in `--images` (default: next to the XML): `imageFilename` as given, its base name, then any
   image whose stem equals the `imageFilename` stem or the XML stem.
 - **Order:** lines follow the `ReadingOrder` hierarchy, depth-first. Ordered groups are sorted by `index`,
