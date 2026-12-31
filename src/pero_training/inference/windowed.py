@@ -12,8 +12,8 @@ labels, so no alignment is needed:
   ``"keep"`` assigns the parts in order (missing lines get empty text, surplus parts join the last line).
 * **Long lines.** A line wider than ``width`` is read in chunks of ``width`` columns that overlap by at
   least ``overlap`` columns (the last chunk ends at the line's end). A chunk edge may cut a character; the
-  overlap shows it whole in the neighbouring chunk. Consecutive chunk texts are joined in the middle of
-  their longest common piece of text near the seam (:func:`merge_overlap`), so the text of the overlap
+  overlap shows it whole in the neighbouring chunk. Consecutive chunk texts are joined where they agree, at
+  the overlap length closest to the expected one (:func:`merge_overlap`), so the text of the overlap
   appears once.
 
 Every line gets the confidence of its window (the lowest of its chunks). :class:`WindowedReader` records
@@ -132,16 +132,30 @@ def plan_windows(widths: Sequence[int], settings: WindowedSettings) -> list[Wind
 
 
 def merge_overlap(left: str, right: str, expected: int) -> str:
-    """Join the texts of two consecutive chunks that share about ``expected`` characters: in the middle
-    of their longest common block within ``2 * expected + 4`` characters of the seam. Without a common
-    block of at least 3 characters, ``expected`` characters of ``right`` are dropped instead."""
-    reach = 2 * expected + 4
-    tail, head = left[-reach:], right[:reach]
-    match = SequenceMatcher(None, tail, head, autojunk=False).find_longest_match(0, len(tail), 0, len(head))
-    if match.size >= min(3, max(expected, 1)):
-        middle = match.size // 2
-        return left[: len(left) - len(tail) + match.a + middle] + right[match.b + middle :]
-    return left + right[expected:]
+    """Join the texts of two consecutive chunks whose images overlap by about ``expected`` characters.
+
+    Every overlap length ``k`` from ``expected / 2`` to ``2 * expected + 4`` is scored by how well the end of
+    ``left`` agrees with the start of ``right`` (``difflib`` ratio), less a penalty for the distance from
+    ``expected``. In repetitive text (dot leaders, columns of numbers) many lengths agree equally well, and
+    the penalty picks the one closest to ``expected`` instead of the longest repetition. The texts are joined
+    at a matching character near the middle of the chosen overlap. Without an overlap of agreement at
+    least 0.5, ``expected`` characters of ``right`` are dropped; with ``expected`` 0 the texts are
+    concatenated."""
+    if expected <= 0:
+        return left + right
+    best: tuple[float, int, SequenceMatcher[str]] | None = None
+    for length in range(max(1, expected // 2), min(len(left), len(right), 2 * expected + 4) + 1):
+        matcher = SequenceMatcher(None, left[-length:], right[:length], autojunk=False)
+        score = matcher.ratio() - 0.25 * abs(length - expected) / expected
+        if matcher.ratio() >= 0.5 and (best is None or score > best[0]):
+            best = (score, length, matcher)
+    if best is None:
+        return left + right[expected:]
+    _, length, matcher = best
+    blocks = [block for block in matcher.get_matching_blocks() if block.size]
+    block = min(blocks, key=lambda b: abs(b.a + b.size / 2 - length / 2))
+    middle = block.size // 2
+    return left[: len(left) - length + block.a + middle] + right[block.b + middle :]
 
 
 def resized_line(record: LineRecord, line_height: int) -> np.ndarray:
@@ -331,6 +345,14 @@ class WindowedReader:
                 )
                 for line in reread
             ]
+            for number, line in enumerate(reread):
+                shown = {
+                    "window": self.stats.windows + number,
+                    "x": 0,
+                    "start": 0,
+                    "end": page.images[line].shape[1],
+                }
+                self.pieces[page.line_ids[line]].append(shown)
             self.stats.windows += len(alone)
             for line, prediction in zip(reread, self._recognize(alone), strict=True):
                 texts[line] = prediction.text.replace(settings.separator, " ")

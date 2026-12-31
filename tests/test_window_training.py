@@ -301,10 +301,28 @@ def test_window_plans_pack_lines_and_chunk_long_ones() -> None:
         WindowedSettings(width=100, overlap=100)
 
 
-def test_overlapping_chunk_texts_are_joined_once() -> None:
-    assert merge_overlap("the quick brown fox", "brown fox jumps", 9) == "the quick brown fox jumps"
+@pytest.mark.parametrize(
+    "line",
+    [
+        "Kapitola prvni " + "." * 60 + " 17",  # dot leader
+        "0,00 " * 8 + "0,00",  # a row of a table
+        "the quick brown fox jumps over the lazy dog",
+    ],
+)
+@pytest.mark.parametrize("overlap", [4, 8, 13])
+def test_overlapping_chunk_texts_are_joined_once(line: str, overlap: int) -> None:
+    cut = len(line) // 2
+    left, right = line[: cut + overlap // 2], line[cut - (overlap - overlap // 2) :]
+    assert merge_overlap(left, right, overlap) == line
+    # An estimate of the overlap off by one still joins text that does not repeat.
+    if "fox" in line:
+        assert merge_overlap(left, right, overlap + 1) == line
+
+
+def test_overlap_merge_edge_cases() -> None:
     assert merge_overlap("the quick brxwn fox", "brown fox jumps", 9) == "the quick brxwn fox jumps"
-    assert merge_overlap("abc", "xyz123", 3) == "abc123"  # no common block: drop the expected overlap
+    assert merge_overlap("abc", "xyz123", 3) == "abc123"  # no agreement: drop the expected overlap
+    assert merge_overlap("the cat", " tall man", 0) == "the cat tall man"  # no overlap: concatenate
 
 
 class _Reader:
@@ -359,6 +377,7 @@ def test_windowed_reader_reconstructs_lines(data_root: Path) -> None:
     reader = WindowedReader(_Reader(records, merge_above=1), wide)
     assert [p.text for p in reader.read_page(records)] == [record.text for record in records]
     assert reader.stats.mismatched_windows == 1 and reader.stats.reread_lines == 6
+    assert all(len(shown) == 2 for shown in reader.pieces.values())  # the window and the re-read
     reader = WindowedReader(_Reader(records, merge_above=1), dataclasses.replace(wide, on_mismatch="keep"))
     kept = [p.text for p in reader.read_page(records)]
     assert kept[0] == records[0].text + " " + records[1].text and kept[-1] == ""
@@ -389,3 +408,11 @@ def test_evaluate_model_windowed_preset(data_root: Path, tmp_path: Path) -> None
         ]
     )  # fmt: skip
     assert code == 2
+    for options in (["--window-overlap", "100"], ["--max-pixels", "100000", "--preset", "windowed"]):
+        code = main(
+            [
+                "evaluate", "model", str(tmp_path / "run/checkpoints/latest.pt"), str(data_root / "pages"),
+                "--device", "cpu", "--output", str(tmp_path / "eval-options"), *options,
+            ]
+        )  # fmt: skip
+        assert code == 2

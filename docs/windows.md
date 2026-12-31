@@ -145,8 +145,10 @@ predictions = reader.read_page(records)  # the LineRecords of one page in readin
   in order: missing lines are empty, and surplus parts join the last line.
 - **Long lines.** A line wider than `width` is read in chunks of `width` columns that overlap by at least
   `--window-overlap` columns (default 384, 8 line heights); the last chunk ends at the line's end. A chunk edge may
-  cut through a character, which the neighbouring chunk then shows whole. Neighbouring chunk texts are joined in the
-  middle of their longest common block of text near the seam, so the overlap is not repeated.
+  cut through a character, which the neighbouring chunk then shows whole. Neighbouring chunk texts are joined where they
+  agree. The overlap length is chosen by how well the end of one text matches the start of the next, and among
+  equally good lengths the one closest to the expected overlap wins. So repetitive text (dot leaders, columns of
+  numbers) is neither duplicated nor cut. With `--window-overlap 0` the texts are concatenated.
 - **Defaults.** `width` and `gap` come from the model's `data.windows`, and the line height from its preprocessing.
   Lines are grouped into pages by the index (`page`, `reading_order`); lines without a page are read alone.
 - **Confidence.** Each line gets its window's confidence, or the lowest confidence of its chunks.

@@ -475,6 +475,22 @@ def _evaluate_model(args: argparse.Namespace) -> int:
                 f"preset {preset} runs in fp32 like the engine; --precision {args.precision} is for the "
                 "native and windowed presets"
             )
+        window_options = [
+            f"--{name.replace('_', '-')}"
+            for name in (
+                "window_width",
+                "window_gap",
+                "window_overlap",
+                "window_max_lines",
+                "window_batch_size",
+                "on_mismatch",
+            )
+            if getattr(args, name) is not None
+        ]
+        if window_options and preset != "windowed":
+            raise ValueError(f"{', '.join(window_options)} apply only to the windowed preset")
+        if args.max_pixels is not None and preset == "windowed":
+            raise ValueError("--max-pixels does not apply to the windowed preset (use --window-batch-size)")
         if args.pero_batch_size is not None and preset != "pero-0.8.0":
             raise ValueError("--pero-batch-size applies only to the pero-0.8.0 preset")
         # Transformer engines: the engine's 210 tokens per line, or (pero-unbounded) the model's limit.
@@ -547,7 +563,9 @@ def _evaluate_model(args: argparse.Namespace) -> int:
         return 2
     variants = ("diplomatic", "relaxed") if config.evaluation.relaxed else ("diplomatic",)
     settings = EvaluationSettings(NormalizationPolicy(config.text.normalization), variants)
-    limits = BatchLimits(line_height=config.preprocessing.line_height, max_pixels=args.max_pixels)
+    limits = BatchLimits(
+        line_height=config.preprocessing.line_height, max_pixels=args.max_pixels or 2_000_000
+    )
     precision = args.precision if preset in ("native", "windowed") else "fp32"
     windowed: dict[str, object] | None = None
     if preset == "windowed":
@@ -563,10 +581,10 @@ def _evaluate_model(args: argparse.Namespace) -> int:
                 width=args.window_width or config.data.windows.width,
                 gap=config.data.windows.gap if args.window_gap is None else args.window_gap,
                 line_height=config.preprocessing.line_height,
-                overlap=args.window_overlap,
+                overlap=384 if args.window_overlap is None else args.window_overlap,
                 max_lines=args.window_max_lines,
-                on_mismatch=args.on_mismatch,
-                batch_size=args.window_batch_size,
+                on_mismatch=args.on_mismatch or "reread",
+                batch_size=args.window_batch_size or 64,
             )
         except ValueError as error:
             sys.stderr.write(f"error: {error}\n")
@@ -1078,16 +1096,15 @@ def _add_evaluate_commands(commands: argparse._SubParsersAction[argparse.Argumen
         "--window-gap", type=int, help="windowed: columns between lines (default: the model's)"
     )
     model.add_argument(
-        "--window-overlap", type=int, default=384, help="windowed: least overlap of the chunks of long lines"
+        "--window-overlap", type=int, help="windowed: least overlap of the chunks of long lines (default 384)"
     )
     model.add_argument("--window-max-lines", type=int, help="windowed: most lines per window")
-    model.add_argument("--window-batch-size", type=int, default=64, help="windowed: windows per batch")
+    model.add_argument("--window-batch-size", type=int, help="windowed: windows per batch (default 64)")
     model.add_argument(
         "--on-mismatch",
         choices=["reread", "keep"],
-        default="reread",
         help="windowed: a window whose prediction has another number of lines: read its lines again alone "
-        "(reread), or assign the parts in order (keep)",
+        "(reread, default), or assign the parts in order (keep)",
     )
     model.add_argument(
         "--pero-batch-size",
@@ -1095,7 +1112,11 @@ def _add_evaluate_commands(commands: argparse._SubParsersAction[argparse.Argumen
         help="pero-0.8.0: the engine batch size that sets its width cap, 480 px per line (default: the "
         "engine's, 8 for CTC and 16 for the Transformer engine)",
     )
-    model.add_argument("--max-pixels", type=int, default=2_000_000, help="input pixels per batch")
+    model.add_argument(
+        "--max-pixels",
+        type=int,
+        help="input pixels per batch (default 2,000,000; not for the windowed preset)",
+    )
     model.add_argument("--workers", type=int, default=2, help="data loader workers")
     model.add_argument("-c", "--config", help="YAML config (evaluation section)")
     model.add_argument(
