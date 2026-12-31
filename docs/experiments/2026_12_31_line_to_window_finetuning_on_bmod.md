@@ -33,7 +33,7 @@ learned. Its checkpoints hold merged weights and evaluate like any other.
 **Evaluation** uses the last checkpoints and two commands, with the same draws as the window report:
 `evaluate model` on all 52,091 validation lines, and `evaluate windows` on 2,000 validation windows (the same
 windows for every model). Intervals are 95% bootstraps over photos, paired between models: for lines against the
-base model ([compare.py](2026_12_31_line_to_window_finetuning_on_bmod/compare.py)), and for windows against the
+base model ([compare.py](2026_12_31_windowed_inference_on_bmod/compare.py) of the windowed inference report), and for windows against the
 model trained with windows from scratch
 ([window_compare.py](2026_12_31_line_to_window_finetuning_on_bmod/window_compare.py)). The base model and the
 model trained from scratch were evaluated the same way.
