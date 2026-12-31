@@ -126,14 +126,9 @@ training:
   and the decoder's embedding get one row per new symbol (seeded initialization); every existing row is copied,
   with special tokens (CTC blank, boundary, padding) moved behind the new symbols, so the model's outputs for the
   old symbols do not change (tested). Only appending is supported. `run.json` lists the added symbols and the
-<<<<<<< HEAD
-  resized parameters. Without the option, the checkpoint's vocabulary is used as it is.
-- **BatchNorm** layers whose parameters are all frozen stay in evaluation mode, so their statistics are kept.
-=======
   resized parameters. Without the option, the checkpoint's vocabulary is used as it is. It is an error without
   `--init`, with nothing that could be added (no `training.vocabulary` and no windows), and when `freeze` covers a
   resized parameter, whose new rows would keep their random initialization.
->>>>>>> 46-finetuning
 - All of it is stored with the run, so `--resume` continues the same fine-tuning (the extended model is in the
   checkpoint).
 
@@ -170,6 +165,34 @@ models; a [decoder-only](models.md#decoder-only) model's stack is `layers.*` (`t
 
   A run that also trained other parameters (`trainable`, or `extend_vocabulary` rows) has no adapter-only file;
   use its checkpoint.
+
+### Recipe: a line model into a window model
+
+Teach an existing line model to read [windows](windows.md) with `--init`, `extend_vocabulary` and a few thousand
+steps with windows in half of the batches:
+
+```yaml
+data:
+  windows: {fraction: 0.5, width: 3072, validation_windows: 500}
+training:
+  steps: 4000
+  optimizer: {lr: 0.0001}
+  schedule: {type: cosine, warmup_steps: 200, min_lr_ratio: 0.05}
+  finetune: {extend_vocabulary: true}
+```
+
+```bash
+pero-training train -c windows_finetune.yaml --init runs/lines/checkpoints/best.pt --output runs/windows
+```
+
+- **Full fine-tuning** (above) matched training with windows from scratch at a fifth of the steps on B-MOD (1.12%
+  against 0.96% window CER) and kept the line CER.
+- **LoRA** instead (`lora: {rank: 8, alpha: 16}`, `lr: 0.001`) trains a tenth of the parameters with half of the
+  memory, at 1.48% window CER.
+- **Don't freeze** the backbone or encoder: the encoder has to learn the line boundaries (2.76% window CER when
+  frozen).
+
+The evidence is in the [report](experiments/2026_12_31_line_to_window_finetuning_on_bmod.md).
 
 ## Distributed training
 

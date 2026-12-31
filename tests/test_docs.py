@@ -99,3 +99,17 @@ def test_source_references_to_documents_exist() -> None:
         if path.suffix in {".py", ".yaml", ".yml"}:
             for name in re.findall(r"\bdocs/[\w/.-]+\.md\b", path.read_text(encoding="utf-8")):
                 assert (ROOT / name).exists(), f"{path.relative_to(ROOT)} refers to {name}"
+
+
+def test_no_merge_conflict_markers() -> None:
+    """A resolved merge leaves no conflict markers in documents, code, tests or configs."""
+    files = [
+        *DOCUMENTS,
+        *ROOT.glob("src/**/*.py"),
+        *ROOT.glob("tests/**/*.py"),
+        *ROOT.glob("configs/**/*.yaml"),
+    ]
+    marker = re.compile(r"^(<{7}|>{7})( |$)|^={7}$", re.M)
+    assert [
+        str(path.relative_to(ROOT)) for path in files if marker.search(path.read_text(encoding="utf-8"))
+    ] == []
