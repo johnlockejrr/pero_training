@@ -182,15 +182,15 @@ training:
 ```
 
 ```bash
-pero-training train -c windows_finetune.yaml --init runs/lines/checkpoints/best.pt --output runs/windows
+pero-training train -c windows_finetune.yaml --init runs/lines/checkpoints/latest.pt --output runs/windows
 ```
 
-- **Full fine-tuning** (above) matched training with windows from scratch at a fifth of the steps on B-MOD (1.12%
-  against 0.96% window CER) and kept the line CER.
-- **LoRA** instead (`lora: {rank: 8, alpha: 16}`, `lr: 0.001`) trains a tenth of the parameters with half of the
-  memory, at 1.48% window CER.
-- **Don't freeze** the backbone or encoder: the encoder has to learn the line boundaries (2.76% window CER when
-  frozen).
+- **Full fine-tuning** (above) came close to training with windows from scratch on B-MOD: 1.12% against 0.96% window
+  CER, in 4,000 steps on top of the existing line model. It kept the line CER.
+- **LoRA** instead (`lora: {rank: 8, alpha: 16}`, `lr: 0.001`) trains a tenth of the parameters, at 1.48% window
+  CER. It saves no memory by itself: the halved memory of both cheaper variants comes from the frozen backbone.
+- **Don't freeze the backbone and the encoder together**: that reached only 2.76% window CER. Freezing only the
+  backbone was not tested.
 
 The evidence is in the [report](experiments/2026_12_31_line_to_window_finetuning_on_bmod.md).
 

@@ -4,7 +4,7 @@ One dated report per experiment. Guides link here for evidence; they do not repe
 
 | Report | Outcome |
 |---|---|
-| [2026-12-31 Fine-tuning a line model into a window model](2026_12_31_line_to_window_finetuning_on_bmod.md) | Full fine-tuning for 4,000 steps reads windows at 1.12% CER (0.96% from scratch in 20,000 steps) without losing line accuracy; LoRA 1.48% with a tenth of the trainable parameters and half the memory; freezing backbone and encoder fails (2.76%). |
+| [2026-12-31 Fine-tuning a line model into a window model](2026_12_31_line_to_window_finetuning_on_bmod.md) | Full fine-tuning for 4,000 extra steps reads windows at 1.12% CER (0.96% from scratch in 20,000 steps) and keeps line accuracy; LoRA 1.48% with a tenth of the trainable parameters; freezing backbone and encoder together 2.76%. The memory saving comes from the frozen backbone. |
 | [2026-12-30 Decoder-only on B-MOD](2026_12_30_decoder_only_on_bmod.md) | Validation CER 2.75% against 2.22% for the encoder–decoder of the same size after 20,000 steps, with the gap still closing; the auxiliary CTC loss (1.19%) matters more than the architecture. |
 | [2026-12-30 Window training on B-MOD](2026_12_30_window_training_on_bmod.md) | Windows read at 0.96% CER with 99.95% correct line counts; single-line CER 1.19% → 1.22% with half of the batches spent on windows. |
 | [2026-12-29 Window labels on real lines](2026_12_29_window_labels_on_real_lines.md) | No label errors visible at cuts, which are made only next to confidently read characters; 11% (Brno) and 23% (B-MOD) of the draws are rejected. |
