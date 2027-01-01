@@ -52,6 +52,23 @@ def test_alto_units_other_than_pixels_are_refused() -> None:
     assert len(parse_page_xml(ALTO.format(unit="").encode()).lines) == 3  # missing: pixels
 
 
+def test_alto_page_size_is_optional_and_one_page_only() -> None:
+    base = ALTO.format(unit="pixel")
+    page = parse_page_xml(base.replace(' WIDTH="400" HEIGHT="200"', "").encode())
+    assert (page.width, page.height, len(page.lines)) == (0, 0, 3)
+    with pytest.raises(PageXmlError, match="WIDTH"):
+        parse_page_xml(base.replace('WIDTH="400"', 'WIDTH="wide"').encode())
+    two = base.replace("</Page></Layout>", '</Page><Page WIDTH="1" HEIGHT="1" ID="q"/></Layout>')
+    with pytest.raises(PageXmlError, match="2 ALTO Page"):
+        parse_page_xml(two.encode())
+
+
+def test_alto_soft_hyphen_becomes_a_hyphen() -> None:
+    text = ALTO.format(unit="pixel").replace('HYP CONTENT="-"', 'HYP CONTENT="\u00ad"')
+    page = parse_page_xml(text.encode())
+    assert page.lines[0].text == "Hello wor-"
+
+
 def test_alto_pages_are_prepared(tmp_path: Path) -> None:
     pages = tmp_path / "pages"
     pages.mkdir()

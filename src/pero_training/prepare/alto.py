@@ -1,16 +1,20 @@
 """Reading of ALTO XML annotations (any ALTO version; namespaces are ignored) into the structures of
 :mod:`pero_training.prepare.page_xml`.
 
-Read: the image file name (``Description/sourceImageInformation/fileName``), the page size, and the text
-lines in document order with their block, baseline, polygon and text. ALTO has no line heights: the cropper
-estimates them from the polygon, as for PAGE lines without ``heights_v2``. Word boxes (``String``
-geometry) are not read: they are often automatic, and would be taken as alignment geometry.
+Read: the image file name (``Description/sourceImageInformation/fileName``), the page size (0 when the
+optional ``WIDTH``/``HEIGHT`` are missing, which skips the size check), and the text lines in document order
+with their block, baseline, polygon and text. ALTO has no line heights: the cropper estimates them from the
+polygon, as for PAGE lines without ``heights_v2``. Word boxes (``String`` geometry) are not read: they are
+often automatic, and would be taken as alignment geometry.
 
 * ``BASELINE`` is a point list (``"x y x y ..."`` or ``"x,y x,y ..."``, ALTO 4.2 and eScriptorium) or a single
   y value (older ALTO), which spans the line box horizontally.
 * The polygon is ``Shape/Polygon``; without it, the line box (``HPOS``, ``VPOS``, ``WIDTH``, ``HEIGHT``).
 * The text joins the ``CONTENT`` of ``String`` and ``HYP`` children; an ``SP`` is a space, and separate
-  ``String`` elements without an ``SP`` between them are joined by a space as well.
+  ``String`` elements without an ``SP`` between them are joined by a space as well. A soft hyphen (U+00AD),
+  which some files store in ``HYP`` and which would be invisible in the text, becomes ``-``.
+* A file with more than one ``Page`` raises :class:`~pero_training.prepare.page_xml.PageXmlError`: only one
+  page image belongs to an annotation here.
 * Only pixel coordinates are supported: ``MeasurementUnit`` ``pixel`` or missing (most files in practice;
   the ALTO default would be ``mm10``). Other units raise
   :class:`~pero_training.prepare.page_xml.PageXmlError`.
@@ -24,6 +28,8 @@ import xml.etree.ElementTree as ET
 import numpy as np
 
 from pero_training.prepare.page_xml import LineAnnotation, PageAnnotation, PageXmlError
+
+SOFT_HYPHEN = "\u00ad"
 
 
 def _local(tag: str) -> str:
@@ -92,7 +98,8 @@ def _text(line: ET.Element) -> str | None:
             found = True
             if parts and parts[-1] != " " and name == "String":
                 parts.append(" ")
-            parts.append(child.get("CONTENT", ""))
+            content = child.get("CONTENT", "")
+            parts.append(content.replace(SOFT_HYPHEN, "-") if name == "HYP" else content)
         elif name == "SP" and parts and parts[-1] != " ":
             parts.append(" ")
     return "".join(parts).strip() if found else None
@@ -107,13 +114,20 @@ def parse_alto_root(root: ET.Element) -> PageAnnotation:
     unit = _find(root, "MeasurementUnit")
     if unit is not None and (unit.text or "").strip().lower() not in ("", "pixel"):
         raise PageXmlError(f"unsupported ALTO MeasurementUnit {unit.text!r} (only pixel)")
-    page = _find(root, "Page")
-    if page is None:
+    pages = [e for e in root.iter() if _local(e.tag) == "Page"]
+    if not pages:
         raise PageXmlError("no ALTO Page element")
-    size = [_numbers(page.get(key)) for key in ("WIDTH", "HEIGHT")]
-    if any(v is None or len(v) != 1 for v in size):
-        raise PageXmlError("invalid ALTO Page WIDTH/HEIGHT")
-    width, height = (int(v[0]) for v in size if v is not None)
+    if len(pages) > 1:
+        raise PageXmlError(f"{len(pages)} ALTO Page elements in one file (only one is supported)")
+    page = pages[0]
+    size = []
+    for key in ("WIDTH", "HEIGHT"):  # optional in ALTO: missing is 0 (unknown), malformed is an error
+        raw = page.get(key)
+        value = None if raw is None else _numbers(raw)
+        if raw is not None and (value is None or len(value) != 1):
+            raise PageXmlError(f"invalid ALTO Page {key} {raw!r}")
+        size.append(0 if value is None else int(value[0]))
+    width, height = size
     file_name = _find(root, "fileName")
     image = (file_name.text or "").strip() if file_name is not None else ""
 
