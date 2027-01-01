@@ -22,12 +22,7 @@ import numpy as np
 import torch
 
 from pero_training.contracts import LineBatch
-from pero_training.data.batching import (
-    DynamicBatchSampler,
-    LineCollator,
-    NumberedRecords,
-    limit_worker_threads,
-)
+from pero_training.data.batching import DynamicBatchSampler, LineCollator, NumberedRecords
 from pero_training.data.windows import PageWindows, Window, WindowCollator
 
 LINES, WINDOWS = "l", "w"
@@ -170,5 +165,4 @@ def mixed_loader(
         prefetch_factor=prefetch_factor if workers else None,
         persistent_workers=workers > 0,
         pin_memory=pin_memory,
-        worker_init_fn=limit_worker_threads if workers else None,
     )

@@ -4,6 +4,7 @@ One dated report per experiment. Guides link here for evidence; they do not repe
 
 | Report | Outcome |
 |---|---|
+| [2027-01-01 Host threads and batch size on a shared machine](2027_01_01_host_threads_on_a_shared_machine.md) | One torch thread in the training process gives 7–29% more lines/s (more under load); 128 lines per batch train ~1.5× and 256 ~1.8× the lines/s of 64; more workers and DDP on a busy machine help little. |
 | [2026-12-31 Line quality and degradation on B-MOD](2026_12_31_line_quality_and_degradation_on_bmod.md) | Blurred lines are hard, not unreadable (blurriest tenth 6.1% CER; 37 of 52,091 lines above 50%): no filtering by sharpness. Blur and low resolution barely matter; contrast loss and noise hurt weak lines far more; image statistics after augmentation predict errors poorly. |
 | [2026-12-31 Training throughput on B-MOD](2026_12_31_training_throughput_on_bmod.md) | Channels-last convolutions, copies that do not wait for the GPU and the fused AdamW train 15–21% more lines per second with the same losses; training stays host-bound. CUDA graphs decode a decoder-only batch of realistic lengths 4.8× faster. |
 | [2026-12-31 Fine-tuning a line model into a window model](2026_12_31_line_to_window_finetuning_on_bmod.md) | Full fine-tuning for 4,000 extra steps reads windows at 1.12% CER (0.96% from scratch in 20,000 steps) and keeps line accuracy; LoRA 1.48% with a tenth of the trainable parameters; freezing backbone and encoder together 2.76%. The memory saving comes from the frozen backbone. |

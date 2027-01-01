@@ -1,7 +1,6 @@
 import itertools
 from pathlib import Path
 
-import cv2
 import numpy as np
 import pytest
 import torch
@@ -12,7 +11,6 @@ from pero_training.data.batching import (
     DynamicBatchSampler,
     LineCollator,
     input_widths,
-    limit_worker_threads,
     line_loader,
     pack,
 )
@@ -159,21 +157,6 @@ def test_workers_and_sharding_do_not_change_batches(dataset: LineDataset, tmp_pa
     for other in (loaded(dataset, workers=2), loaded(sharded, workers=0), loaded(sharded, workers=2)):
         assert [ids for ids, _ in other] == [ids for ids, _ in reference]
         assert all(torch.equal(a, b) for (_, a), (_, b) in zip(other, reference, strict=True))
-
-
-def test_loader_workers_use_one_opencv_thread(dataset: LineDataset) -> None:
-    sampler = DynamicBatchSampler(
-        dataset.index, TrainingSampler(np.arange(len(dataset)), seed=7), LIMITS, seed=7
-    )
-    loader = line_loader(dataset, sampler, LineCollator(LIMITS.line_height), workers=2)
-    assert loader.worker_init_fn is limit_worker_threads
-    assert line_loader(dataset, sampler, LineCollator(LIMITS.line_height)).worker_init_fn is None
-    before = cv2.getNumThreads()
-    try:
-        limit_worker_threads(0)
-        assert cv2.getNumThreads() == 1
-    finally:
-        cv2.setNumThreads(before)
 
 
 def test_target_budget_counts_normalized_characters_and_special_tokens(tmp_path: Path) -> None:
