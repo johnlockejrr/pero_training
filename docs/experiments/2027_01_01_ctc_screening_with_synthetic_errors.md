@@ -1,7 +1,7 @@
 # CTC screening with synthetic errors
 
-**Date:** 2027-01-01 · **Issue:** [#67](https://github.com/michal-hradis/pero_training/issues/67) · **PR:** #67's
-pull request · **Commit:** the screening code of that pull request
+**Date:** 2027-01-01 · **Issue:** [#67](https://github.com/michal-hradis/pero_training/issues/67) · **PR:**
+[#68](https://github.com/michal-hradis/pero_training/pull/68)
 
 ## Question
 
