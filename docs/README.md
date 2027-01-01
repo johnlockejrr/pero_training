@@ -6,7 +6,7 @@ In the order of a typical project:
 
 1. [Data preparation](data-preparation.md): PAGE XML or line images → dataset
 2. [Datasets](datasets.md): storage, sampling, batching
-3. [Alignment](alignment.md): character positions from a CTC model (optional)
+3. [Alignment](alignment.md): character positions from a CTC model, screening of transcriptions
 4. [Multi-line windows](windows.md): samples of several lines (optional, not used by the trainer)
 5. [Augmentation](augmentation.md)
 6. [Models](models.md): CTC and encoder–decoder

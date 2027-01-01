@@ -15,6 +15,9 @@ pero-training prepare lines lines.all --images data/lines --output datasets/brno
 pero-training prepare lines lines.trn --images-lmdb lines.lmdb --output datasets/legacy
 ```
 
+Then screen the dataset: [`data align` and `data screen-export`](alignment.md#screening) drop or trim the lines
+whose transcription does not match the image, and write the dataset to train on.
+
 The output is an [LMDB dataset](datasets.md), or with `--format directory` a
 [directory dataset](#directory-datasets) for inspection. `pero-training data convert` turns the latter into LMDB.
 
