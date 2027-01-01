@@ -301,6 +301,13 @@ class LineCollator:
         )
 
 
+def limit_worker_threads(worker: int) -> None:
+    """``worker_init_fn`` of the loaders: one OpenCV thread per worker (PyTorch already gives each worker
+    one torch thread). Parallelism comes from the workers; pools of one thread per core in every worker
+    only compete for the cores."""
+    cv2.setNumThreads(1)
+
+
 def line_loader(
     dataset: Any,
     batch_sampler: Iterable[list[int]],
@@ -321,4 +328,5 @@ def line_loader(
         prefetch_factor=prefetch_factor if workers else None,
         persistent_workers=workers > 0,
         pin_memory=pin_memory,
+        worker_init_fn=limit_worker_threads if workers else None,
     )

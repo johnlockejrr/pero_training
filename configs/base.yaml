@@ -121,6 +121,7 @@ training:              # see docs/training.md; steps are optimizer steps
   checkpoint_every: 5000
   max_skipped_steps: 100
   tf32: true
+  host_threads: 1      # torch CPU threads per training process on a GPU; null = one per core
   clearml: {enabled: false, project: pero_training, task: null, offline: false}
   finetune:            # see docs/training.md#fine-tuning
     freeze: []         # parameter name prefixes, e.g. [backbone, encoder]
