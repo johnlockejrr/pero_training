@@ -26,9 +26,12 @@ The output is an [LMDB dataset](datasets.md), or with `--format directory` a
   image name:
   - **Baseline:** `BASELINE` is a point list, or a single y value across the line box.
   - **Polygon:** `Shape/Polygon`, else the line box.
-  - **Text:** the `String` and `HYP` contents, separated by spaces where an `SP` stands or between `String`s.
+  - **Text:** the `String` and `HYP` contents, separated by spaces where an `SP` stands or between `String`s. A
+    soft hyphen (U+00AD) in `HYP` becomes `-`.
   - **Heights** are estimated (ALTO has none); word boxes are not read.
   - **Units:** only pixel coordinates (`MeasurementUnit` `pixel` or missing).
+  - **Pages:** one `Page` per file; a file with more is refused. Without `WIDTH`/`HEIGHT`, the page size is not
+    compared with the image.
 - **Image lookup** in `--images` (default: next to the XML): `imageFilename` as given, its base name, then any
   image whose stem equals the `imageFilename` stem or the XML stem.
 - **Order:** lines follow the `ReadingOrder` hierarchy, depth-first. Ordered groups are sorted by `index`,
