@@ -2,12 +2,15 @@
 
 `pero-training data align` finds which part of each line crop shows each piece of its transcription, by forced
 alignment with a CTC model. [Multi-line windows](windows.md) and position targets
-([#12](https://github.com/michal-hradis/pero_training/issues/12)) need this; whole-line training does not.
+([#12](https://github.com/michal-hradis/pero_training/issues/12)) need this; whole-line training does not. The
+same run also [screens](#screening) every transcription, and `data screen-export` writes a copy of the dataset
+without the lines that do not match their image. Screen every dataset before training.
 
 ```bash
 pero-training data align DATASET --model MODEL --output ALIGNMENTS [--split train ...] [--resume]
 pero-training data align-preview DATASET --alignments ALIGNMENTS --output preview.png [--status failed]
 pero-training data stats DATASET --alignments ALIGNMENTS
+pero-training data screen-export DATASET --alignments ALIGNMENTS --output SCREENED
 ```
 
 `MODEL` is a CTC checkpoint or bundle of this package, or a PERO CTC engine (`ocr_engine.json`, which needs torch
@@ -71,6 +74,41 @@ dataset.index.has_flags(IndexFlags.ALIGNED_SPANS)  # mask of the lines with usab
 - A set belongs to one dataset in one order. Opening it with other records or another order is refused.
 - `--resume` continues after the last committed chunk (`--chunk-lines`, default 10,000). The dataset, model,
   limits, selection and batching must be the same.
+
+## Screening
+
+Screening finds lines whose transcription does not match the image: a wrong transcription, text missing at the
+end of the line or added to it, or words inserted or left out. It uses the forced path of the alignment
+(`pero_training.alignment.screen`):
+
+1. **Regret.** At each frame, how much less probable the forced path (the transcription) is than the model's
+   best class, in nats. Where the transcription matches the image it is near zero.
+2. **Characters.** Each character of the transcription is *bad* when even its best frame has a regret above
+   `--screen-threshold` (5). Each stretch the model reads as a character where every frame has a high regret and
+   no character of the transcription is emitted is an *extra* character, always bad: text the image shows but the
+   transcription lacks.
+3. **Runs.** Any `--screen-window` (5) consecutive characters with at least `--screen-min-bad` (3) bad ones make a
+   bad run. A single wrong character, a model error or a transcription convention the model does not follow
+   (such as the long s read as `s`), is tolerated; a wrong, inserted or missing word is not.
+4. **Verdict** of each line, stored in its report (`screen`) and counted in `alignments.json`:
+
+   | Verdict | When | Export |
+   |---|---|---|
+   | `keep` | no bad run | copied unchanged |
+   | `trim` | bad runs only at the ends of the line | cut to the kept text and crop columns |
+   | `drop` | a bad run inside the line (`inner_error`) or over all of it (`whole_line`), less than `--screen-min-kept` (0.5) of the characters left after trimming (`too_much_trimmed`), no word boundary to cut at (`no_word_boundary`), or no forced path (`no_path`) | left out |
+
+A trimmed line is cut at a word boundary: its text starts after the space that follows the wrong part and ends
+before the space that precedes it. When the image shows text beyond the transcription, only the crop is cut.
+The crop is cut halfway between the last kept ink and the first ink beyond it, and loses its column margins;
+its record loses its own alignment and gets `x_offset` in its geometry (crop x + `x_offset` is x in the
+original crop). Lines without a verdict (other splits, lines too wide to align) are copied unchanged.
+
+With synthetic errors, the defaults keep 95–99% of the lines of five printed datasets and find 92% of the
+corruptions; a whole wrong transcription is always found, deleted or inserted words of one or two letters are
+missed most often ([calibration](experiments/2027_01_01_ctc_screening_with_synthetic_errors.md)). Screening judges
+transcriptions by a model: a model that reads a script or style poorly drops correct lines. Check the drop rate
+of each dataset: a high one means the model, not the data, is the problem.
 
 ## Selecting text for a window
 
