@@ -1,7 +1,7 @@
 # Host threads and batch size on a shared machine
 
-**Date:** 2027-01-01 · **Issue:** [#69](https://github.com/michal-hradis/pero_training/issues/69) · **PR:** #69's
-pull request
+**Date:** 2027-01-01 · **Issue:** [#69](https://github.com/michal-hradis/pero_training/issues/69) · **PR:**
+[#70](https://github.com/michal-hradis/pero_training/pull/70)
 
 ## Question
 
@@ -58,17 +58,22 @@ holds them back, and what raises the lines per second without changing what is t
 - **More workers do not help** (the data wait stays near 2 ms).
 - **DDP on two GPUs** trains 1.5× the lines of one, on a busy machine. Two independent runs use the GPUs better.
 
-**This pull request** (`training.host_threads: 1` and one OpenCV thread per worker, no environment variables;
-main and this branch side by side, load average 8–13):
+**This pull request** (`training.host_threads: 1`, no environment variables; main and this branch side by
+side, load average 8–15):
 
 | Lines per batch | main | this branch |
 |---|---|---|
-| 64 | 576 | 640 (+11%) |
-| 128 | 799 | 858 (+7%) |
+| 64 | 544 | 575 (+6%) |
+| 128 | 733 | 838 (+14%) |
+
+**Not adopted: one OpenCV thread per worker.** `cv2.setNumThreads(1)` in the workers' `worker_init_fn` deadlocked
+the test suite. A forked worker whose parent had already used OpenCV's thread pool hung on a futex. The sophie4
+benchmark had not shown this. The limit gained nothing measurable over the training process's limit (pair 3),
+so the workers keep OpenCV's default.
 
 ## Conclusion
 
-- One torch thread for a training process that trains on a GPU is the right default. It changes nothing that
+- One torch thread for a training process that trains on a GPU is the right default (+6–29%). It changes nothing that
   is computed, and it gains more the busier the machine is. CPU training keeps PyTorch's default.
 - The larger lever is the batch size. It changes the optimization, so a batch of 128 lines or more needs a
   comparison of quality per line seen before it becomes a recommendation for a given model.
