@@ -173,6 +173,7 @@ def _data_align(args: argparse.Namespace) -> int:
     from pero_training.alignment.ctc import AlignmentSettings
     from pero_training.alignment.frames import load_frames
     from pero_training.alignment.run import align_dataset
+    from pero_training.alignment.screen import ScreenSettings
     from pero_training.data.lmdb import LineDataset
     from pero_training.data.writing import DatasetError
     from pero_training.models.checkpoint import CheckpointError
@@ -188,6 +189,12 @@ def _data_align(args: argparse.Namespace) -> int:
             min_confidence=args.min_confidence,
             edge_margin=args.edge_margin,
         )
+        screen = ScreenSettings(
+            threshold=args.screen_threshold,
+            window=args.screen_window,
+            min_bad=args.screen_min_bad,
+            min_kept=args.screen_min_kept,
+        )
         frames = load_frames(args.model, device)
         summary = align_dataset(
             dataset,
@@ -195,6 +202,7 @@ def _data_align(args: argparse.Namespace) -> int:
             args.output,
             samples,
             settings,
+            screen,
             max_pixels=args.max_pixels,
             max_samples=args.max_samples,
             chunk_lines=args.chunk_lines,
@@ -204,6 +212,31 @@ def _data_align(args: argparse.Namespace) -> int:
             progress=lambda done, total: logger.info("%d / %d lines aligned", done, total),
         )
     except (FileNotFoundError, FileExistsError, ValueError, DatasetError, CheckpointError) as error:
+        sys.stderr.write(f"error: {error}\n")
+        return 2
+    sys.stdout.write(json.dumps(summary, ensure_ascii=False, indent=2) + "\n")
+    return 0
+
+
+def _data_screen_export(args: argparse.Namespace) -> int:
+    from pero_training.alignment.export import export_screened
+    from pero_training.data.alignments import AlignmentSet
+    from pero_training.data.lmdb import LineDataset
+    from pero_training.data.writing import DatasetError
+
+    logger = logging.getLogger("pero_training.alignment")
+    try:
+        summary = export_screened(
+            LineDataset(args.dataset),
+            AlignmentSet(args.alignments),
+            args.output,
+            chunk_lines=args.chunk_lines,
+            jpeg_quality=args.jpeg_quality,
+            resume=args.resume,
+            progress=lambda done, total: logger.info("%d / %d lines exported", done, total),
+            splits=tuple(args.split or ["train"]),
+        )
+    except (FileNotFoundError, FileExistsError, ValueError, DatasetError) as error:
         sys.stderr.write(f"error: {error}\n")
         return 2
     sys.stdout.write(json.dumps(summary, ensure_ascii=False, indent=2) + "\n")
@@ -1226,11 +1259,59 @@ def _add_data_commands(commands: argparse._SubParsersAction[argparse.ArgumentPar
         default=0.25,
         help="extend the first and last span by this many line heights (default 0.25)",
     )
+    align.add_argument(
+        "--screen-threshold",
+        type=float,
+        default=ScreenDefaults.threshold,
+        help=f"screening: a character is bad above this regret, in nats (default {ScreenDefaults.threshold})",
+    )
+    align.add_argument(
+        "--screen-window",
+        type=int,
+        default=ScreenDefaults.window,
+        help=f"screening: characters per window (default {ScreenDefaults.window})",
+    )
+    align.add_argument(
+        "--screen-min-bad",
+        type=int,
+        default=ScreenDefaults.min_bad,
+        help=f"screening: bad characters in a window that make a bad run (default {ScreenDefaults.min_bad})",
+    )
+    align.add_argument(
+        "--screen-min-kept",
+        type=float,
+        default=ScreenDefaults.min_kept,
+        help=f"screening: drop instead of trim below this fraction of characters (default "
+        f"{ScreenDefaults.min_kept})",
+    )
     align.add_argument("--max-pixels", type=int, default=4_000_000, help="input pixels per batch")
     align.add_argument("--max-samples", type=int, default=128, help="lines per batch")
     align.add_argument("--chunk-lines", type=int, default=10_000, help="lines per committed chunk")
     align.add_argument("--workers", type=int, default=2, help="data loading workers (default 2)")
     align.set_defaults(handler=_data_align)
+    screen_export = data_commands.add_parser(
+        "screen-export",
+        help="write a copy of a dataset without the lines its screening dropped, trimmed lines cut",
+        description="Apply the screening verdicts of an alignment set (data align) to its dataset: drop "
+        "lines, cut trimmed lines to their kept text and columns, copy the rest unchanged. Only the train "
+        "split is screened unless --split says otherwise: screened test sets flatter the screening model. "
+        "See docs/alignment.md#screening.",
+    )
+    screen_export.add_argument("dataset", help="LMDB dataset directory")
+    screen_export.add_argument("--alignments", required=True, help="alignment set of the dataset")
+    screen_export.add_argument("--output", required=True, help="LMDB dataset directory to write")
+    screen_export.add_argument("--chunk-lines", type=int, default=10_000, help="lines per committed unit")
+    screen_export.add_argument(
+        "--jpeg-quality", type=int, default=95, help="JPEG quality of trimmed lines (default 95)"
+    )
+    screen_export.add_argument(
+        "--split",
+        action="append",
+        default=[],
+        help="screen the lines of this split (repeatable; default train); other splits are copied unchanged",
+    )
+    screen_export.add_argument("--resume", action="store_true", help="continue an interrupted export")
+    screen_export.set_defaults(handler=_data_screen_export)
     align_preview = data_commands.add_parser(
         "align-preview", help="render lines with their alignment spans (PNG/JPEG collage)"
     )
@@ -1356,6 +1437,15 @@ def _add_prepare_options(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--keep-empty", action="store_true", help="keep lines with empty transcriptions")
 
 
+class ScreenDefaults:
+    """Defaults of `pero_training.alignment.screen.ScreenSettings` (no torch import for --help; tested)."""
+
+    threshold = 5.0
+    window = 5
+    min_bad = 3
+    min_kept = 0.5
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="pero-training", description=__doc__.splitlines()[0])
     parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
@@ -1380,10 +1470,10 @@ def build_parser() -> argparse.ArgumentParser:
     prepare = commands.add_parser("prepare", help="prepare line datasets")
     prepare_commands = prepare.add_subparsers(dest="prepare_command", required=True, metavar="COMMAND")
     page_xml = prepare_commands.add_parser(
-        "page-xml", help="crop lines from page images annotated with PAGE XML"
+        "page-xml", help="crop lines from page images annotated with PAGE XML (or ALTO)"
     )
     page_xml.add_argument(
-        "inputs", nargs="+", help="PAGE XML files, directories (recursive) or glob patterns"
+        "inputs", nargs="+", help="PAGE XML or ALTO files, directories (recursive) or glob patterns"
     )
     page_xml.add_argument("--images", help="directory of page images (default: next to each XML file)")
     _add_prepare_options(page_xml)

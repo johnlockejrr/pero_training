@@ -17,6 +17,7 @@ import torch
 
 from pero_training.alignment.ctc import AlignmentSettings, CtcAligner, LineAlignment
 from pero_training.alignment.frames import FrameSource
+from pero_training.alignment.screen import SCREEN_VERSION, ScreenSettings
 from pero_training.augment.pixel import model_input
 from pero_training.contracts import Alignment, AlignmentSource, AlignmentStatus
 from pero_training.data.alignments import AlignmentWriter
@@ -39,10 +40,16 @@ def _entry(line_id: str, line: LineAlignment) -> dict[str, Any]:
 def _stats(lines: list[LineAlignment], seconds: float) -> dict[str, Any]:
     statuses = Counter(str(line.alignment.status) for line in lines)
     reasons = Counter(line.reason for line in lines if line.reason is not None)
+    verdicts = Counter(line.screening.verdict for line in lines if line.screening is not None)
+    drops = Counter(
+        line.screening.reason for line in lines if line.screening is not None and line.screening.reason
+    )
     cers = [line.cer for line in lines if line.cer is not None]
     return {
         "statuses": dict(statuses),
         "reasons": dict(reasons),
+        "verdicts": dict(verdicts),
+        "drop_reasons": dict(drops),
         "cer_sum": round(float(sum(cers)), 4),
         "cer_lines": len(cers),
         "unsupported_units": sum(line.unsupported for line in lines),
@@ -56,12 +63,16 @@ def summarize(chunks: list[dict[str, Any]]) -> dict[str, Any]:
     """Totals of the chunk statistics of a run."""
     statuses: Counter[str] = Counter()
     reasons: Counter[str] = Counter()
+    verdicts: Counter[str] = Counter()
+    drops: Counter[str] = Counter()
     lines = cer_lines = unsupported = dropped = outside = 0
     cer_sum = seconds = 0.0
     for chunk in chunks:
         lines += chunk["count"]
         statuses.update(chunk["statuses"])
         reasons.update(chunk["reasons"])
+        verdicts.update(chunk.get("verdicts", {}))
+        drops.update(chunk.get("drop_reasons", {}))
         cer_sum += chunk["cer_sum"]
         cer_lines += chunk["cer_lines"]
         unsupported += chunk["unsupported_units"]
@@ -72,6 +83,8 @@ def summarize(chunks: list[dict[str, Any]]) -> dict[str, Any]:
         "lines": lines,
         "statuses": dict(sorted(statuses.items())),
         "failure_reasons": dict(sorted(reasons.items())),
+        "screen_verdicts": dict(sorted(verdicts.items())),
+        "screen_drop_reasons": dict(sorted(drops.items())),
         "mean_line_cer": round(cer_sum / cer_lines, 4) if cer_lines else None,
         "unsupported_units": unsupported,
         "dropped_spans": dropped,
@@ -87,6 +100,7 @@ def align_dataset(
     output: str | Path,
     samples: np.ndarray,
     settings: AlignmentSettings | None = None,
+    screen: ScreenSettings | None = None,
     max_pixels: int = 4_000_000,
     max_samples: int = 128,
     chunk_lines: int = 10_000,
@@ -100,8 +114,9 @@ def align_dataset(
     resumed run must repeat the settings: the model (provenance, characters), quality limits, batching
     and chunking, and the exact samples in order (their digest)."""
     settings = settings or AlignmentSettings()
+    screen = screen or ScreenSettings()
     aligner = CtcAligner(
-        frames.characters, frames.normalization, frames.line_height, frames.provenance, settings
+        frames.characters, frames.normalization, frames.line_height, frames.provenance, settings, screen
     )
     samples = np.asarray(samples, dtype=np.int64)
     limits = BatchLimits(line_height=frames.line_height, max_samples=max_samples, max_pixels=max_pixels)
@@ -120,6 +135,7 @@ def align_dataset(
                 "min_confidence": settings.min_confidence,
                 "edge_margin": settings.edge_margin,
             },
+            "screen": {"version": SCREEN_VERSION, **screen.to_dict()},
             "selection": selection or {},
             "lines": len(samples),
             "samples_digest": _digest(np.ascontiguousarray(samples, dtype="<i8").tobytes()),

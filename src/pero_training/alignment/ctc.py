@@ -36,13 +36,16 @@ uncovered (status ``partial``). A line left without spans fails. No span has zer
 
 from __future__ import annotations
 
+import dataclasses
 import itertools
 import unicodedata
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 
+import torch
 from rapidfuzz.distance import Levenshtein
 
+from pero_training.alignment.screen import Screening, ScreenInput, ScreenSettings, no_path
 from pero_training.alignment.viterbi import WILDCARD, AlignedPath, forced_align
 from pero_training.contracts import (
     AlignedSpan,
@@ -50,6 +53,7 @@ from pero_training.contracts import (
     AlignmentSource,
     AlignmentStatus,
     SamplePlacement,
+    SourceSlice,
 )
 from pero_training.models.ctc import CtcOutput, greedy_decode
 from pero_training.text.normalization import NormalizationPolicy, NormalizedText
@@ -129,9 +133,10 @@ class LineAlignment:
     unsupported: int
     dropped: int
     outside: int = 0
+    screening: Screening | None = None
 
     def report(self) -> dict[str, object]:
-        return {
+        report: dict[str, object] = {
             "reason": self.reason,
             "recognized": self.recognized,
             "cer": None if self.cer is None else round(self.cer, 4),
@@ -140,6 +145,9 @@ class LineAlignment:
             "dropped": self.dropped,
             "outside": self.outside,
         }
+        if self.screening is not None:
+            report["screen"] = self.screening.report()
+        return report
 
 
 class CtcAligner:
@@ -147,7 +155,8 @@ class CtcAligner:
 
     ``characters`` are the model's text classes in order (the blank follows them), ``normalization``
     the policy its texts were normalized with and ``line_height`` its input height. ``provenance``
-    identifies the model and is stored with every alignment, prefixed with the aligner version.
+    identifies the model and is stored with every alignment, prefixed with the aligner version. Every
+    line is also screened (`pero_training.alignment.screen`) with ``screen``.
     """
 
     def __init__(
@@ -157,6 +166,7 @@ class CtcAligner:
         line_height: int,
         provenance: str,
         settings: AlignmentSettings | None = None,
+        screen: ScreenSettings | None = None,
     ) -> None:
         self.line_height = line_height
         self.characters = tuple(characters)
@@ -165,6 +175,8 @@ class CtcAligner:
         self.normalization = NormalizationPolicy(normalization)
         self.provenance = f"{ALIGNER_VERSION} {provenance}".strip()
         self.settings = settings or AlignmentSettings()
+        self.screen = screen or ScreenSettings()
+        self._spaces = [index for index, symbol in enumerate(self.characters) if symbol.isspace()]
 
     def units(self, raw: str) -> list[Unit]:
         return text_units(raw, self._ids.get, self.normalization)
@@ -183,12 +195,89 @@ class CtcAligner:
         targets = [[label for unit in line for label in unit.labels] for line in units]
         paths = forced_align(log_probs, output.lengths, targets, self.blank)
         recognized = ["".join(self.characters[i] for i in line.ids) for line in greedy_decode(output)]
-        return [
+        lines = [
             self._line(output, text, line_units, path, placement, guess)
             for text, line_units, path, placement, guess in zip(
                 texts, units, paths, placements, recognized, strict=True
             )
         ]
+        inputs = self.screen_inputs(output, log_probs, texts, units, targets, paths, placements)
+        screenings = [no_path() if item is None else item.screen(self.screen) for item in inputs]
+        # Too many symbols the model lacks: the line cannot be judged, so it gets no verdict.
+        return [
+            line
+            if line.reason == FailureReason.UNSUPPORTED_SYMBOLS
+            else dataclasses.replace(line, screening=s)
+            for line, s in zip(lines, screenings, strict=True)
+        ]
+
+    def screen_inputs(
+        self,
+        output: CtcOutput,
+        log_probs: torch.Tensor,
+        texts: Sequence[str],
+        units: Sequence[list[Unit]],
+        targets: Sequence[list[int]],
+        paths: Sequence[AlignedPath | None],
+        placements: Sequence[SamplePlacement],
+    ) -> list[ScreenInput | None]:
+        """What the screening needs of each line (None: no forced path): the per-frame regret of the
+        forced paths is computed on the device, the rest on the host."""
+        batch, frames, _ = log_probs.shape
+        labels = torch.full((batch, frames), self.blank, dtype=torch.long)
+        for row, (path, target) in enumerate(zip(paths, targets, strict=True)):
+            if path is not None:
+                for label, start, end in zip(target, path.starts, path.ends, strict=True):
+                    labels[row, start:end] = label
+        labels = labels.to(log_probs.device)
+        best, greedy = log_probs.max(-1)
+        best_text = log_probs[..., : self.blank].max(-1).values
+        forced = log_probs.gather(-1, labels.clamp(min=0)[..., None]).squeeze(-1)
+        forced = torch.where(labels == WILDCARD, best_text, forced)
+        regret = (best - forced).clamp(min=0).cpu().numpy()
+        ink = greedy != self.blank
+        for space in self._spaces:
+            ink &= greedy != space
+        reads = torch.where(ink, greedy, -1).cpu().numpy()
+        lengths = output.cpu_lengths().tolist()
+        result: list[ScreenInput | None] = []
+        for row, (text, line_units, path, placement) in enumerate(
+            zip(texts, units, paths, placements, strict=True)
+        ):
+            if path is None or not line_units:
+                result.append(None)
+                continue
+            emissions, spaces, ranges, unchecked = [], [], [], []
+            label = 0
+            for unit in line_units:
+                count = len(unit.labels)
+                if count == 0:
+                    continue
+                emissions.append((path.starts[label], path.ends[label + count - 1]))
+                spaces.append(text[unit.raw_start : unit.raw_end].isspace())
+                ranges.append((unit.raw_start, unit.raw_end))
+                unchecked.append(unit.unsupported)
+                label += count
+            line_slice = placement.slices[0]
+
+            def crop_x(frame: float, line_slice: SourceSlice = line_slice) -> float:
+                return float(line_slice.input_to_crop(output.frame_to_input_x(frame)))
+
+            length = int(lengths[row])
+            result.append(
+                ScreenInput(
+                    regret[row, :length],
+                    reads[row, :length],
+                    emissions,
+                    spaces,
+                    ranges,
+                    crop_x,
+                    float(line_slice.line_width),
+                    self.settings.edge_margin * self.line_height / output.stride,
+                    unchecked,
+                )
+            )
+        return result
 
     def _failed(self, reason: str, recognized: str, **diagnostics: object) -> LineAlignment:
         alignment = Alignment(AlignmentSource.CTC, AlignmentStatus.FAILED, (), self.provenance)

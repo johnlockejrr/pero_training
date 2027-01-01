@@ -87,6 +87,9 @@ def test_crop_errors_have_reasons() -> None:
     with pytest.raises(CropError) as error:
         cropper.crop(image, line(baseline=np.array([[900.0, 900.0], [990.0, 900.0]])))
     assert error.value.reason == "bad_geometry"
+    with pytest.raises(CropError) as error:  # tiny heights for a long baseline: beyond OpenCV's limit
+        cropper.crop(image, line(baseline=np.array([[0.0, 50.0], [1500.0, 50.0]]), heights=(1.0, 0.5)))
+    assert error.value.reason == "too_wide"
 
 
 def test_estimated_heights_are_flagged() -> None:

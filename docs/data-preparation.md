@@ -15,6 +15,9 @@ pero-training prepare lines lines.all --images data/lines --output datasets/brno
 pero-training prepare lines lines.trn --images-lmdb lines.lmdb --output datasets/legacy
 ```
 
+Then screen the dataset: [`data align` and `data screen-export`](alignment.md#screening) drop or trim the lines
+whose transcription does not match the image, and write the dataset to train on.
+
 The output is an [LMDB dataset](datasets.md), or with `--format directory` a
 [directory dataset](#directory-datasets) for inspection. `pero-training data convert` turns the latter into LMDB.
 
@@ -22,6 +25,16 @@ The output is an [LMDB dataset](datasets.md), or with `--format directory` a
 
 - Any PAGE schema version is read. The page ID is the XML file stem and must be unique across all inputs; line
   IDs are `<page ID>/<TextLine id>`.
+- **ALTO** files (any version, recognized by their root element) are read as well, with `fileName` as the
+  image name:
+  - **Baseline:** `BASELINE` is a point list, or a single y value across the line box.
+  - **Polygon:** `Shape/Polygon`, else the line box.
+  - **Text:** the `String` and `HYP` contents, separated by spaces where an `SP` stands or between `String`s. A
+    soft hyphen (U+00AD) in `HYP` becomes `-`.
+  - **Heights** are estimated (ALTO has none); word boxes are not read.
+  - **Units:** only pixel coordinates (`MeasurementUnit` `pixel` or missing).
+  - **Pages:** one `Page` per file; a file with more is refused. Without `WIDTH`/`HEIGHT`, the page size is not
+    compared with the image.
 - **Image lookup** in `--images` (default: next to the XML): `imageFilename` as given, its base name, then any
   image whose stem equals the `imageFilename` stem or the XML stem.
 - **Order:** lines follow the `ReadingOrder` hierarchy, depth-first. Ordered groups are sorted by `index`,
@@ -42,7 +55,8 @@ in training and test.
 
 ## Line crops
 
-A line needs a baseline and its heights above and below it (PERO's `custom="heights_v2:[up,down]"`). Missing
+A line needs a baseline and its heights above and below it (PERO's `custom="heights_v2:[up,down]"`, or
+`{"heights": [up, down]}` of newer versions). Missing
 heights are estimated from the line polygon and counted under `notes`.
 
 The cropper (`curved-arc@1`, `pero_training/prepare/transform.py`) rectifies curved lines: crop columns follow
@@ -94,7 +108,7 @@ annotations.
 
 - **Skipped input is counted by reason** (`bad_page_xml`, `missing_image`, `unreadable_image`,
   `image_size_mismatch`, `bad_line_id`, `no_text`, `empty_text`, `no_baseline`, `no_heights`, `bad_geometry`,
-  `too_narrow`, `invalid_record`). The first 1000 messages are kept in `dataset.json`.
+  `too_narrow`, `too_wide` (a crop beyond OpenCV's 32,767 columns: broken geometry), `invalid_record`). The first 1000 messages are kept in `dataset.json`.
 - **Line IDs must be unique.** LMDB datasets detect duplicates between units only at the end, and then stay
   unfinished; directory datasets stop at the first one.
 - **`--workers N`** does not change the output or its order, and memory stays bounded.

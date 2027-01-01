@@ -31,6 +31,10 @@ CROPPER_NAME = f"{TRANSFORM_NAME}@{TRANSFORM_VERSION}"
 assert CropConfig.model_fields["cropper"].default == CROPPER_NAME, "crop.cropper must name this cropper"
 
 
+#: OpenCV's ``remap`` handles images up to 32767 pixels wide.
+MAX_CROP_WIDTH = 32767
+
+
 class CropError(ValueError):
     """A line cannot be cropped; ``reason`` is a short machine-readable category for reports."""
 
@@ -143,6 +147,12 @@ class LineCropper:
             raise CropError("bad_geometry", f"invalid line geometry (heights {heights})")
         try:
             transform = self.transform_for(line.baseline, heights)
+        except ValueError as error:
+            raise CropError("bad_geometry", str(error)) from None
+        if transform.width + 2 * transform.margin_columns >= MAX_CROP_WIDTH:
+            # Tiny heights for a long baseline (broken geometry); OpenCV cannot remap this far.
+            raise CropError("too_wide", f"crop width {transform.width} >= {MAX_CROP_WIDTH}")
+        try:
             crop = transform.crop(image)
         except ValueError as error:
             raise CropError("bad_geometry", str(error)) from None
