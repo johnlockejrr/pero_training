@@ -1,7 +1,9 @@
-"""Reading of PAGE XML annotations (any PAGE schema version; namespaces are ignored).
+"""Reading of PAGE XML annotations (any PAGE schema version; namespaces are ignored). ALTO documents are
+read as well (:mod:`pero_training.prepare.alto`).
 
 Only what line preparation needs is read: page image name and size, text lines in reading order with
-their baseline, polygon, heights (PERO's ``custom="heights_v2:[up,down]"``), transcription and optional
+their baseline, polygon, heights (PERO's ``custom="heights_v2:[up,down]"`` or ``{"heights": [up, down]}``),
+transcription and optional
 word and glyph geometry (``TextLine/Word/Glyph``). Problems that make a line unusable are reported per
 line, not raised for the page.
 """
@@ -101,13 +103,15 @@ def _text(element: ET.Element) -> str | None:
     return unicode.text or ""
 
 
+# PERO OCR writes ``heights_v2:[up,down]``, newer versions a JSON object ``{"heights": [up, down]}``.
 _HEIGHTS_V2 = re.compile(r"heights_v2:\s*(\[[^\]]*\])")
+_HEIGHTS_JSON = re.compile(r"\"heights\"\s*:\s*(\[[^\]]*\])")
 
 
 def _heights(custom: str | None) -> tuple[float, float] | None:
     if not custom:
         return None
-    match = _HEIGHTS_V2.search(custom)
+    match = _HEIGHTS_V2.search(custom) or _HEIGHTS_JSON.search(custom)
     if match is None:
         return None
     try:
@@ -161,11 +165,16 @@ def _region_order(page: ET.Element) -> dict[str, int]:
 
 
 def parse_page_xml(source: str | Path | bytes) -> PageAnnotation:
-    """Parse a PAGE XML file (path) or document (bytes)."""
+    """Parse a PAGE XML file (path) or document (bytes); an ALTO document is read by
+    :mod:`pero_training.prepare.alto`."""
     try:
         root = ET.fromstring(source) if isinstance(source, bytes) else ET.parse(source).getroot()
     except (ET.ParseError, OSError) as error:
         raise PageXmlError(f"cannot parse PAGE XML: {error}") from None
+    from pero_training.prepare.alto import is_alto, parse_alto_root  # alto imports this module
+
+    if is_alto(root):
+        return parse_alto_root(root)
     page = next((e for e in root.iter() if _local(e.tag) == "Page"), None)
     if page is None:
         raise PageXmlError("no Page element")

@@ -1380,10 +1380,10 @@ def build_parser() -> argparse.ArgumentParser:
     prepare = commands.add_parser("prepare", help="prepare line datasets")
     prepare_commands = prepare.add_subparsers(dest="prepare_command", required=True, metavar="COMMAND")
     page_xml = prepare_commands.add_parser(
-        "page-xml", help="crop lines from page images annotated with PAGE XML"
+        "page-xml", help="crop lines from page images annotated with PAGE XML (or ALTO)"
     )
     page_xml.add_argument(
-        "inputs", nargs="+", help="PAGE XML files, directories (recursive) or glob patterns"
+        "inputs", nargs="+", help="PAGE XML or ALTO files, directories (recursive) or glob patterns"
     )
     page_xml.add_argument("--images", help="directory of page images (default: next to each XML file)")
     _add_prepare_options(page_xml)

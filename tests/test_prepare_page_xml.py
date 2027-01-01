@@ -107,3 +107,12 @@ def test_unordered_groups_and_group_region_refs() -> None:
     </OrderedGroup>"""
     # The table region B precedes its members; the unordered group keeps document order; A is unlisted.
     assert regions_in_order(page_with_reading_order(order)) == ["B", "D", "E", "C", "A"]
+
+
+def test_heights_in_the_json_custom_of_newer_pero_versions() -> None:
+    xml = b"""<PcGts xmlns="http://schema.primaresearch.org/PAGE/gts/pagecontent/2019-07-15">
+      <Page imageFilename="p.jpg" imageWidth="100" imageHeight="50"><TextRegion id="r">
+        <TextLine id="l" custom="{&quot;heights&quot;: [12.5, 4.0]}"><Baseline points="5,30 90,31"/>
+          <TextEquiv><Unicode>x</Unicode></TextEquiv></TextLine>
+      </TextRegion></Page></PcGts>"""
+    assert parse_page_xml(xml).lines[0].heights == (12.5, 4.0)
