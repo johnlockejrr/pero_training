@@ -4,13 +4,13 @@
 alignment with a CTC model. [Multi-line windows](windows.md) and position targets
 ([#12](https://github.com/michal-hradis/pero_training/issues/12)) need this; whole-line training does not. The
 same run also [screens](#screening) every transcription, and `data screen-export` writes a copy of the dataset
-without the lines that do not match their image. Screen every dataset before training.
+without the training lines that do not match their image. Screen every training set before training.
 
 ```bash
 pero-training data align DATASET --model MODEL --output ALIGNMENTS [--split train ...] [--resume]
 pero-training data align-preview DATASET --alignments ALIGNMENTS --output preview.png [--status failed]
 pero-training data stats DATASET --alignments ALIGNMENTS
-pero-training data screen-export DATASET --alignments ALIGNMENTS --output SCREENED
+pero-training data screen-export DATASET --alignments ALIGNMENTS --output SCREENED [--split train ...]
 ```
 
 `MODEL` is a CTC checkpoint or bundle of this package, or a PERO CTC engine (`ocr_engine.json`, which needs torch
@@ -86,10 +86,13 @@ end of the line or added to it, or words inserted or left out. It uses the force
 2. **Characters.** Each character of the transcription is *bad* when even its best frame has a regret above
    `--screen-threshold` (5). Each stretch the model reads as a character where every frame has a high regret and
    no character of the transcription is emitted is an *extra* character, always bad: text the image shows but the
-   transcription lacks.
+   transcription lacks. Characters the model lacks (wildcards) cannot be judged and count neither way; a line
+   with too many of them (it fails the alignment as `unsupported_symbols`) gets no verdict.
 3. **Runs.** Any `--screen-window` (5) consecutive characters with at least `--screen-min-bad` (3) bad ones make a
-   bad run. A single wrong character, a model error or a transcription convention the model does not follow
-   (such as the long s read as `s`), is tolerated; a wrong, inserted or missing word is not.
+   bad run; a line shorter than the window needs proportionally fewer (one bad character drops a line of one
+   character, two a line of two or three). A single wrong character, a model error or a transcription
+   convention the model does not follow (such as the long s read as `s`), is tolerated; a wrong, inserted or
+   missing word of three or more letters is not.
 4. **Verdict** of each line, stored in its report (`screen`) and counted in `alignments.json`:
 
    | Verdict | When | Export |
@@ -100,13 +103,23 @@ end of the line or added to it, or words inserted or left out. It uses the force
 
 A trimmed line is cut at a word boundary: its text starts after the space that follows the wrong part and ends
 before the space that precedes it. When the image shows text beyond the transcription, only the crop is cut.
-The crop is cut halfway between the last kept ink and the first ink beyond it, and loses its column margins;
-its record loses its own alignment and gets `x_offset` in its geometry (crop x + `x_offset` is x in the
-original crop). Lines without a verdict (other splits, lines too wide to align) are copied unchanged.
+The crop is cut halfway between the last kept emission and the first ink the model reads beyond it, but at
+least the aligner's `edge_margin` (0.25 line height) from the emission unless the model reads ink closer; text
+of the transcription that the image lacks is not ink. The trimmed crop loses its column margins, its record its
+own alignment, and its crop transform is cut to the kept columns (`trimmed_from` keeps them), so the geometry
+still describes the image.
 
-With synthetic errors, the defaults keep 95–99% of the lines of five printed datasets and find 92% of the
-corruptions; a whole wrong transcription is always found, deleted or inserted words of one or two letters are
-missed most often ([calibration](experiments/2027_01_01_ctc_screening_with_synthetic_errors.md)). Screening judges
+**Only the `train` split is screened** unless `--split` names others: the lines of other splits are copied
+unchanged. Screening a test set removes mostly lines the screening model misreads, which flatters that model
+and every model like it. Lines without a verdict (not aligned, too wide, too many unsupported symbols) are
+copied unchanged and counted as `unscreened`. The exported dataset keeps the source's settings
+(`source_settings`), so training still checks its crop geometry. An alignment set made without screening is
+refused.
+
+With synthetic errors, the defaults keep 95–99% of the lines of four or more words of five printed datasets
+(84–100% of shorter lines) and handle 90% of the corruptions, that is, drop them or trim them correctly. A wrong
+end is mostly trimmed correctly, and a whole wrong transcription is always found. Changes of one or two letters
+are rarely found ([calibration](experiments/2027_01_01_ctc_screening_with_synthetic_errors.md)). Screening judges
 transcriptions by a model: a model that reads a script or style poorly drops correct lines. Check the drop rate
 of each dataset: a high one means the model, not the data, is the problem.
 

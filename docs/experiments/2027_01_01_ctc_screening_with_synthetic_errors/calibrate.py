@@ -1,15 +1,16 @@
 """Calibration of the CTC screening with synthetic transcription errors.
 
-Each sampled line is screened with its own text and with eight corrupted texts (the image stays the
-same): a word deleted, inserted or replaced inside the line, words removed from or added to either end,
-and the text of another line. The model runs once per batch; all variants are aligned to its output.
-Screening inputs are kept, so every setting of the sweep reuses them.
+Each sampled line of at least four words is screened with its own text and with eight corrupted texts
+(the image stays the same): a word deleted, inserted or replaced inside the line, one or two words removed
+from or added to either end, and the text of another line. Lines of one to three words are sampled
+separately and screened with their own text only (``clean_short``). The model runs once per batch; all
+variants are aligned to its output. Screening inputs are kept, so every setting of the sweep reuses them.
 
     uv run python docs/experiments/2027_01_01_ctc_screening_with_synthetic_errors/calibrate.py \\
         --model ocr_engine.json --dataset NAME=PATH[:SPLIT] ... --lines 1000 --output results.json
 
 ``results.json`` holds, per dataset, corruption and setting, the numbers of kept, trimmed and dropped
-lines and of lines handled correctly (see ``handled``).
+lines and of lines handled correctly (see ``handled``). The settings are chosen on the same lines.
 """
 
 from __future__ import annotations
@@ -35,6 +36,7 @@ from pero_training.data.lmdb import LineDataset
 
 KINDS = (
     "clean",
+    "clean_short",
     "delete_inner",
     "insert_inner",
     "replace_inner",
@@ -49,18 +51,21 @@ THRESHOLDS = (1.5, 2.0, 3.0, 5.0, 8.0)
 
 
 DEFAULT = "5/3/5.0"
+ENDS = ("cut_start", "cut_end", "extend_start", "extend_end")
 
 
 @dataclass
 class Variant:
     """A text of a line and where it differs from the image: ``bad`` is the raw-text range that the image
-    lacks (a point for a deletion: start == end), ``cut`` the crop x range the text lacks, ``letters``
-    the number of letters changed."""
+    lacks (a point for a deletion: start == end), ``ink`` (for changes at the ends) the crop x range of
+    every non-space unit of the clean text from its alignment, with its raw-text range in this text (None
+    if this text lacks it), ``letters`` the number of letters changed (for ``replace_inner``, those of the
+    new word)."""
 
     kind: str
     text: str
     bad: tuple[int, int] | None = None
-    cut: tuple[float, float] | None = None
+    ink: tuple[tuple[int | None, int | None, float, float], ...] = ()
     letters: int = 0
 
 
@@ -73,7 +78,11 @@ def corrupt(kind: str, words: list[str], donor: list[str], other: str, rng: rand
         return " ".join(parts)
 
     if kind == "clean":
-        return Variant(kind, join(words))
+        return Variant(kind, join(words)) if n >= 4 else None
+    if kind == "clean_short":
+        return Variant(kind, join(words)) if n < 4 else None
+    if n < 4:
+        return None
     if kind == "swap":
         return Variant(kind, other, (0, len(other)))
     if kind == "delete_inner":
@@ -109,27 +118,37 @@ def corrupt(kind: str, words: list[str], donor: list[str], other: str, rng: rand
     raise ValueError(kind)
 
 
-def handled(variant: Variant, verdict: str, text_range: Any, x_range: Any, tolerance: float) -> bool:
+def handled(
+    variant: Variant, verdict: str, text_range: Any, x_range: Any, tolerance: float, margin: float
+) -> bool:
     """A corrupted line is handled when it is dropped, or trimmed so that the kept text excludes what the
-    image lacks (text corruptions) or the kept crop excludes the text the transcription lacks (cuts,
-    within ``tolerance`` pixels). A clean line is handled when it is kept."""
-    if variant.kind == "clean":
+    image lacks. A trim at an end must also fit the crop to the kept text: keep the ink of every kept unit
+    (up to ``margin`` pixels) and exclude the ink of every other unit of the clean text (up to
+    ``tolerance`` pixels). A clean line is handled when it is kept."""
+    if variant.kind.startswith("clean"):
         return verdict == Verdict.KEEP
     if verdict == Verdict.DROP:
         return True
     if verdict == Verdict.KEEP or variant.kind == "swap":
         return False
+    a, b = text_range
     if variant.bad is not None:
-        a, b = text_range
         start, end = variant.bad
-        if start == end:
-            return not a < start < b
-        return b <= start or a >= end
-    assert variant.cut is not None
+        if (start == end and a < start < b) or (start < end and not (b <= start or a >= end)):
+            return False
+    if not variant.ink:
+        return True
     x0, x1 = x_range
-    if variant.kind == "cut_end":
-        return x1 <= variant.cut[0] + tolerance
-    return x0 >= variant.cut[1] - tolerance
+    kept = [u for u in variant.ink if u[0] is not None and u[1] is not None and a <= u[0] and u[1] <= b]
+    if not kept:
+        return False
+    first, last = min(u[2] for u in kept), max(u[3] for u in kept)
+    if x0 > first + margin or x1 < last - margin:
+        return False  # the crop cuts into the kept text
+    lost = [u for u in variant.ink if u not in kept]
+    before = [u[3] for u in lost if u[2] + u[3] < first + last]
+    after = [u[2] for u in lost if u[2] + u[3] >= first + last]
+    return (not before or x0 >= max(before) - tolerance) and (not after or x1 <= min(after) + tolerance)
 
 
 def main() -> None:
@@ -157,15 +176,17 @@ def main() -> None:
             candidates = candidates[dataset.index["split"] == dataset.splits.index(split)]
         order = candidates.tolist()
         rng.shuffle(order)
-        samples = []
-        for i in order:  # lines of at least four words
-            if len(dataset.metadata(i)["text"].split()) >= 4:
-                samples.append(i)
-                if len(samples) == args.lines:
-                    break
-        samples.sort()
+        long, short = [], []  # lines of at least four words, and of one to three
+        for i in order:
+            words = len(dataset.metadata(i)["text"].split())
+            chosen = long if words >= 4 else short if words else None
+            if chosen is not None and len(chosen) < args.lines:
+                chosen.append(i)
+            if len(long) == len(short) == args.lines:
+                break
+        samples = sorted(long + short)
         texts = {i: " ".join(dataset.metadata(i)["text"].split()) for i in samples}
-        donor = [w for t in texts.values() for w in t.split() if len(w) >= 2]
+        donor = [w for i in long for w in texts[i].split() if len(w) >= 2]
         inputs: dict[str, list[tuple[Variant, ScreenInput | None, int]]] = defaultdict(list)
         sampler = DynamicBatchSampler(dataset.index, np.array(samples), limits, shuffle=False)
         for batch_samples in sampler.batches():
@@ -180,10 +201,10 @@ def main() -> None:
                     row = []
                     for i, line in zip(batch_samples, clean, strict=True):
                         words = texts[int(i)].split()
-                        other = texts[rng.choice([j for j in samples if j != i])]
+                        other = texts[rng.choice([j for j in long if j != i])]
                         variant = corrupt(kind, words, donor, other, rng)
-                        if variant is not None and kind in ("cut_start", "cut_end"):
-                            variant = with_cut(variant, words, texts[int(i)], line.alignment.spans)
+                        if variant is not None and kind in ENDS:
+                            variant = with_ink(variant, texts[int(i)], line.alignment.spans)
                         row.append(variant)
                     variants[kind] = row
                 for kind, row in variants.items():
@@ -207,6 +228,7 @@ def main() -> None:
                     for n, variant, screen in zip(chosen, sub, screens, strict=True):
                         inputs[kind].append((variant, screen, int(batch_samples[n])))  # type: ignore[arg-type]
         tolerance = 0.25 * frames.line_height
+        margin = 0.1 * frames.line_height
         table: dict[str, Any] = {}
         for kind, items in inputs.items():
             table[kind] = {}
@@ -218,7 +240,9 @@ def main() -> None:
                         s = no_path() if screen is None else screen.screen(settings)
                         counts["lines"] += 1
                         counts[s.verdict] += 1
-                        counts["handled"] += handled(variant, s.verdict, s.text_range, s.x_range, tolerance)
+                        counts["handled"] += handled(
+                            variant, s.verdict, s.text_range, s.x_range, tolerance, margin
+                        )
                     table[kind][f"{window}/{min_bad}/{threshold}"] = counts
         # At the default setting: handled corruptions by the number of changed letters, and the clean
         # lines that are not kept (for a visual check).
@@ -229,10 +253,12 @@ def main() -> None:
             buckets: dict[str, list[int]] = defaultdict(lambda: [0, 0])
             for variant, screen, sample in items:
                 s = no_path() if screen is None else screen.screen(settings)
-                ok = handled(variant, s.verdict, s.text_range, s.x_range, tolerance)
-                if kind == "clean":
+                ok = handled(variant, s.verdict, s.text_range, s.x_range, tolerance, margin)
+                if kind.startswith("clean"):
                     if not ok:
-                        flagged.append({"sample": sample, "verdict": s.verdict, "reason": s.reason})
+                        flagged.append(
+                            {"kind": kind, "sample": sample, "verdict": s.verdict, "reason": s.reason}
+                        )
                     continue
                 bucket = "1-2" if variant.letters <= 2 else "3-4" if variant.letters <= 4 else "5+"
                 buckets[bucket][0] += ok
@@ -246,20 +272,25 @@ def main() -> None:
         json.dump({"windows": WINDOWS, "thresholds": THRESHOLDS, "results": results}, handle, indent=1)
 
 
-def with_cut(variant: Variant, words: list[str], text: str, spans: Any) -> Variant | None:
-    """A cut variant with the crop x range of the removed words, from the clean text's alignment."""
-    kept = variant.text
-    if variant.kind == "cut_end":
-        start = len(kept)  # raw position in the clean text where the removed part begins
-        inside = [s for s in spans if s.text_start >= start and not text[s.text_start : s.text_end].isspace()]
-        if not inside:
-            return None
-        return dataclasses.replace(variant, cut=(min(s.x_start for s in inside), float("inf")))
-    removed = len(text) - len(kept)
-    inside = [s for s in spans if s.text_end <= removed and not text[s.text_start : s.text_end].isspace()]
-    if not inside:
+def with_ink(variant: Variant, text: str, spans: Any) -> Variant | None:
+    """An end variant with the ink of the clean ``text`` (from its alignment ``spans``), its units located
+    in the variant's text."""
+    if variant.kind == "cut_start":
+        shift = len(variant.text) - len(text)  # the clean text's removed start
+    elif variant.kind == "extend_start":
+        shift = len(variant.text) - len(text)  # the added words before the clean text
+    else:
+        shift = 0
+    ink = []
+    for span in spans:
+        if text[span.text_start : span.text_end].isspace():
+            continue
+        start, end = span.text_start + shift, span.text_end + shift
+        inside = start >= 0 and end <= len(variant.text)  # removed units fall outside the variant
+        ink.append((start if inside else None, end if inside else None, span.x_start, span.x_end))
+    if not ink or all(u[0] is None for u in ink):
         return None
-    return dataclasses.replace(variant, cut=(float("-inf"), max(s.x_end for s in inside)))
+    return dataclasses.replace(variant, ink=tuple(ink))
 
 
 if __name__ == "__main__":

@@ -234,6 +234,7 @@ def _data_screen_export(args: argparse.Namespace) -> int:
             jpeg_quality=args.jpeg_quality,
             resume=args.resume,
             progress=lambda done, total: logger.info("%d / %d lines exported", done, total),
+            splits=tuple(args.split or ["train"]),
         )
     except (FileNotFoundError, FileExistsError, ValueError, DatasetError) as error:
         sys.stderr.write(f"error: {error}\n")
@@ -1292,8 +1293,9 @@ def _add_data_commands(commands: argparse._SubParsersAction[argparse.ArgumentPar
         "screen-export",
         help="write a copy of a dataset without the lines its screening dropped, trimmed lines cut",
         description="Apply the screening verdicts of an alignment set (data align) to its dataset: drop "
-        "lines, cut trimmed lines to their kept text and columns, copy the rest unchanged. See "
-        "docs/alignment.md#screening.",
+        "lines, cut trimmed lines to their kept text and columns, copy the rest unchanged. Only the train "
+        "split is screened unless --split says otherwise: screened test sets flatter the screening model. "
+        "See docs/alignment.md#screening.",
     )
     screen_export.add_argument("dataset", help="LMDB dataset directory")
     screen_export.add_argument("--alignments", required=True, help="alignment set of the dataset")
@@ -1301,6 +1303,12 @@ def _add_data_commands(commands: argparse._SubParsersAction[argparse.ArgumentPar
     screen_export.add_argument("--chunk-lines", type=int, default=10_000, help="lines per committed unit")
     screen_export.add_argument(
         "--jpeg-quality", type=int, default=95, help="JPEG quality of trimmed lines (default 95)"
+    )
+    screen_export.add_argument(
+        "--split",
+        action="append",
+        default=[],
+        help="screen the lines of this split (repeatable; default train); other splits are copied unchanged",
     )
     screen_export.add_argument("--resume", action="store_true", help="continue an interrupted export")
     screen_export.set_defaults(handler=_data_screen_export)

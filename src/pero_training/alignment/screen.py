@@ -2,12 +2,14 @@
 
 For each frame the **regret** is how much less probable the forced path (the reference text) is than
 the model's best class: ``max_c log p(c) - log p(forced)``, never negative. A wildcard (a symbol the model
-lacks) scores as the best text class.
+lacks) scores as the best text class, so its units cannot be judged: they are *unchecked* and count
+neither as bad nor as good characters. (Lines with too many of them fail the alignment as
+``unsupported_symbols`` and get no verdict at all.)
 
 The decision is made on characters, so that isolated disagreements (a model error, a transcription
 convention such as the long s the model reads as ``s``) are tolerated and only dense ones count:
 
-* every non-space unit of the reference is a character at its best frame (the lowest regret among its
+* every non-space, checked unit of the reference is a character at its best frame (the lowest regret among its
   emission frames); it is **bad** when even that regret exceeds ``threshold`` (nats);
 * every stretch of frames the model reads as one character other than a space, where the regret of
   every frame exceeds ``threshold`` and no reference character has its best frame, is an **extra**
@@ -27,9 +29,11 @@ after it. The verdict:
   one that precedes every unit starting inside or after a run at the end (a unit only reaching into a
   run is kept: the path may stay on a label over text the reference lacks, as cheaply as on a blank).
   When a run touches no unit, the image shows text beyond the reference and only the crop is cut. The
-  crop is cut halfway between the kept text (up to the run) and the nearest ink beyond it (read by the
-  model or emitted for a removed unit, not a space). The verdict is ``drop`` instead when less than
-  ``min_kept`` of the reference's characters remain;
+  crop is cut halfway between the last kept emission and the nearest ink the model reads beyond it (not
+  a space), but at least ``edge`` frames beyond the emission (emissions lie inside the ink) unless the
+  model reads ink closer than that. Removed units do not count as ink: the path may place text the image
+  lacks right behind the kept text. The verdict is ``drop`` instead when less than ``min_kept`` of the
+  reference's characters remain;
 * ``drop``: a bad run inside the line, a run spanning the whole line, or no forced path at all.
 """
 
@@ -83,8 +87,8 @@ class ScreenSettings:
 @dataclass(frozen=True, slots=True)
 class Screening:
     """The verdict of one line. For ``trim``, ``text_range`` is the raw-text range to keep and
-    ``x_range`` the plain-crop columns; ``runs`` are the bad runs in crop x with their peak regret, and
-    ``peak`` the highest smoothed regret of the line."""
+    ``x_range`` the plain-crop columns; ``runs`` are the bad runs in crop x with their numbers of bad
+    characters, and ``peak`` the largest share of bad characters in a window."""
 
     verdict: str
     reason: str | None = None
@@ -114,14 +118,19 @@ def characters(
     emissions: Sequence[tuple[int, int]],
     letters: Sequence[int],
     threshold: float,
+    unchecked: Sequence[bool] | None = None,
 ) -> list[tuple[int, int, bool]]:
-    """The characters of a line (module documentation) ordered by frame: ``(start, end, bad)`` frames."""
+    """The characters of a line (module documentation) ordered by frame: ``(start, end, bad)`` frames.
+    Unchecked units are left out, but no extra character is found at their frames."""
     result = []
     best_frames = set()
     for u in letters:
         start, end = emissions[u]
         best = start + int(np.argmin(regret[start:end]))
         best_frames.add(best)
+        if unchecked is not None and unchecked[u]:
+            best_frames.update(range(start, end))
+            continue
         result.append((best, best + 1, bool(regret[best] > threshold)))
     frame = 0
     while frame < len(reads):
@@ -168,15 +177,19 @@ def screen_line(
     crop_x: Callable[[float], float],
     width: float,
     settings: ScreenSettings,
+    edge: float = 0.0,
+    unchecked: Sequence[bool] | None = None,
 ) -> Screening:
     """Screen one line.
 
     ``regret`` and ``reads`` are per valid frame: ``reads`` is the class the model reads, or -1 for the
     blank and spaces. ``emissions`` are the frames ``[start, end)`` at which each unit is emitted,
     ``spaces`` tells the whitespace units and ``text_ranges`` their raw-text ranges. ``crop_x`` maps a
-    frame position to plain-crop x and ``width`` is the plain-crop width."""
+    frame position to plain-crop x and ``width`` is the plain-crop width. ``edge`` is the least distance
+    in frames between a cut and the last kept emission, ``unchecked`` tells units the model cannot
+    judge (wildcards)."""
     letters = [number for number, space in enumerate(spaces) if not space]
-    chars = characters(regret, reads, emissions, letters, settings.threshold)
+    chars = characters(regret, reads, emissions, letters, settings.threshold, unchecked)
     marked, peak = bad_runs([bad for _, _, bad in chars], settings.window, settings.min_bad)
     runs = [(chars[a][0], max(end for _, end, _ in chars[a : b + 1])) for a, b in marked]
     counts = [sum(bad for _, _, bad in chars[a : b + 1]) for a, b in marked]
@@ -229,22 +242,23 @@ def screen_line(
     if first > last or kept < settings.min_kept * len(letters):
         return Screening(Verdict.DROP, DropReason.TOO_MUCH_TRIMMED, runs=found, peak=peak)
 
-    # Ink: what the model reads, and the units removed from the text.
+    # Ink is only what the model reads: removed units may be placed where the image shows nothing.
     ink_frames = reads >= 0
-    for u in letters:
-        if not first <= u <= last:
-            ink_frames[emissions[u][0] : emissions[u][1]] = True
     x_start, x_end = 0.0, width
     if leading_end is not None:
-        begin = max(emissions[first][0], leading_end)
+        begin = max(emissions[first][0], leading_end)  # the first kept emission frame
         previous = np.flatnonzero(ink_frames[:begin])
         if len(previous):
-            x_start = clip(crop_x((previous[-1] + begin) / 2))
+            ink = float(previous[-1])
+            cut = max(ink + 0.5, min((ink + begin) / 2, begin - 0.5 - edge))
+            x_start = clip(crop_x(cut))
     if trailing_start is not None:
-        end = min(emissions[last][1], trailing_start) - 1
+        end = min(emissions[last][1], trailing_start) - 1  # the last kept emission frame
         following = np.flatnonzero(ink_frames[end + 1 :])
         if len(following):
-            x_end = clip(crop_x((end + end + 1 + following[0]) / 2))
+            ink = float(end + 1 + following[0])
+            cut = min(ink - 0.5, max((end + ink) / 2, end + 0.5 + edge))
+            x_end = clip(crop_x(cut))
     if x_end - x_start < 1.0:
         return Screening(Verdict.DROP, DropReason.TOO_MUCH_TRIMMED, runs=found, peak=peak)
     text_range = (text_ranges[first][0], text_ranges[last][1])
@@ -262,9 +276,11 @@ class ScreenInput:
     text_ranges: Sequence[tuple[int, int]]
     crop_x: Callable[[float], float]
     width: float
+    edge: float = 0.0
+    unchecked: Sequence[bool] | None = None
 
     def screen(self, settings: ScreenSettings) -> Screening:
         return screen_line(
             self.regret, self.reads, self.emissions, self.spaces, self.text_ranges, self.crop_x, self.width,
-            settings,
+            settings, self.edge, self.unchecked,
         )  # fmt: skip

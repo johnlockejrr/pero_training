@@ -203,7 +203,13 @@ class CtcAligner:
         ]
         inputs = self.screen_inputs(output, log_probs, texts, units, targets, paths, placements)
         screenings = [no_path() if item is None else item.screen(self.screen) for item in inputs]
-        return [dataclasses.replace(line, screening=s) for line, s in zip(lines, screenings, strict=True)]
+        # Too many symbols the model lacks: the line cannot be judged, so it gets no verdict.
+        return [
+            line
+            if line.reason == FailureReason.UNSUPPORTED_SYMBOLS
+            else dataclasses.replace(line, screening=s)
+            for line, s in zip(lines, screenings, strict=True)
+        ]
 
     def screen_inputs(
         self,
@@ -241,7 +247,7 @@ class CtcAligner:
             if path is None or not line_units:
                 result.append(None)
                 continue
-            emissions, spaces, ranges = [], [], []
+            emissions, spaces, ranges, unchecked = [], [], [], []
             label = 0
             for unit in line_units:
                 count = len(unit.labels)
@@ -250,6 +256,7 @@ class CtcAligner:
                 emissions.append((path.starts[label], path.ends[label + count - 1]))
                 spaces.append(text[unit.raw_start : unit.raw_end].isspace())
                 ranges.append((unit.raw_start, unit.raw_end))
+                unchecked.append(unit.unsupported)
                 label += count
             line_slice = placement.slices[0]
 
@@ -266,6 +273,8 @@ class CtcAligner:
                     ranges,
                     crop_x,
                     float(line_slice.line_width),
+                    self.settings.edge_margin * self.line_height / output.stride,
+                    unchecked,
                 )
             )
         return result

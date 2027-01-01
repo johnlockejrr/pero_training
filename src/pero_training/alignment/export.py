@@ -1,13 +1,21 @@
 """Export of a screened dataset: a new LMDB dataset without the lines the screening dropped and with the
 trimmed lines cut (docs/alignment.md#screening).
 
-* ``keep`` lines and lines the set has no verdict for (not selected for alignment, or too wide for the
-  aligner: counted as ``unscreened``) are copied byte for byte.
+Only the lines of the screened splits (default ``train``) are changed; the lines of other splits (test and
+validation: screening them would remove the lines the screening model misreads and flatter its error
+rates) are copied byte for byte and counted as ``other_split``. In the screened splits:
+
+* ``keep`` lines and lines the set has no verdict for (not selected for alignment, too wide for the
+  aligner, or with too many symbols the model lacks: counted as ``unscreened``) are copied byte for byte.
 * ``drop`` lines are left out.
 * ``trim`` lines keep the raw-text range and the plain-crop columns of their verdict. The crop keeps its
   rows above and below but loses its column margins (they would show the removed text). The record's
-  own alignment is dropped (its offsets no longer apply), and its geometry gets ``x_offset``: the plain
-  crop columns removed at the start, so crop x + ``x_offset`` is x in the original crop.
+  own alignment is dropped (its offsets no longer apply). Its crop transform is cut to the kept columns
+  (the baseline from the first to the last kept column, no column margins), so that it describes the
+  trimmed crop; its ``trimmed_from`` keeps the plain-crop columns ``[start, end)`` of the original crop.
+
+The dataset settings keep the source dataset's as ``source_settings``, so training still checks the crop
+geometry.
 """
 
 from __future__ import annotations
@@ -23,6 +31,7 @@ import numpy as np
 from pero_training.data.alignments import AlignmentSet
 from pero_training.data.lmdb import LineDataset, ShardedLmdbWriter
 from pero_training.data.records import decode_image, encode_image
+from pero_training.prepare.transform import CurvedLineTransform
 
 EXPORT_VERSION = "screen-export@1"
 
@@ -45,11 +54,37 @@ def trimmed_record(
     result.pop("alignment", None)
     if result.get("geometry"):
         geometry = dict(result["geometry"])
-        transform = dict(geometry.get("transform") or {})
-        transform["x_offset"] = float(transform.get("x_offset", 0.0)) + start
-        geometry["transform"] = transform
+        if geometry.get("transform"):
+            transform = trimmed_transform(geometry["transform"], start, end)
+            transform["trimmed_from"] = [start, end]
+            geometry["transform"] = transform
         result["geometry"] = geometry
     return result, cut
+
+
+#: Baseline points of a trimmed transform: every this many crop columns, and the last one.
+BASELINE_STEP = 8
+
+
+def trimmed_transform(params: dict[str, Any], start: int, end: int) -> dict[str, Any]:
+    """The parameters of a transform whose plain crop is columns ``[start, end)`` of the plain crop of
+    ``params``, without column margins. Other keys of ``params`` (e.g. the heights) are kept."""
+    transform = CurvedLineTransform.from_params(params)
+    m = transform.margin_columns
+    centers = transform.center[m + start : m + max(end, start + 2)]
+    points = sorted({*range(0, len(centers), BASELINE_STEP), len(centers) - 1})
+    trimmed = CurvedLineTransform(
+        centers[points],
+        top=transform.top,
+        height=transform.height,
+        baseline_row=transform.baseline_row,
+        x_scale=transform.x_scale,
+        smoothing_sigma=0.0,  # the centres already lie on the smoothed curve
+        arc_sample_step=transform.arc_sample_step,
+        margin_rows=transform.margin_rows,
+        margin_columns=0,
+    )
+    return {**params, **trimmed.to_params()}
 
 
 def export_screened(
@@ -60,10 +95,18 @@ def export_screened(
     jpeg_quality: int = 95,
     resume: bool = False,
     progress: Callable[[int, int], None] | None = None,
+    splits: tuple[str, ...] = ("train",),
 ) -> dict[str, Any]:
-    """Write the screened copy of ``dataset`` to ``output``; returns the counts stored in its
-    ``dataset.json`` (``screening``)."""
+    """Write the screened copy of ``dataset`` to ``output``, changing only the lines of ``splits``;
+    returns the counts stored in its ``dataset.json`` (``screening``)."""
     alignments.check_dataset(dataset.content_fingerprint, len(dataset), dataset.index)
+    if not alignments.meta.get("settings", {}).get("screen"):
+        raise ValueError(
+            f"{alignments.path} has no screening (made before screening existed): align the dataset again"
+        )
+    if not splits:
+        raise ValueError("no split to screen")
+    screened = np.isin(dataset.index["split"], [i for i, name in enumerate(dataset.splits) if name in splits])
     image_format = dataset.meta.get("image_format", "jpg")
     writer = ShardedLmdbWriter(
         output,
@@ -75,6 +118,8 @@ def export_screened(
             "alignments": alignments.fingerprint(),
             "jpeg_quality": jpeg_quality,
             "chunk_lines": chunk_lines,
+            "screened_splits": list(splits),
+            "source_settings": dataset.meta.get("settings"),
         },
     )
     completed = writer.completed_units()
@@ -91,6 +136,10 @@ def export_screened(
         counts: Counter[str] = Counter()
         for sample in range(first, min(first + chunk_lines, len(dataset))):
             metadata, image = dataset.raw(sample)
+            if not screened[sample]:
+                counts["other_split"] += 1
+                records.append((metadata, image))
+                continue
             screen = verdicts.get(sample)
             verdict = "unscreened" if screen is None else screen["verdict"]
             counts[verdict] += 1
@@ -115,6 +164,7 @@ def export_screened(
         "alignments": str(alignments.path),
         "aligner": alignments.meta.get("settings", {}).get("aligner"),
         "screen": alignments.meta.get("settings", {}).get("screen"),
+        "screened_splits": list(splits),
         "counts": dict(sorted(totals.items())),
     }
     writer.close({"screening": summary})
