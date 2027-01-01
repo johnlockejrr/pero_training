@@ -119,6 +119,7 @@ RESUMABLE = (
     "training.devices",
     "training.num_nodes",
     "training.tf32",
+    "training.host_threads",
     "training.clearml",
     "training.vocabulary",
     "data.workers",
@@ -294,6 +295,8 @@ class Trainer:
             self.lora = self._apply_lora(config, model, saved_lora)
         self.config, self.tokenizer, self.model = config, tokenizer, model
         training = config.training
+        if self.device.type == "cuda" and training.host_threads is not None:
+            torch.set_num_threads(training.host_threads)  # the host only launches kernels and collates
         if self.device.type == "cuda" and training.tf32:
             torch.set_float32_matmul_precision("high")  # TF32 matmuls; cuDNN convolutions use TF32 by default
         backbone = getattr(model, "backbone", None)

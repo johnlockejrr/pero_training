@@ -91,7 +91,7 @@ for time-limited jobs. Only these overrides are allowed:
 - `training.steps`. The learning-rate schedule is defined over the budget, so extending it is not the same as
   starting with the longer one;
 - `training.log_every`, `eval_every`, `checkpoint_every`, `max_skipped_steps`;
-- `data.workers`, `training.devices`, `num_nodes`, `tf32`, `clearml`, `vocabulary`, `evaluation.examples`, `run.name`,
+- `data.workers`, `training.devices`, `num_nodes`, `tf32`, `host_threads`, `clearml`, `vocabulary`, `evaluation.examples`, `run.name`,
   `run.output_dir`. Another world size gives a different data stream and a warning;
 - `data.datasets[].path`. The records must have the same
   [content fingerprint](datasets.md#format).
@@ -203,8 +203,14 @@ model that is saved. Tested with two CPU processes; multi-GPU and multi-node run
 
 ## Performance
 
-- Prefer large batches: on an RTX 4090 the CTC baseline trains at 415 lines/s with 32 lines per batch and 720 with
-  128 ([measurements](experiments/2026_12_25_training_throughput.md)).
+- Prefer large batches: a step costs about the same host time whatever its size. On an RTX 4090 the CTC baseline
+  trains at 415 lines/s with 32 lines per batch and 720 with 128
+  ([measurements](experiments/2026_12_25_training_throughput.md)); on an RTX PRO 6000, about 590 with 64, 910
+  with 128 and 1,070 with 256 ([measurements](experiments/2027_01_01_host_threads_on_a_shared_machine.md)).
+- Each training process on a GPU uses `training.host_threads` (1) torch CPU threads, and each loader worker one
+  (PyTorch's default for workers). More threads only spin: limiting the trainer's threads gave 7–29% more lines
+  per second on a shared 64-core machine. Scale with `data.workers` instead. OpenCV's pool is not limited in the
+  workers: `cv2.setNumThreads` in a forked worker can deadlock, and the limit gained nothing measurable.
 - The CLI sets `PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True`; without it, varying widths more than double the
   reserved GPU memory.
 - On CUDA the trainer keeps the backbone in the channels-last memory format (cuDNN's convolutions would otherwise

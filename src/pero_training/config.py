@@ -683,6 +683,12 @@ class TrainingConfig(Section):
         100, gt=0, description="Stop after this many consecutive steps without an optimizer update."
     )
     tf32: bool = Field(True, description="Allow TF32 matrix multiplications and convolutions on GPUs.")
+    host_threads: int | None = Field(
+        1,
+        gt=0,
+        description="Torch CPU threads of each training process when it trains on a GPU (null: PyTorch's "
+        "default, one per core). More threads only spin on the host's small operations.",
+    )
     clearml: ClearMLConfig = ClearMLConfig()
     finetune: FinetuneConfig = FinetuneConfig()
 

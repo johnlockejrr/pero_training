@@ -68,3 +68,10 @@ def test_example_configs_are_valid() -> None:
     assert examples
     for example in examples:
         load_config(example)
+
+
+def test_host_threads() -> None:
+    assert Config().training.host_threads == 1
+    assert load_config(None, ["training.host_threads=null"]).training.host_threads is None
+    with pytest.raises(ConfigError):
+        load_config(None, ["training.host_threads=0"])
